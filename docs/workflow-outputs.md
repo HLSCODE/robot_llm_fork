@@ -2,7 +2,15 @@
 
 ## 能力边界
 
-已接通动作结果、流程汇总、执行完成事件、运行回执和 TCP/WebSocket 响应。新增视觉算法**不在此功能内**：系统不会自动产生离心管液面高度、置信度或单位，也不会把日志解析为检测数据。
+已接通动作结果、流程汇总、执行完成事件、运行回执和 TCP/WebSocket 响应。结果直接来自执行的动作，不解析日志。
+
+### 离心管液面检测
+
+在「基础动作 → 视觉类」新建「离心管液面检测」，选择逻辑相机，可调整液量判断阈值（默认 10%）。先让一支竖直的 1.5 mL EP 管在画面中央清晰成像，建议背光。动作只取一帧，不移动机械臂、不执行夹取。算法来自 ep-tube-meniscus 的本地 OpenCV 路径，不需要另起 HTTP 服务或下载权重。
+
+节点导出“全部结果”时，先检查 `detected`。检出后，`liquid_height_px` 是液面到管底的像素高度（不是毫米）；`bbox` 是原图上的管体裁剪框 [x1,y1,x2,y2]，`meniscus_y`、`tube_top`、`tube_bottom` 是相对此框的纵坐标。`fill_percent` 是算法估算的整百分比，`volume_ml` 按标称 1.5 mL 换算，不是标定体积。`confidence` 是判断分数，`allow_grasp` 仅表示估算液量达到阈值，不是运动指令。
+
+正常取帧但未检出可靠液面时，动作完成，`detected=false`、`allow_grasp=false`、测量值为 `null`，`reason` 为 `tube_not_found` 或 `meniscus_not_found`。取帧超时或设备故障则为动作失败。仿真模式返回标有 `simulated=true` 的固定测试值，不代表实测。
 
 现有视觉动作可输出处理帧数 `frames_processed`、推理次数 `inference_count`、处理耗时 `duration_seconds`；以后视觉管线显式提供的其他输出也可沿同一链路返回。图片、本地绝对路径、SDK 对象和内部 `metadata` 不会自动导出。
 
@@ -27,10 +35,10 @@
   "kind": "action",
   "node_id": "measure-level",
   "item_uuid": "measure-level-item",
-  "definition": {"id":"vision-1","name":"测量","type":"VISION_RELOCALIZE","parameters":{},"robot_profile_id":"example-profile"},
+  "definition": {"id":"vision-1","name":"测量","type":"VISION_MENISCUS","parameters":{"camera_name":"monitor1"},"robot_profile_id":"example-profile"},
   "output": {
     "name": "tube_liquid_level",
-    "field": "/height",
+    "field": "/liquid_height_px",
     "mode": "single",
     "required": true
   }
@@ -63,7 +71,7 @@ return context.success(
 
 ## TCP、WebSocket 与查询
 
-TCP 指令仍为 `task.run`，最终响应增加 `result.outputs` 与 `result.outputs_complete`，不改变“先受理、后完成”的语义。例如选择全部液面结果时：
+TCP 指令仍为 `task.run`，最终响应增加 `result.outputs` 与 `result.outputs_complete`，不改变“先受理、后完成”的语义。例如按上方节点配置只导出像素高度时：
 
 ```json
 {
@@ -73,7 +81,7 @@ TCP 指令仍为 `task.run`，最终响应增加 `result.outputs` 与 `result.ou
   "status": "succeeded",
   "result": {
     "outputs": {
-      "tube_liquid_level": {"detected":true,"height":23.6,"unit":"mm","confidence":0.96}
+      "tube_liquid_level": 94
     },
     "outputs_complete": true,
     "message": ""

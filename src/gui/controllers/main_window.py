@@ -131,6 +131,7 @@ class MainWindow(RoundedMainWindow):
             ActionType.CHANGE_GUN: [],
             ActionType.VISION_CAPTURE: [],
             ActionType.VISION_RELOCALIZE: [],
+            ActionType.VISION_MENISCUS: [],
             ActionType.TRAJECTORY: []
         }
         self.settings = services.settings
@@ -1022,10 +1023,10 @@ class MainWindow(RoundedMainWindow):
         return names
 
     def _camera_choices(self, arm: str | None) -> list[tuple[str, str]]:
-        """Expose relocalization cameras valid for the selected arm."""
+        """Return arm-specific relocalization cameras, or all logical cameras for inspection."""
         return list(
             self.settings.vision.camera_choices(
-                CameraRole.RELOCALIZATION,
+                CameraRole.RELOCALIZATION if arm else None,
                 arm=arm,
             )
         )
@@ -1380,19 +1381,22 @@ class MainWindow(RoundedMainWindow):
                 return (ActionType.MOVE, selected)
 
         if category is ActionType.VISION_CAPTURE:
-            options = ["视觉抓取", "视觉重定位"]
+            vision_types = {
+                "视觉抓取": ActionType.VISION_CAPTURE,
+                "视觉重定位": ActionType.VISION_RELOCALIZE,
+                "离心管液面检测": ActionType.VISION_MENISCUS,
+            }
             selected, ok = choose_item(
                 self,
                 "选择视觉动作",
                 "创建视觉类动作:",
-                options,
+                list(vision_types),
             )
             if not ok:
                 return None
-            return ActionType.VISION_RELOCALIZE if selected == "视觉重定位" else ActionType.VISION_CAPTURE
+            return vision_types[selected]
 
         return action_type_map.get(category)
-
 
     def refresh_task_library(self) -> None:
         self.task_library_view.task_library_list.clear()

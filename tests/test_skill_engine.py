@@ -70,6 +70,7 @@ def _skill_with_action_types(*action_types: object) -> Skill:
             ActionType.WAIT: {},
             ActionType.CHANGE_GUN: {},
             ActionType.VISION_CAPTURE: {},
+            ActionType.VISION_MENISCUS: {"camera_name": "inspection"},
             ActionType.VISION_RELOCALIZE: {
                 "action_mode": "teach",
                 "station_name": "station-a",

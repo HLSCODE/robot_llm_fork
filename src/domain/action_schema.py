@@ -864,6 +864,14 @@ _ACTION_SCHEMAS: dict[str, ActionTypeSchema] = {
             ),
         },
     },
+    ActionType.VISION_MENISCUS.value: {
+        "label": "离心管液面检测",
+        "description": "从指定相机读取一帧，估算 1.5 mL 离心管的液面和体积，不移动机械臂。",
+        "fields": {
+            "camera_name": _field("select", "检测相机", options_source="all_cameras", required=True),
+            "min_fill_percent": _field("number", "液量判断阈值", default=10, minimum=0, maximum=100, unit="%"),
+        },
+    },
     ActionType.VISION_RELOCALIZE.value: {
         "label": "视觉重定位",
         "description": "移动到拍照位，识别 Tag，并更新本次任务的工位定位状态",
@@ -1185,7 +1193,9 @@ def _validate_field_value(
             field=field_name,
             message=f"必填动作参数 {field_name} 不能为空",
         )
-    if not _matches_field_type(value, field_type):
+    if (
+        schema.get("options_source") == "all_cameras" and not isinstance(value, str)
+    ) or not _matches_field_type(value, field_type):
         return ActionParameterIssue(
             code=ActionParameterIssueCode.INVALID_TYPE,
             field=field_name,

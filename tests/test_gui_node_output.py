@@ -44,6 +44,7 @@ def test_output_editor_is_opt_in_and_roundtrips(application):
         (ActionType.MOVE, True, False),
         (ActionType.VISION_RELOCALIZE, False, False),
         (ActionType.VISION_RELOCALIZE, True, True),
+        (ActionType.VISION_MENISCUS, True, True),
     ],
 )
 def test_only_output_capable_workflow_nodes_show_export_controls(
@@ -51,6 +52,16 @@ def test_only_output_capable_workflow_nodes_show_export_controls(
 ):
     dialog = ActionConfigDialog(action_type, allow_node_output=allow)
     assert (dialog.output_editor is not None) is shown
+    dialog.close()
+
+
+def test_meniscus_editor_uses_logical_camera_and_offers_measurement_fields(application):
+    dialog = ActionConfigDialog(ActionType.VISION_MENISCUS, allow_node_output=True,
+                                camera_choices_reader=lambda arm: [("head", "头部")] if arm is None else [])
+    camera = dialog.action_form._field_widgets["camera_name"]
+    camera.setCurrentIndex(camera.findData("head"))
+    assert dialog.action_form.parameters()["camera_name"] == "head"
+    assert dialog.output_editor.field.findData("/liquid_height_px") >= 0
     dialog.close()
 
 

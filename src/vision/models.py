@@ -13,6 +13,7 @@ from ..domain.outputs import json_output
 class VisionOperation(StrEnum):
     CAPTURE = "capture"
     RELOCALIZATION = "relocalization"
+    MENISCUS = "meniscus"
 
 
 class VisionResultCode(StrEnum):

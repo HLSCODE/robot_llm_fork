@@ -136,10 +136,10 @@ uv run --env-file .env python examples/network/tcp-task-client.py --host robot.e
 
 该连接随后自动接收 `run.status`、`run.progress`、`run.finished`。进度推送按约 200ms 检查状态，可能合并快速步骤，不保证逐节点完整回放。每个连接仅自动订阅最近一次 `task.run`；`run.status` 查询不会建立订阅。
 
-最终成功事件示例（`liquid_height_mm` 仅演示未来测量动作配置导出后的业务数据，不代表当前内置液面算法）：
+最终成功事件示例（离心管液面检测节点导出 `/liquid_height_px`，对外名称为 `liquid_height_px`，单位为像素）：
 
 ```json
-{"version":1,"event":"run.finished","run_id":"abc123","task":"液面检测","status":"succeeded","execution_request_id":"execute-001","created_at":1794550776.94,"updated_at":1794550777.03,"result":{"code":"","operation":"","device_id":"","error_category":"","raw_error_code":"","outputs":{"liquid_height_mm":12.5},"outputs_complete":true,"message":""}}
+{"version":1,"event":"run.finished","run_id":"abc123","task":"液面检测","status":"succeeded","execution_request_id":"execute-001","created_at":1794550776.94,"updated_at":1794550777.03,"result":{"code":"","operation":"","device_id":"","error_category":"","raw_error_code":"","outputs":{"liquid_height_px":94},"outputs_complete":true,"message":""}}
 ```
 
 客户端应同时判断：
@@ -157,8 +157,8 @@ uv run --env-file .env python examples/network/tcp-task-client.py --host robot.e
 result = message.get("result", {})
 outputs = result.get("outputs", {})
 if message["status"] == "succeeded" and result.get("outputs_complete"):
-    if "liquid_height_mm" in outputs:
-        height = outputs["liquid_height_mm"]
+    if outputs.get("liquid_height_px") is not None:
+        height = outputs["liquid_height_px"]
         # 按双方约定继续校验数值类型、单位和合理范围。
 ```
 

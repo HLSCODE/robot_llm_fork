@@ -3,6 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import Mock
 from tool_support import tool_settings
 from src.devices.end_effectors.runtime import EndEffectorRuntime
 from dataclasses import replace
@@ -39,6 +40,7 @@ from src.execution.handlers import (
     VisionRelocalizationActionHandler,
 )
 from src.vision.service import VisionService
+from src.execution.handlers.vision import MeniscusActionHandler
 from src.vision.models import VisionPipelineResult
 
 
@@ -342,6 +344,16 @@ class VisionActionHandlerTests(unittest.TestCase):
 
     def tearDown(self) -> None:
         self.runtime.shutdown_all()
+
+    def test_meniscus_camera_failure_is_not_an_empty_tube_measurement(self):
+        runtime = Mock()
+        measure = Mock(side_effect=RuntimeError("no frame"))
+        handler = MeniscusActionHandler(self.runtime, measure, runtime)
+        result = handler({"camera_name": "wrist"}, self.context)
+        self.assertEqual(ActionResultCode.DEVICE_OPERATION_FAILED, result.code)
+        self.assertFalse(result.outputs)
+        runtime.activate_for_execution.assert_called_once_with(("wrist",), require_depth=False)
+        runtime.defer_idle_shutdown.assert_called_once()
 
     def test_capture_executor_receives_runtime_owned_devices(self):
         received: list[tuple[object, object, dict]] = []

@@ -35,7 +35,7 @@ def test_categories_start_collapsed_and_group_all_action_types(library: ActionLi
     library.render_actions([action(kind) for kind in ActionType])
     tree = library.action_tree
     assert list(tree.category_items) == [category for category, _ in ACTION_LIBRARY_CATEGORIES]
-    assert [item.childCount() for item in tree.category_items.values()] == [2, 2, 1, 1, 2, 1]
+    assert [item.childCount() for item in tree.category_items.values()] == [2, 2, 1, 1, 3, 1]
     assert all(not item.isExpanded() for item in tree.category_items.values())
     assert all(button.isHidden() for button in tree.create_buttons.values())
     assert all(str(item.childCount()) in item.text(0) for item in tree.category_items.values())

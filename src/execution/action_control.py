@@ -231,6 +231,10 @@ def resolve_vision_capture_control_policy(
     return _robot_stoppable_policy("vision.capture", CAMERA)
 
 
+def resolve_meniscus_control_policy(_parameters: ActionParameters) -> ActionControlPolicy:
+    return _blocking_policy("vision.meniscus", CAMERA)
+
+
 def resolve_vision_relocalization_control_policy(
     _parameters: ActionParameters,
 ) -> ActionControlPolicy:

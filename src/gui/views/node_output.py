@@ -6,12 +6,19 @@ from PySide6.QtCore import Signal
 from PySide6.QtWidgets import QCheckBox, QComboBox, QFormLayout, QLineEdit, QVBoxLayout, QWidget
 
 from ...domain.outputs import NodeOutput
+from ...domain.models import ActionType
 
 
 class NodeOutputEditor(QWidget):
     content_changed = Signal()
 
-    def __init__(self, output: NodeOutput | None = None, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        output: NodeOutput | None = None,
+        parent: QWidget | None = None,
+        *,
+        action_type: ActionType | None = None,
+    ) -> None:
         super().__init__(parent)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 12, 0, 0)
@@ -29,6 +36,16 @@ class NodeOutputEditor(QWidget):
         self.field = QComboBox()
         self.field.setEditable(True)
         self.field.addItem("全部结果", "")
+        if action_type is ActionType.VISION_MENISCUS:
+            for label, field in (
+                ("检出可靠液面", "detected"),
+                ("液柱高度（像素）", "liquid_height_px"),
+                ("估算液量（%）", "fill_percent"),
+                ("估算体积（mL）", "volume_ml"),
+                ("液量达标", "allow_grasp"),
+                ("置信度", "confidence"),
+            ):
+                self.field.addItem(label, "/" + field)
         self.field.addItem("处理帧数", "/frames_processed")
         self.field.addItem("推理次数", "/inference_count")
         self.field.addItem("处理耗时（秒）", "/duration_seconds")

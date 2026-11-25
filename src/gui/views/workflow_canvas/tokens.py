@@ -144,6 +144,7 @@ ACTION_COLORS = {
     ActionType.INSPECT: QColor("#10b981"),
     ActionType.CHANGE_GUN: QColor("#8b5cf6"),
     ActionType.VISION_CAPTURE: QColor("#0ea5e9"),
+    ActionType.VISION_MENISCUS: QColor("#0891b2"),
     ActionType.VISION_RELOCALIZE: QColor("#06b6d4"),
     ActionType.TRAJECTORY: QColor("#14b8a6"),
 }

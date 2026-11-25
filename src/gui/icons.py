@@ -84,6 +84,7 @@ ACTION_TYPE_ICONS: dict[ActionType, IconName] = {
     ActionType.INSPECT: IconName.ACTION_INSPECT,
     ActionType.CHANGE_GUN: IconName.ACTION_TOOL_CHANGE,
     ActionType.VISION_CAPTURE: IconName.ACTION_VISION,
+    ActionType.VISION_MENISCUS: IconName.ACTION_VISION,
     ActionType.VISION_RELOCALIZE: IconName.ACTION_LOCATE,
     ActionType.TRAJECTORY: IconName.ACTION_TRAJECTORY,
 }

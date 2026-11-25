@@ -207,6 +207,7 @@ PoseReader = Callable[[str], Sequence[float] | None]
 _DYNAMIC_SELECT_PLACEHOLDERS = {
     "vision_stations": "请选择示教工位",
     "cameras": "跟随所选机械臂默认相机",
+    "all_cameras": "请选择检测相机",
 }
 
 
@@ -1184,7 +1185,7 @@ class SchemaActionForm(QWidget):
                         widget.setItemData(widget.count() - 1, description.details, Qt.ItemDataRole.ToolTipRole)
             selected_index = widget.findData(selected)
             preserve_unknown = (
-                schema.get("options_source") != "cameras"
+                schema.get("options_source") not in {"cameras", "all_cameras"}
                 or self._camera_choices_reader is None
             )
             if selected and selected_index < 0 and preserve_unknown:
@@ -1211,6 +1212,7 @@ class SchemaActionForm(QWidget):
         ] = {
             "vision_stations": self._read_station_choices,
             "cameras": self._read_camera_choices,
+            "all_cameras": self._read_camera_choices,
         }
         try:
             reader = readers[source]
@@ -1405,7 +1407,7 @@ class ActionConfigDialog(AppDialog):
         )
         layout.addWidget(self.action_form)
         if allow_node_output and (supports_action_output(action_type) or node_output is not None):
-            self.output_editor = NodeOutputEditor(node_output, self.content)
+            self.output_editor = NodeOutputEditor(node_output, self.content, action_type=action_type)
             self.output_editor.content_changed.connect(self._schedule_content_resize)
             layout.addWidget(self.output_editor)
         self.action_form.content_size_changed.connect(

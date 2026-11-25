@@ -266,6 +266,21 @@ def test_optional_last_missing_does_not_reuse_an_earlier_measurement(services):
     assert result.outputs == {} and result.outputs_complete
 
 
+def test_meniscus_workflow_exports_simulated_measurement_without_robot(services):
+    services.devices.initialize("camera")
+    node = SequenceItem("tube", ActionDefinition(
+        "tube", "液面", ActionType.VISION_MENISCUS, {"camera_name": "monitor1", "min_fill_percent": 60},
+        robot_profile_id=services.composition.robot_profile_id,
+    ), output=NodeOutput("measurement"))
+    services.composition.save_workflow("measure", document(services, [node]), origin="test")
+    receipt = services.saved_tasks.run_task("measure", TaskRequestContext("tester", "one", "test"))
+    snapshot = services.execution.wait(3)
+    assert snapshot.outputs_complete, snapshot.error
+    result = services.saved_tasks.get_run(receipt["run_id"], "tester")["result"]["outputs"]["measurement"]
+    assert result["simulated"] and result["detected"]
+    assert result["volume_ml"] == 0.75 and not result["allow_grasp"]
+
+
 def test_vision_pipeline_to_saved_task_and_durable_query(services):
     services.devices.initialize("robot-system")
     services.devices.initialize("camera")

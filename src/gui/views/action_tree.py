@@ -26,6 +26,7 @@ _CATEGORY_ALIASES = {
     ActionType.BASE_MOVE: ActionType.MOVE,
     ActionType.WAIT: ActionType.MANIPULATE,
     ActionType.VISION_RELOCALIZE: ActionType.VISION_CAPTURE,
+    ActionType.VISION_MENISCUS: ActionType.VISION_CAPTURE,
 }
 _DATA_ROLE = Qt.ItemDataRole.UserRole
 

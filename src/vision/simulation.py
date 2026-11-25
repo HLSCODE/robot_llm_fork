@@ -27,6 +27,31 @@ class VisionPipelineFixture:
     capture_calls: list[dict[str, object]] = field(default_factory=list)
     relocalization_calls: list[dict[str, object]] = field(default_factory=list)
 
+    @staticmethod
+    def measure_meniscus(
+        camera: CameraSource, name: str, min_fill_percent: float
+    ) -> VisionPipelineResult:
+        return VisionPipelineResult(
+            True,
+            1,
+            1,
+            {
+                "detected": True,
+                "reason": None,
+                "simulated": True,
+                "bbox": [10, 10, 50, 120],
+                "meniscus_y": 55,
+                "tube_top": 5,
+                "tube_bottom": 105,
+                "liquid_height_px": 50,
+                "fill_percent": 50,
+                "volume_ml": 0.75,
+                "confidence": 1.0,
+                "allow_grasp": 50 >= min_fill_percent,
+                "min_fill_percent": min_fill_percent,
+            },
+        )
+
     def capture(
         self,
         robot_system: RobotSystem,

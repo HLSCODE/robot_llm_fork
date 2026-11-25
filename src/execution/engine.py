@@ -45,6 +45,7 @@ from .action_control import (
     resolve_move_control_policy,
     resolve_trajectory_control_policy,
     resolve_vision_capture_control_policy,
+    resolve_meniscus_control_policy,
     resolve_vision_relocalization_control_policy,
     resolve_wait_control_policy,
     validate_control_policy_routes,
@@ -73,7 +74,7 @@ from .handlers import (
     WaitActionHandler,
     create_manipulation_handler,
 )
-from .handlers.vision import CameraRuntimeControl
+from .handlers.vision import CameraRuntimeControl, MeniscusActionHandler
 from .manager import EngineCallbacks
 from .models import EngineResult, ParallelResourceConflictError
 from ..vision.service import VisionService
@@ -207,6 +208,11 @@ class ActionEngine:
                 self._capture_camera_name,
             ),
             lambda parameters: self._tool_policy(ActionType.VISION_CAPTURE, parameters, resolve_vision_capture_control_policy(parameters)),
+        )
+        registry.register(
+            ActionType.VISION_MENISCUS,
+            MeniscusActionHandler(self._device_runtime, self._vision_service.measure_meniscus, self._camera_runtime),
+            resolve_meniscus_control_policy,
         )
         registry.register(
             ActionType.VISION_RELOCALIZE,

@@ -52,6 +52,97 @@ class CameraRuntimeControl(Protocol):
     def defer_idle_shutdown(self) -> None: ...
 
 
+class MeniscusActionHandler:
+    """Read just the selected camera; no depth, arm, or gripper required."""
+
+    def __init__(
+        self,
+        devices: DeviceRuntime,
+        measure: Callable[[CameraSource, str, float], VisionResult],
+        runtime: CameraRuntimeControl | None,
+    ) -> None:
+        self._devices = devices
+        self._measure = measure
+        self._runtime = runtime
+
+    def __call__(
+        self, parameters: ActionParameters, context: ActionExecutionContext
+    ) -> ActionHandlerResult:
+        operation = "vision.meniscus"
+        name = parameters.get("camera_name")
+        threshold = parameters.get("min_fill_percent", 10)
+        if (
+            not isinstance(name, str)
+            or not name.strip()
+            or isinstance(threshold, bool)
+            or not isinstance(threshold, (int, float))
+            or not 0 <= threshold <= 100
+        ):
+            return context.failure(
+                ActionResultCode.INVALID_PARAMETERS,
+                "请指定检测相机及有效的液量阈值（0–100%）",
+                operation=operation,
+            )
+        try:
+            camera = (
+                self._runtime.activate_for_execution((name.strip(),), require_depth=False)
+                if self._runtime
+                else self._devices.require(CAMERA, CameraSource)
+            )
+        except Exception as exc:
+            if self._runtime:
+                self._runtime.defer_idle_shutdown()
+            return context.failure(
+                ActionResultCode.DEVICE_UNAVAILABLE,
+                f"检测相机不可用: {exc}",
+                operation=operation,
+                device_id=CAMERA,
+                error=exc,
+            )
+        try:
+            result = context.invoke(
+                operation, lambda: self._measure(camera, name.strip(), threshold)
+            )
+            if not result.successful:
+                return context.failure(
+                    ActionResultCode.OPERATION_REJECTED,
+                    str(result.outputs.get("error", result.message)),
+                    operation=operation,
+                    device_id=CAMERA,
+                )
+            out = result.outputs
+            if out.get("detected"):
+                prefix = "仿真液面检测" if out.get("simulated") else "液面检测"
+                context.log(
+                    f"{prefix}（{name}）：液柱 {out['liquid_height_px']} px，"
+                    f"估算 {out['fill_percent']}% / {out['volume_ml']} mL",
+                    "info",
+                )
+            else:
+                reason = "未检出离心管" if out.get("reason") == "tube_not_found" else "没有可靠液面"
+                context.log(f"液面检测（{name}）：{reason}，无有效测量值", "warning")
+            return context.success(
+                operation=operation, device_id=CAMERA, outputs=dict(result.outputs)
+            )
+        except (ActionCancelledError, ActionTimeoutError):
+            raise
+        except OutputDataError as exc:
+            return context.failure(
+                ActionResultCode.INVALID_OUTPUT, str(exc), operation=operation, device_id=CAMERA
+            )
+        except Exception as exc:
+            return context.failure(
+                ActionResultCode.DEVICE_OPERATION_FAILED,
+                f"液面检测失败: {exc}",
+                operation=operation,
+                device_id=CAMERA,
+                error=exc,
+            )
+        finally:
+            if self._runtime:
+                self._runtime.defer_idle_shutdown()
+
+
 class VisionCaptureActionHandler:
     """Run the shared vision-capture flow with runtime-owned devices."""
 

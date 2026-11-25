@@ -133,6 +133,7 @@ def create_application_services(
         settings.vision,
         execution_context,
         capture_pipeline=vision_fixture.capture if vision_fixture else None,
+        meniscus_pipeline=vision_fixture.measure_meniscus if vision_fixture else None,
         relocalization_pipeline=(vision_fixture.relocalize if vision_fixture else None),
         station_storage=station_storage,
     )

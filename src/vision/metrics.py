@@ -19,6 +19,7 @@ class VisionMetricsSnapshot:
     operations_failed_total: int
     capture_operations_total: int
     relocalization_operations_total: int
+    meniscus_operations_total: int
     frames_processed_total: int
     inference_count_total: int
     operation_duration_seconds_total: float
@@ -34,6 +35,7 @@ class VisionMetricsSnapshot:
             "operations_failed_total": self.operations_failed_total,
             "capture_operations_total": self.capture_operations_total,
             "relocalization_operations_total": self.relocalization_operations_total,
+            "meniscus_operations_total": self.meniscus_operations_total,
             "frames_processed_total": self.frames_processed_total,
             "inference_count_total": self.inference_count_total,
             "operation_duration_seconds_total": self.operation_duration_seconds_total,
@@ -62,6 +64,7 @@ class VisionMetrics:
         self._operations_failed_total = 0
         self._capture_operations_total = 0
         self._relocalization_operations_total = 0
+        self._meniscus_operations_total = 0
         self._frames_processed_total = 0
         self._inference_count_total = 0
         self._operation_duration_seconds_total = 0.0
@@ -112,6 +115,7 @@ class VisionMetrics:
                 operations_failed_total=self._operations_failed_total,
                 capture_operations_total=self._capture_operations_total,
                 relocalization_operations_total=self._relocalization_operations_total,
+                meniscus_operations_total=self._meniscus_operations_total,
                 frames_processed_total=self._frames_processed_total,
                 inference_count_total=self._inference_count_total,
                 operation_duration_seconds_total=self._operation_duration_seconds_total,
@@ -139,8 +143,10 @@ class VisionMetrics:
                 self._operations_failed_total += 1
             if operation is VisionOperation.CAPTURE:
                 self._capture_operations_total += 1
-            else:
+            elif operation is VisionOperation.RELOCALIZATION:
                 self._relocalization_operations_total += 1
+            elif operation is VisionOperation.MENISCUS:
+                self._meniscus_operations_total += 1
             self._frames_processed_total += frames_processed
             self._inference_count_total += inference_count
             self._operation_duration_seconds_total += duration_seconds

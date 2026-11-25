@@ -25,6 +25,7 @@ ACTION_TYPE_LABELS = {
     ActionType.CHANGE_GUN: "换枪",
     ActionType.VISION_CAPTURE: "视觉抓取",
     ActionType.VISION_RELOCALIZE: "视觉重定位",
+    ActionType.VISION_MENISCUS: "离心管液面检测",
     ActionType.TRAJECTORY: "轨迹",
 }
 
