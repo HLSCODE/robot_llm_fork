@@ -121,6 +121,9 @@ class TubeRackDialog(AppDialog):
         self.rack_view = RackTopView(self.grid, scroll)
         zoom_controls = QHBoxLayout()
         zoom_controls.addWidget(QLabel("俯视图"))
+        hover_info = QLabel()
+        self.rack_view.hover_label.connect(hover_info.setText)
+        zoom_controls.addWidget(hover_info)
         zoom_controls.addStretch()
         for label, hint, callback in (
             ("−", "缩小", lambda: self.rack_view.zoom(0.8)),

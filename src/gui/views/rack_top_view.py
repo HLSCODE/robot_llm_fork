@@ -5,7 +5,15 @@ from __future__ import annotations
 from dataclasses import dataclass
 from math import ceil, floor
 
-from PySide6.QtCore import QAbstractTableModel, QEvent, QPointF, QRectF, Qt, Signal
+from PySide6.QtCore import (
+    QAbstractTableModel,
+    QEvent,
+    QPointF,
+    QRectF,
+    Qt,
+    Signal,
+    QVariantAnimation,
+)
 from PySide6.QtGui import (
     QColor,
     QHelpEvent,
@@ -37,6 +45,7 @@ class RackTopView(QWidget):
     """One painted surface, even for a 100 × 100 rack. Only holes accept clicks."""
 
     hole_requested = Signal(int, int)
+    hover_label = Signal(str)
     DEFAULT_PITCH_PX = 48.0
 
     def __init__(self, model: QAbstractTableModel, scroll: QScrollArea) -> None:
@@ -45,6 +54,13 @@ class RackTopView(QWidget):
         self.scroll_area = scroll
         self.current = (0, 0)
         self._aspect = 1.0
+        self.hovered: tuple[int, int] | None = None
+        self.setMouseTracking(True)
+        self._halo = QVariantAnimation(self)
+        self._halo.setDuration(140)
+        self._halo.setStartValue(0.0)
+        self._halo.setEndValue(1.0)
+        self._halo.valueChanged.connect(self._refresh_halo)
         self._pitch_px: float | None = self.DEFAULT_PITCH_PX
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setAccessibleName("试管架俯视图")
@@ -85,6 +101,7 @@ class RackTopView(QWidget):
         self.scroll_area.ensureVisible(round(center.x()), round(center.y()))
 
     def _resize_canvas(self) -> None:
+        self._set_hover(None)
         sx, sy = self._steps()
         pitch = self._pitch_px or 0
         self.setMinimumSize(
@@ -115,6 +132,33 @@ class RackTopView(QWidget):
             if QPointF.dotProduct(offset, offset) <= (layout.radius + 2) ** 2:
                 return row, col
         return None
+
+    def _refresh_halo(self) -> None:
+        if self.hovered is not None:
+            layout = self.face_layout()
+            center = layout.center(*self.hovered)
+            r = layout.radius + 7
+            self.update(QRectF(center.x() - r, center.y() - r, 2 * r, 2 * r).toAlignedRect())
+
+    def _set_hover(self, hole: tuple[int, int] | None) -> None:
+        if hole == self.hovered:
+            return
+        self._halo.stop()
+        self.hovered = hole
+        label = ""
+        if hole is not None:
+            label = self.model.index(*hole).data(Qt.ItemDataRole.ToolTipRole)
+            self._halo.start()
+        self.hover_label.emit(label)
+        self.update()
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        self._set_hover(self._hole_at(event.position()))
+        super().mouseMoveEvent(event)
+
+    def leaveEvent(self, event: QEvent) -> None:  # noqa: N802
+        self._set_hover(None)
+        super().leaveEvent(event)
 
     def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802
         hole = self._hole_at(event.position())
@@ -179,6 +223,23 @@ class RackTopView(QWidget):
         painter.setPen(QPen(border, 1.5))
         painter.setBrush(palette.color(QPalette.ColorRole.AlternateBase))
         painter.drawRoundedRect(layout.plate, 14, 14)
+        if self.hovered is not None:
+            target = layout.center(*self.hovered)
+            tint = QColor(accent)
+            tint.setAlpha(36)
+            band = min(layout.dx, layout.dy) * 0.8
+            painter.fillRect(
+                QRectF(
+                    layout.plate.left() + 2, target.y() - band / 2, layout.plate.width() - 4, band
+                ),
+                tint,
+            )
+            painter.fillRect(
+                QRectF(
+                    target.x() - band / 2, layout.plate.top() + 2, band, layout.plate.height() - 4
+                ),
+                tint,
+            )
         # Clip iteration to the damaged/visible portion, not the full inventory.
         origin = layout.center(0, 0)
         clip = QRectF(event.rect())
@@ -211,10 +272,11 @@ class RackTopView(QWidget):
                 center = layout.center(row, col)
                 value = self.model.index(row, col).data(Qt.ItemDataRole.UserRole)
                 self._paint_hole(painter, center, layout.radius, value, border, base, accent, text)
-                if self.hasFocus() and self.current == (row, col):
+                if self.hovered == (row, col) or (self.hasFocus() and self.current == (row, col)):
                     painter.setPen(QPen(accent, 2))
                     painter.setBrush(Qt.BrushStyle.NoBrush)
-                    painter.drawEllipse(center, layout.radius + 3, layout.radius + 3)
+                    extra = 3 + 2 * self._halo.currentValue() if self.hovered == (row, col) else 3
+                    painter.drawEllipse(center, layout.radius + extra, layout.radius + extra)
         painter.end()
 
     @staticmethod
