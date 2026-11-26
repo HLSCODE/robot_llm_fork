@@ -73,6 +73,7 @@ from .startup import (
 from .trajectory_dialog import TrajectoryRecordingDialog
 from .teaching import TeachingController
 from ..views.teaching import TeachingView
+from ..views.tube_racks import TubeRackDialog
 from ..view_models.models import DeviceViewModel, ExecutionViewModel
 from ..views.workflow import (
     ActionLibraryView,
@@ -705,6 +706,7 @@ class MainWindow(RoundedMainWindow):
             self.refresh_arm_poses,
         )
         device_menu.addAction(panel_actions["controls"])
+        self._add_menu_action(device_menu, "device.tube_racks", "试管架管理…", self.manage_tube_racks)
 
         help_menu = menubar.addMenu("帮助")
         self._add_menu_action(
@@ -720,6 +722,16 @@ class MainWindow(RoundedMainWindow):
             f"关于 {APPLICATION_NAME}",
             lambda: show_about_dialog(self),
         )
+
+    def manage_tube_racks(self) -> None:
+        dialog = TubeRackDialog(
+            self._services.racks, simulation=self._services.simulation,
+            running=lambda: self._services.execution.snapshot().active, parent=self,
+        )
+        try:
+            dialog.exec()
+        finally:
+            dialog.deleteLater()
 
     def _add_menu_action(
         self,
@@ -1054,6 +1066,7 @@ class MainWindow(RoundedMainWindow):
             localization_reader=self._services.external_localization.latest,
             station_choices_reader=self._services.vision.list_station_choices,
             camera_choices_reader=self._camera_choices,
+            rack_choices_reader=self._services.racks.station_choices,
             tool_choices_reader=self._services.manual_control.end_effectors.choices,
             tool_description_reader=self._services.manual_control.end_effectors.describe_tool,
         )
@@ -1200,6 +1213,7 @@ class MainWindow(RoundedMainWindow):
             localization_reader=self._services.external_localization.latest,
             station_choices_reader=self._services.vision.list_station_choices,
             camera_choices_reader=self._camera_choices,
+            rack_choices_reader=self._services.racks.station_choices,
             tool_choices_reader=self._services.manual_control.end_effectors.choices,
             tool_description_reader=self._services.manual_control.end_effectors.describe_tool,
         )
@@ -1364,6 +1378,7 @@ class MainWindow(RoundedMainWindow):
             options = [
                 "机械臂移动",
                 "机械臂相对移动",
+                "阵列孔位",
                 "身体移动",
                 "底盘移动",
             ]
@@ -1999,6 +2014,7 @@ class MainWindow(RoundedMainWindow):
             localization_reader=self._services.external_localization.latest,
             station_choices_reader=self._services.vision.list_station_choices,
             camera_choices_reader=self._camera_choices,
+            rack_choices_reader=self._services.racks.station_choices,
             tool_choices_reader=self._services.manual_control.end_effectors.choices,
             tool_description_reader=self._services.manual_control.end_effectors.describe_tool,
             allow_node_output=True,

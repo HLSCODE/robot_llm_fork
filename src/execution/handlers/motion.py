@@ -61,12 +61,15 @@ class MoveActionHandler:
         self,
         robot_handler: RobotMoveActionHandler,
         body_handler: BodyMoveActionHandler,
+        rack_handler: ActionHandler | None = None,
     ) -> None:
         self._target_handlers: dict[str, ActionHandler] = {
             "机械臂": robot_handler,
             "机械臂相对": robot_handler,
             "身体": body_handler,
         }
+        if rack_handler is not None:
+            self._target_handlers["阵列孔位"] = rack_handler
 
     @property
     def registered_targets(self) -> frozenset[str]:

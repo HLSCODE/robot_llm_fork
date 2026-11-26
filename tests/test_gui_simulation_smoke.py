@@ -574,6 +574,7 @@ class GuiSimulationSmokeTests(unittest.TestCase):
             for menu in self.window.application_menu_bar._buttons
         }
         self.assertIn("帮助", menus)
+        self.assertIn(self.window._menu_actions["device.tube_racks"], menus["设备"].actions())
         self.assertNotIn(
             "快捷键设置…",
             [action.text() for action in menus["视图"].actions()],

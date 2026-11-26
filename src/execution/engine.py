@@ -75,6 +75,8 @@ from .handlers import (
     create_manipulation_handler,
 )
 from .handlers.vision import CameraRuntimeControl, MeniscusActionHandler
+from .handlers.rack import RackHandler
+from ..persistence.tube_racks import TubeRacks
 from .manager import EngineCallbacks
 from .models import EngineResult, ParallelResourceConflictError
 from ..vision.service import VisionService
@@ -102,8 +104,11 @@ class ActionEngine:
         *,
         camera_runtime: CameraRuntimeControl | None = None,
         robot_profile_id: str = "unscoped",
+        tube_racks: TubeRacks | None = None,
+        rack_velocity: int = 10,
     ) -> None:
         self._device_runtime = device_runtime
+        self._rack_handler = RackHandler(device_runtime, tube_racks, rack_velocity)
         self.execution_context = execution_context
         self._vision_service = vision_service
         self._camera_runtime = camera_runtime
@@ -146,6 +151,7 @@ class ActionEngine:
                 self._device_runtime,
                 self._motion_handler_options,
             ),
+            self._rack_handler,
         )
         validate_control_policy_routes(
             "move targets",
@@ -273,8 +279,12 @@ class ActionEngine:
                 identities,
                 path="root",
             )
+            if result.success and self._rack_handler.current is not None:
+                result = EngineResult(success=False, error="试管架孔位未完成，请核对现场库存",
+                                      error_operation="rack.step", error_code="operation_rejected")
             return replace(result, outputs=self._outputs.snapshot(), outputs_complete=result.success)
         finally:
+            self._rack_handler.end_run()
             self._callbacks = None
 
     def required_resources(

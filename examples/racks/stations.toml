@@ -1,0 +1,30 @@
+# 复制到当前 Robot Profile 的 racks/stations.toml。尺寸仅作示例，必须按实物填写。
+# small、large 是可自定义的规格 ID；多个工位可以引用同一个规格。
+[specs.small]
+rows = 3                # 总行数，沿 A1 → B1 方向排列（1–100）
+columns = 4             # 总列数，沿 A1 → A2 方向排列（1–100）
+row_pitch_mm = 15.0     # 相邻两行孔的中心距（mm）
+column_pitch_mm = 15.0  # 相邻两列孔的中心距（mm）
+
+[specs.large]
+rows = 8                # 总行数（1–100）
+columns = 12            # 总列数（1–100）
+row_pitch_mm = 9.0      # 相邻两行孔的中心距（mm）
+column_pitch_mm = 9.0   # 相邻两列孔的中心距（mm）
+
+# tube_rack 是工位 ID；每个工位可独立选择规格、机械臂和示教点。
+[stations.tube_rack]
+label = "离心管接收架"  # 可选显示别名；动作与库存仍引用 tube_rack
+spec = "small"              # 引用上面定义的规格 ID，例如 small 或 large
+arm = "left"                # 操作臂：left（左臂）或 right（右臂）
+origin_action = "架子首孔"  # 同臂基础动作的名称：首孔实际抓放位的笛卡尔位姿，不是关节角或孔上方位
+clearance_mm = 35.0         # 相对抓放位沿该臂基座 +Z 的高度（mm）；“到孔上方”和“抬升”共用
+
+# 基座 XY 面内，从首孔指向下一列/下一行的方向角，0°=+X，90°=+Y。
+column_direction_deg = 0  # 列号递增方向（A1 → A2），单位为度
+row_direction_deg = 90    # 行号递增方向（A1 → B1），单位为度
+
+# 每个方向只能配置角度或示教动作之一。用示教动作时，删除对应的角度字段。
+# 方向点应与首孔同臂、同工具、同高度；它们只确定方向，孔距仍取自规格。
+# column_action = "首行末孔"  # 从首孔指向首行的最后一列，例如 A1 → A12
+# row_action = "首列末孔"     # 从首孔指向首列的最后一行，例如 A1 → H1

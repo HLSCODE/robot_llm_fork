@@ -191,6 +191,25 @@ class DeviceAndExecutionViewModelTests(unittest.TestCase):
 
 
 class SchemaActionFormTests(unittest.TestCase):
+    def test_rack_field_displays_alias_but_roundtrips_id(self):
+        params = {"目标": "阵列孔位", "rack": "right_rack", "direction": "取管", "stage": "预留"}
+        form = SchemaActionForm(ActionType.MOVE, params, rack_choices_reader=lambda: [
+            ("left_rack", "接收架（左臂）"), ("right_rack", "出料架（右臂）")])
+        combo = form._field_widgets["rack"]
+        self.assertIsInstance(combo, QComboBox)
+        self.assertEqual(combo.currentText(), "出料架（右臂）")
+        self.assertEqual(form.parameters()["rack"], "right_rack")
+        combo.setCurrentIndex(combo.findData("left_rack"))
+        self.assertEqual(form.parameters()["rack"], "left_rack")
+        form.deleteLater()
+
+        form = SchemaActionForm(ActionType.MOVE, params, rack_choices_reader=lambda: [("other", "其他")])
+        combo = form._field_widgets["rack"]
+        self.assertEqual(combo.currentData(), "")
+        self.assertIn("right_rack", combo.currentText())
+        self.assertTrue(form.mark_missing_required_fields())
+        form.deleteLater()
+
     def test_motion_mode_popup_keeps_sender_alive_until_event_returns(self) -> None:
         form = SchemaActionForm(
             ActionType.MOVE,

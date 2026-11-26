@@ -55,6 +55,7 @@ from .teaching import TeachingService
 
 if TYPE_CHECKING:
     from .data_collection import DataCollectionService
+    from ..persistence.tube_racks import TubeRacks
 
 
 _ResultT = TypeVar("_ResultT")
@@ -499,6 +500,7 @@ def _arm_id(arm: str | ArmId) -> ArmId:
 
 @dataclass(frozen=True, slots=True)
 class ApplicationServices:
+    racks: TubeRacks
     camera_access: CameraAccessService
     vision: VisionService
     external_localization: ExternalLocalizationService

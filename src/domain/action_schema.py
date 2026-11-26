@@ -221,6 +221,17 @@ _ACTION_SCHEMAS: dict[str, ActionTypeSchema] = {
                     ARM_SPEED_PERCENT: _ARM_SPEED_FIELD,
                 },
             ),
+            "阵列孔位": _variant(
+                "按工位配置和实际库存选孔；抓放夹爪仍由独立动作控制",
+                {
+                    "目标": _field("select", "目标", options=["阵列孔位"], default="阵列孔位"),
+                    "rack": _field("select", "试管架工位", options_source="tube_racks", required=True),
+                    "direction": _field("select", "取放方向", options=["放管", "取管"], required=True),
+                    "stage": _field("select", "孔位步骤",
+                                    options=["预留", "到孔上方", "下探", "抬升", "完成"], required=True),
+                    ARM_SPEED_PERCENT: _ARM_SPEED_FIELD,
+                },
+            ),
             "机械臂相对": _variant(
                 "在基座坐标系中执行有界笛卡尔相对移动",
                 {
@@ -1194,7 +1205,7 @@ def _validate_field_value(
             message=f"必填动作参数 {field_name} 不能为空",
         )
     if (
-        schema.get("options_source") == "all_cameras" and not isinstance(value, str)
+        schema.get("options_source") in {"all_cameras", "tube_racks"} and not isinstance(value, str)
     ) or not _matches_field_type(value, field_type):
         return ActionParameterIssue(
             code=ActionParameterIssueCode.INVALID_TYPE,

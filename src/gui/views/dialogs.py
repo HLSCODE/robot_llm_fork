@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 from collections.abc import Callable, Sequence
 from typing import Any
@@ -200,6 +201,7 @@ class ActionPreviewDialog(AppDialog):
 
 LocalizationReader = Callable[..., dict[str, Any] | None]
 StationChoicesReader = Callable[[str | None], list[tuple[str, str]]]
+RackChoicesReader = Callable[[], list[tuple[str, str]]]
 CameraChoicesReader = Callable[[str | None], list[tuple[str, str]]]
 PoseReader = Callable[[str], Sequence[float] | None]
 
@@ -763,6 +765,7 @@ class SchemaActionForm(QWidget):
         localization_reader: LocalizationReader | None = None,
         station_choices_reader: StationChoicesReader | None = None,
         camera_choices_reader: CameraChoicesReader | None = None,
+        rack_choices_reader: RackChoicesReader | None = None,
         tool_choices_reader: Callable[[str, str | None], list[tuple[str, str]]] | None = None,
         tool_description_reader: Callable[[str], ToolPresentation | None] | None = None,
         parent: QWidget | None = None,
@@ -779,6 +782,7 @@ class SchemaActionForm(QWidget):
         self._localization_reader = localization_reader
         self._station_choices_reader = station_choices_reader
         self._camera_choices_reader = camera_choices_reader
+        self._rack_choices_reader = rack_choices_reader
         self._tool_choices_reader = tool_choices_reader
         self._tool_description_reader = tool_description_reader
         self._gripper_tool_selection: str | None = None
@@ -1179,6 +1183,8 @@ class SchemaActionForm(QWidget):
             widget.addItem(placeholder, "")
             for option_value, label in choices:
                 widget.addItem(label, option_value)
+                if schema.get("options_source") == "tube_racks":
+                    widget.setItemData(widget.count() - 1, option_value, Qt.ItemDataRole.ToolTipRole)
                 if schema.get("options_source", "").startswith("tools:") and self._tool_description_reader:
                     description = self._tool_description_reader(str(option_value))
                     if description:
@@ -1188,7 +1194,10 @@ class SchemaActionForm(QWidget):
                 schema.get("options_source") not in {"cameras", "all_cameras"}
                 or self._camera_choices_reader is None
             )
-            if selected and selected_index < 0 and preserve_unknown:
+            if selected and selected_index < 0 and schema.get("options_source") == "tube_racks":
+                widget.setItemText(0, f"{selected} 不在工位列表中")
+                widget.setItemData(0, placeholder, Qt.ItemDataRole.ToolTipRole)
+            elif selected and selected_index < 0 and preserve_unknown:
                 widget.addItem(f"{selected}（当前配置）", selected)
                 selected_index = widget.count() - 1
             widget.setCurrentIndex(max(0, selected_index))
@@ -1200,6 +1209,13 @@ class SchemaActionForm(QWidget):
         schema: ActionFieldSchema,
     ) -> tuple[str, list[tuple[str, str]]]:
         source = schema.get("options_source", "")
+        if source == "tube_racks":
+            try:
+                choices = self._rack_choices_reader() if self._rack_choices_reader else []
+            except (OSError, ValueError) as exc:
+                logging.getLogger(__name__).warning("读取试管架工位失败: %s", exc)
+                return "读取 stations.toml 失败，请检查配置", []
+            return ("请选择试管架工位" if choices else "未配置工位，请检查 stations.toml"), choices
         if source.startswith("tools:"):
             field = schema.get("options_source_field", "arm")
             source_widget = self._field_widgets.get(field)
@@ -1362,6 +1378,7 @@ class ActionConfigDialog(AppDialog):
         localization_reader: LocalizationReader | None = None,
         station_choices_reader: StationChoicesReader | None = None,
         camera_choices_reader: CameraChoicesReader | None = None,
+        rack_choices_reader: RackChoicesReader | None = None,
         tool_choices_reader: Callable[[str, str | None], list[tuple[str, str]]] | None = None,
         tool_description_reader: Callable[[str], ToolPresentation | None] | None = None,
         allow_node_output: bool = False,
@@ -1402,6 +1419,7 @@ class ActionConfigDialog(AppDialog):
             localization_reader=localization_reader,
             station_choices_reader=station_choices_reader,
             camera_choices_reader=camera_choices_reader,
+            rack_choices_reader=rack_choices_reader,
             tool_choices_reader=tool_choices_reader,
             tool_description_reader=tool_description_reader,
         )
