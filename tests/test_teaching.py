@@ -66,6 +66,13 @@ def test_steps_use_actual_state_and_selected_arm():
     service.close()
 
 
+def test_user_frame_rotation_keeps_tcp_fixed_and_rotates_about_user_x():
+    pose = CartesianPose.from_iterable([.1, .2, .3, 0, 0, 0])
+    frame = [[0, -1, 0, 5], [1, 0, 0, 7], [0, 0, 1, 2], [0, 0, 0, 1]]
+    target = offset_pose(pose, 3, -2, frame)
+    assert target.to_list() == pytest.approx([.1, .2, .3, 0, math.radians(-2), 0])
+
+
 @pytest.mark.parametrize("axis,amount", [(0, .1), (1, -1), (2, 10), (3, .1), (4, -1), (5, 5)])
 def test_cartesian_teaching_tolerance_is_below_step(axis, amount):
     class CapturingRobot(SimulatedRobotSystem):

@@ -19,7 +19,7 @@ from ..devices.runtime.contracts import (
 from ..devices.runtime.ids import ROBOT_SYSTEM
 from ..devices.runtime.models import StopMode
 from ..geometry.pose_compensation import (
-    euler_xyz_to_matrix, matrix_to_euler_xyz,
+    euler_xyz_to_matrix, matmul, matrix_to_euler_xyz, matrix_to_pose, pose_to_matrix, transpose3,
 )
 
 MAX_TRANSLATION_MM = 10.0
@@ -28,7 +28,12 @@ MAX_SPEED_PERCENT = 10
 logger = logging.getLogger(__name__)
 
 
-def offset_pose(pose: CartesianPose, axis: int, amount: float) -> CartesianPose:
+def transform_pose(pose: CartesianPose, transform: list[list[float]]) -> CartesianPose:
+    return CartesianPose.from_iterable(matrix_to_pose(matmul(transform, pose_to_matrix(pose.to_list()))))
+
+
+def offset_pose(pose: CartesianPose, axis: int, amount: float,
+                frame: list[list[float]] | None = None) -> CartesianPose:
     """Translate in the adapter reference frame, or rotate about its fixed axes.
 
     Translation input is mm; rotation input is degrees. The adapter reference
@@ -41,11 +46,18 @@ def offset_pose(pose: CartesianPose, axis: int, amount: float) -> CartesianPose:
         raise ValueError(f"单次步长必须大于 0 且不超过 {limit}")
     values = pose.to_list()
     if axis < 3:
-        values[axis] += amount / 1000.0
+        if frame is None:
+            values[axis] += amount / 1000.0
+        else:
+            for i in range(3):
+                values[i] += frame[i][axis] * amount / 1000.0
     else:
         angles = [0.0, 0.0, 0.0]
         angles[axis - 3] = math.radians(amount)
         delta = euler_xyz_to_matrix(*angles)
+        if frame is not None:
+            basis = [row[:3] for row in frame[:3]]
+            delta = matmul(matmul(basis, delta), transpose3(basis))
         current = euler_xyz_to_matrix(*values[3:])
         rotation = [
             [sum(delta[i][k] * current[k][j] for k in range(3)) for j in range(3)]
@@ -128,7 +140,8 @@ class TeachingService:
             raise RuntimeError("机械臂状态异常，禁止示教移动")
         return state
 
-    def step(self, *, joint: bool, axis: int, amount: float, speed: int) -> None:
+    def step(self, *, joint: bool, axis: int, amount: float, speed: int,
+             frame: list[list[float]] | None = None) -> None:
         if not 1 <= speed <= MAX_SPEED_PERCENT:
             raise ValueError(f"示教速度必须在 1～{MAX_SPEED_PERCENT}% 之间")
         if not math.isfinite(amount) or amount == 0:
@@ -176,7 +189,7 @@ class TeachingService:
                 self._require_enabled()
                 device.move_to_joints(state.arm, target, options)
             else:
-                pose = offset_pose(state.pose, axis, amount)
+                pose = offset_pose(state.pose, axis, amount, frame)
                 # Tianji skips targets already inside its tolerance. Keep this
                 # command's threshold below even the smallest teaching step,
                 # without changing the configured tolerance of normal actions.

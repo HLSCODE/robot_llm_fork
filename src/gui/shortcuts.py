@@ -57,6 +57,7 @@ DEFAULT_SHORTCUTS: tuple[ShortcutDefinition, ...] = (
     ShortcutDefinition("execution.emergency", "设备急停", "Ctrl+Alt+Shift+X"),
     ShortcutDefinition("device.refresh_pose", "刷新机械臂位姿", "F5"),
     ShortcutDefinition("device.tube_racks", "试管架管理", "Ctrl+Alt+I"),
+    ShortcutDefinition("device.user_frames", "用户坐标系管理", "Ctrl+Alt+U"),
     ShortcutDefinition("help.about", "关于软件", "F1"),
 )
 

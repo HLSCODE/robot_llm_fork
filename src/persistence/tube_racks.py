@@ -14,7 +14,8 @@ import tomllib
 from uuid import uuid4
 
 from ..domain.models import ActionType, ActionDefinition
-from ..domain.tube_rack import RackGeometry
+from ..domain.tube_rack import RackGeometry, FramedRackGeometry
+from .user_frames import UserFrames
 
 
 @dataclass(frozen=True)
@@ -35,9 +36,11 @@ class TubeRacks:
         actions: Callable[[], Sequence[ActionDefinition]],
         *,
         simulation: bool,
+        frames: UserFrames | None = None,
     ) -> None:
         self.directory = directory
         self.actions = actions
+        self.frames = frames or UserFrames.for_profile(directory.parent, simulation)
         self.database = directory / ("simulation.sqlite3" if simulation else "inventory.sqlite3")
 
     def _catalog(self) -> dict:
@@ -86,6 +89,7 @@ class TubeRacks:
                     a.type is not ActionType.MOVE
                     or p.get("目标", "机械臂") != "机械臂"
                     or p.get("模式") not in {"move_j", "move_l"}
+                    or p.get("user_frame")
                     or p.get("臂") != {"left": "左", "right": "右"}.get(arm)
                     or (p.get("补偿") or {}).get("mode", "none") != "none"
                 ):
@@ -102,6 +106,17 @@ class TubeRacks:
                 return tuple(pose)
 
             origin = taught("origin_action")
+            if "user_frame" in station:
+                if any(k in station for k in ("row_action", "column_action", "row_direction_deg", "column_direction_deg")):
+                    raise ValueError("user_frame 不能与行列方向配置同时使用")
+                key = station["user_frame"]
+                if not isinstance(key, str) or not key:
+                    raise ValueError("user_frame 必须指定标定版本")
+                transform = self.frames.matrix(key, arm)
+                return FramedRackGeometry(
+                    arm, spec["rows"], spec["columns"], spec["row_pitch_mm"], spec["column_pitch_mm"],
+                    (*[r[3] for r in transform[:3]], *origin[3:]), 90., 0., station["clearance_mm"],
+                    key, tuple(tuple(r) for r in transform))
 
             def direction(axis: str) -> float:
                 if f"{axis}_action" not in station:

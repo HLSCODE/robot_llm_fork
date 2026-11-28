@@ -161,6 +161,27 @@ def _action_context(
 
 
 class RobotMoveActionHandlerTests(unittest.TestCase):
+    def test_calibrated_pose_is_resolved_before_motion_and_wrong_arm_rejected(self):
+        import math
+        import tempfile
+        from pathlib import Path
+        from src.persistence.user_frames import UserFrames
+
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
+            frames = UserFrames(Path(directory) / "frames.db")
+            key = frames.save("left", "架", [[1,2,3],[1,3,3],[0,2,3]])
+            robot = _RecordingArmMotion()
+            runtime = _runtime_with(ROBOT_SYSTEM, DeviceCapability.ARM_MOTION, robot)
+            handler = RobotMoveActionHandler(runtime, ExecutionContext(), MotionHandlerOptions(),
+                                             VisionSettings(), lambda **kw: None, frames)
+            params = {"目标":"机械臂","臂":"左","模式":"move_l","点位":[.01,0,0,0,0,0],"user_frame":key}
+            self.assertTrue(handler(params, _action_context()[0]).successful)
+            pose = robot.calls[0][1]
+            self.assertAlmostEqual(pose.y_m, 2.01)
+            self.assertAlmostEqual(pose.rz_rad, math.pi/2, places=5)
+            self.assertFalse(handler({**params,"臂":"右"}, _action_context()[0]).successful)
+            self.assertEqual(len(robot.calls), 1)
+
     def test_seven_joint_action_calls_joint_protocol_and_rejects_invalid_targets(self):
         class JointRobot(_RecordingArmMotion):
             def __init__(self):

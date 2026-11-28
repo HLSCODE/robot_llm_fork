@@ -77,6 +77,7 @@ from .handlers import (
 from .handlers.vision import CameraRuntimeControl, MeniscusActionHandler
 from .handlers.rack import RackHandler
 from ..persistence.tube_racks import TubeRacks
+from ..persistence.user_frames import UserFrames
 from .manager import EngineCallbacks
 from .models import EngineResult, ParallelResourceConflictError
 from ..vision.service import VisionService
@@ -105,10 +106,12 @@ class ActionEngine:
         camera_runtime: CameraRuntimeControl | None = None,
         robot_profile_id: str = "unscoped",
         tube_racks: TubeRacks | None = None,
+        user_frames: UserFrames | None = None,
         rack_velocity: int = 10,
     ) -> None:
         self._device_runtime = device_runtime
         self._rack_handler = RackHandler(device_runtime, tube_racks, rack_velocity)
+        self._user_frames = user_frames
         self.execution_context = execution_context
         self._vision_service = vision_service
         self._camera_runtime = camera_runtime
@@ -146,6 +149,7 @@ class ActionEngine:
                 self._motion_handler_options,
                 self._vision_settings,
                 self._external_localization_reader,
+                self._user_frames,
             ),
             BodyMoveActionHandler(
                 self._device_runtime,

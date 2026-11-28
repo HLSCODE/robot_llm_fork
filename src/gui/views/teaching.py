@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import time
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QHideEvent
@@ -11,10 +12,12 @@ from PySide6.QtWidgets import (
     QFrame, QLabel, QPushButton, QScrollArea, QSpinBox, QVBoxLayout, QWidget,
 )
 
-from ...application.teaching import MAX_ANGLE_DEG, MAX_SPEED_PERCENT, MAX_TRANSLATION_MM
+from ...application.teaching import MAX_ANGLE_DEG, MAX_SPEED_PERCENT, MAX_TRANSLATION_MM, transform_pose
+from ...geometry.pose_compensation import invert_transform
 from ...devices.runtime.arm_models import ArmState
 from ..theme import set_theme_role
 from .teaching_arrow import TeachingArrowButton
+from .calibration_preview import CalibrationPreview
 
 
 class TeachingView(QWidget):
@@ -63,9 +66,9 @@ class TeachingView(QWidget):
         self.mode.addItem("关节单步移动", True)
         self.mode.currentIndexChanged.connect(self._update_axes)
         motion.addWidget(self.mode)
-        self.frame_label = QLabel("参考坐标系：设备位姿参考系")
-        self.frame_label.setWordWrap(True)
-        motion.addWidget(self.frame_label)
+        self.frame = QComboBox()
+        self.frame.addItem("设备参考系", "")
+        self.frame_matrix: list[list[float]] | None = None
         self.distance = QDoubleSpinBox()
         self.distance.setRange(0.1, MAX_TRANSLATION_MM)
         self.distance.setValue(1)
@@ -83,6 +86,7 @@ class TeachingView(QWidget):
         parameters.setHorizontalSpacing(12)
         parameters.setVerticalSpacing(12)
         parameters.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
+        parameters.addRow("参考坐标系", self.frame)
         parameters.addRow("平移步长", self.distance)
         parameters.addRow("转动步长", self.angle)
         parameters.addRow("速度比例", self.speed)
@@ -132,11 +136,9 @@ class TeachingView(QWidget):
         right = QVBoxLayout(self.display_panel)
         right.setContentsMargins(16, 20, 16, 16)
         right.setSpacing(16)
-        self.placeholder = QLabel("三维姿态展示\n暂未启用，后续版本接入")
-        self.placeholder.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.placeholder.setWordWrap(True)
-        set_theme_role(self.placeholder, "muted")
-        right.addWidget(self.placeholder, 1)
+        self.preview = CalibrationPreview()
+        self.arm.currentIndexChanged.connect(self.preview.clear)
+        right.addWidget(self.preview, 1)
         self.status = QLabel("未进入示教；不会自动连接或移动机械臂")
         self.status.setWordWrap(True)
         right.addWidget(self.status)
@@ -198,12 +200,14 @@ class TeachingView(QWidget):
 
     def _update_command_availability(self) -> None:
         joint = bool(self.mode.currentData())
+        self.frame.setEnabled(not joint and not self._busy)
+        available = not self._busy and (joint or self.frame.currentIndex() >= 0)
         for _, minus, plus in self.axis_rows:
             for button in (minus, plus):
-                button.setEnabled(not self._busy and (not joint or self.joints_supported))
+                button.setEnabled(available and (not joint or self.joints_supported))
         # Persisted joint actions currently have a seven-joint schema.
         self.save_button.setEnabled(
-            not self._busy and (not joint or (self.joints_supported and self.joint_count == 7))
+            available and (not joint or (self.joints_supported and self.joint_count == 7))
         )
 
     def _update_axis_hints(self) -> None:
@@ -222,28 +226,41 @@ class TeachingView(QWidget):
                 button.setAccessibleName(hint)
                 button.setToolTip(hint)
 
-    def render_state(self, state: ArmState, *, joints_supported: bool) -> None:
+    def render_state(self, state: ArmState, *, joints_supported: bool, sampled_at: float | None = None) -> None:
+        self.preview.canvas.pose = state.pose
+        self.preview.sample_time = time.monotonic() if sampled_at is None else sampled_at
+        self.preview.canvas.update()
         joint_count = len(state.joints.positions_deg) if state.joints else 0
         if (joint_count, joints_supported) != (self.joint_count, self.joints_supported):
             self.joints_supported = joints_supported
             self.joint_count = joint_count
             self.mode.setItemText(1, "关节单步移动" if joints_supported else "关节移动（设备暂不支持）")
             self._update_axes()
-        values = state.pose.to_list()
-        self.pose_label.setText(
-            "实时位姿\n" + "\n".join(
-                f"{name}   {value * 1000:.2f} mm" for name, value in zip(("X", "Y", "Z"), values[:3], strict=True)
-            ) + "\n" + "\n".join(
-                f"{name}   {math.degrees(value):.2f}°" for name, value in zip(("Rx", "Ry", "Rz"), values[3:], strict=True)
-            )
-        )
+        self.render_pose()
         self.joints_label.setText("实时关节角\n" + (
             "  ·  ".join(f"J{i + 1}\u00a0{value:.2f}°" for i, value in enumerate(state.joints.positions_deg))
             if state.joints else "设备未提供关节角"
         ))
 
+    def render_pose(self) -> None:
+        pose = self.preview.canvas.pose
+        if pose is None or self.frame.currentIndex() < 0:
+            self.pose_label.setText("实时位姿\n—")
+            return
+        if self.frame_matrix is not None:
+            pose = transform_pose(pose, invert_transform(self.frame_matrix))
+        values = pose.to_list()
+        self.pose_label.setText(
+            f"实时位姿 · {self.frame.currentText()}\n" + "\n".join(
+                f"{name}   {value * 1000:.2f} mm" for name, value in zip(("X", "Y", "Z"), values[:3], strict=True)
+            ) + "\n" + "\n".join(
+                f"{name}   {math.degrees(value):.2f}°" for name, value in zip(("Rx", "Ry", "Rz"), values[3:], strict=True)
+            )
+        )
+
     def set_session(self, *, active: bool, ready: bool, busy: bool) -> None:
         self._busy = busy
+        self.preview.session(active and ready and not busy)
         self.arm.setEnabled(not active and not busy)
         self.enter_button.setEnabled(not active and not busy)
         self.motion_controls.setEnabled(active and ready)

@@ -16,9 +16,13 @@ from src.devices.runtime.arm_models import ArmId
 from src.devices.runtime.fakes import SimulatedRobotSystem
 from src.domain.action_schema import validate_action_parameters
 from src.gui.controllers.teaching import TeachingController
+from src.persistence.user_frames import UserFrames
 from src.gui.icons import IconName
 from src.gui.views.teaching import TeachingView
 from src.gui.views.teaching_arrow import TeachingArrowButton
+from src.gui.views.calibration_preview import CalibrationPreview, PreviewCanvas, frame_axes
+from src.devices.runtime.arm_models import CartesianPose
+import numpy as np
 from src.gui.views.workbench import WorkbenchPage, WorkbenchView
 
 
@@ -35,6 +39,61 @@ def wait_for(predicate):
             return
         time.sleep(.005)
     assert predicate()
+
+
+def test_preview_rejects_degenerate_frame_and_uses_y_side():
+    o = np.zeros(3)
+    x = np.array([0.0, 1.0, 0.0])
+    y = np.array([0.0, 0.2, 1.0])
+    axes = frame_axes(o, x, y)
+    assert axes.T @ axes == pytest.approx(np.eye(3))
+    assert np.linalg.det(axes) == pytest.approx(1)
+    assert axes[:, 1] == pytest.approx([0, 0, 1])
+    for invalid in (o, 2*x, x*0.0001):
+        with pytest.raises(ValueError):
+            frame_axes(o, x, invalid)
+
+
+def test_unsampled_preview_sizes_tcp_to_canvas_and_separates_device_axes(application):
+    canvas = PreviewCanvas()
+    canvas.pose = CartesianPose(0, 0, 0, 0, 0, 0)
+    sizes = []
+    for w, h in ((320, 230), (640, 460)):
+        canvas.resize(w, h)
+        with patch.object(canvas, "_axes_glyph", wraps=canvas._axes_glyph) as glyph:
+            canvas.grab()
+        tcp, legend = glyph.call_args_list[-2:]
+        assert tcp.args[1].x() == pytest.approx(w / 2)
+        assert legend.args[1].x() < w / 4
+        sizes.append(tcp.args[3])
+    assert sizes[1] > sizes[0] * 1.8
+    canvas.close()
+
+
+def test_preview_samples_only_fresh_idle_feedback(application, monkeypatch):
+    clock = [10.0]
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    preview = CalibrationPreview()
+    preview.session(True)
+    for index, xyz in enumerate(((0, 0, 0), (.1, 0, 0), (0, .1, 0))):
+        preview.canvas.pose = CartesianPose(*xyz, 0, 0, 0)
+        clock[0] += 0.2
+        preview.sample_time = time.monotonic()
+        preview.session(True)
+        preview.buttons[index].click()
+    assert preview.canvas.axes == pytest.approx(np.eye(3))
+    preview.show()
+    application.processEvents()
+    assert not preview.grab().isNull()
+    preview.session(False)
+    preview.canvas.pose = CartesianPose(.5, .5, .5, 0, 0, 0)
+    preview.sample_time = time.monotonic()
+    preview.session(True)
+    preview.capture(0)
+    assert preview.canvas.points[0] == pytest.approx([0, 0, 0])
+    preview.clear()
+    assert not preview.canvas.points and preview.canvas.pose is None
+    preview.close()
 
 
 def test_workspace_navigation_preserves_editor(application):
@@ -56,11 +115,12 @@ def test_workspace_navigation_preserves_editor(application):
     shell.close()
 
 
-def test_session_move_save_and_page_hide(application):
+def test_session_move_save_and_page_hide(application, tmp_path):
     robot = SimulatedRobotSystem()
     service = TeachingService(SimpleNamespace(get_if_ready=lambda _id: robot), ResourceArbiter())
     saved = []
     services = SimpleNamespace(
+        user_frames=UserFrames(tmp_path / "frames.sqlite"),
         manual_control=SimpleNamespace(teaching=service),
         settings=SimpleNamespace(robot=SimpleNamespace(provider="tianji")),
         composition=SimpleNamespace(robot_profile_id="tianji-test",
@@ -79,10 +139,19 @@ def test_session_move_save_and_page_hide(application):
         view.axis_rows[0][2].click()
         wait_for(lambda: robot.states[ArmId.LEFT].pose.x_m > 0)
         wait_for(lambda: controller._command is None)
+        key = services.user_frames.save("left", "试管架", [(0, 0, 0), (0, 1, 0), (-1, 0, 0)])
+        controller.refresh_frames()
+        view.frame.setCurrentIndex(view.frame.findData(key))
+        view.axis_rows[0][2].click()
+        wait_for(lambda: robot.states[ArmId.LEFT].pose.y_m > 0)
+        wait_for(lambda: controller._command is None)
+        assert "试管架" in view.pose_label.text()
         with patch("src.gui.controllers.teaching.ask_text", return_value=("示教点", True)):
             view.save_button.click()
         wait_for(lambda: len(saved) == 1)
         assert saved[0].robot_profile_id == "tianji-test"
+        assert saved[0].parameters["user_frame"] == key
+        assert saved[0].parameters["点位"][:3] == pytest.approx([.001, -.001, 0])
         assert validate_action_parameters(saved[0].type, saved[0].parameters).is_valid
         view.hide()
         wait_for(lambda: not service.active)
@@ -224,10 +293,11 @@ def test_arrow_click_region_excludes_rectangular_corners(application, positive):
     button.close()
 
 
-def test_completion_preserves_freshness_and_controller_guards_busy(application):
+def test_completion_preserves_freshness_and_controller_guards_busy(application, tmp_path):
     robot = SimulatedRobotSystem()
     service = TeachingService(SimpleNamespace(get_if_ready=lambda _id: robot), ResourceArbiter())
     services = SimpleNamespace(
+        user_frames=UserFrames(tmp_path / "frames.sqlite"),
         manual_control=SimpleNamespace(teaching=service),
         settings=SimpleNamespace(robot=SimpleNamespace(provider="tianji")),
     )

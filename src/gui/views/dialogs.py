@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+from ...persistence.user_frames import UserFrames
+from ...geometry.pose_compensation import invert_transform, matmul, matrix_to_pose, pose_to_matrix
+
 import json
 import logging
 import math
@@ -297,6 +300,7 @@ class PoseEditor(QWidget):
     ) -> None:
         super().__init__(parent)
         self.setObjectName("poseEditor")
+        self.from_reference: Callable[[list[float]], list[float]] | None = None
         self._arm = arm
         self._field_label = field_label
         self._dimension = dimension
@@ -386,6 +390,12 @@ class PoseEditor(QWidget):
     def _apply_pose(self, arm: str, pose: object) -> None:
         if arm != self._arm or not isinstance(pose, list):
             return
+        if self.from_reference is not None:
+            try:
+                pose = self.from_reference(pose)
+            except (ValueError, OSError) as exc:
+                show_warning(self, "读取位姿", str(exc))
+                return
         self.input.setText(
             "[" + ", ".join(f"{float(value):.6f}" for value in pose) + "]"
         )
@@ -766,6 +776,7 @@ class SchemaActionForm(QWidget):
         station_choices_reader: StationChoicesReader | None = None,
         camera_choices_reader: CameraChoicesReader | None = None,
         rack_choices_reader: RackChoicesReader | None = None,
+        frames: UserFrames | None = None,
         tool_choices_reader: Callable[[str, str | None], list[tuple[str, str]]] | None = None,
         tool_description_reader: Callable[[str], ToolPresentation | None] | None = None,
         parent: QWidget | None = None,
@@ -783,6 +794,7 @@ class SchemaActionForm(QWidget):
         self._station_choices_reader = station_choices_reader
         self._camera_choices_reader = camera_choices_reader
         self._rack_choices_reader = rack_choices_reader
+        self._frames = frames
         self._tool_choices_reader = tool_choices_reader
         self._tool_description_reader = tool_description_reader
         self._gripper_tool_selection: str | None = None
@@ -969,6 +981,7 @@ class SchemaActionForm(QWidget):
                 widget.inherit.toggled.connect(lambda _checked: self.content_size_changed.emit())
         self._bind_current_pose_sources()
         self._bind_dynamic_select_sources()
+        self._bind_frame_editor()
         if self._is_gripper_form():
             for name in ("tool_id", "操作"):
                 combo = self._field_widgets.get(name)
@@ -1044,6 +1057,51 @@ class SchemaActionForm(QWidget):
                         self._current_pose_arm(field_schema)
                     )
                 )
+
+    def _bind_frame_editor(self) -> None:
+        combo = self._field_widgets.get("user_frame")
+        arm = self._field_widgets.get("臂")
+        pose = self._field_widgets.get("点位")
+        if not isinstance(combo, QComboBox) or not isinstance(arm, QComboBox) or not isinstance(pose, PoseEditor):
+            return
+        previous = str(combo.currentData() or "")
+
+        def convert(values: list[float], source: str, destination: str) -> list[float]:
+            side = "left" if arm.currentData() == "左" else "right"
+            matrix = pose_to_matrix(values)
+            if source or destination:
+                if self._frames is None:
+                    raise ValueError("用户坐标系不可用")
+                if source:
+                    matrix = matmul(self._frames.matrix(source, side), matrix)
+                if destination:
+                    matrix = matmul(invert_transform(self._frames.matrix(destination, side)), matrix)
+            return matrix_to_pose(matrix)
+
+        def switch() -> None:
+            nonlocal previous
+            new = str(combo.currentData() or "")
+            if pose.text().strip():
+                try:
+                    converted = convert(_validated_pose_values(json.loads(pose.text())), previous, new)
+                    pose.input.setText(json.dumps(converted))
+                except (ValueError, OSError, TypeError) as exc:
+                    combo.blockSignals(True)
+                    combo.setCurrentIndex(combo.findData(previous))
+                    combo.blockSignals(False)
+                    show_warning(self, "无法切换参考系", str(exc))
+                    return
+            previous = new
+
+        def switch_arm() -> None:
+            nonlocal previous
+            if previous:
+                pose.input.clear()
+            previous = str(combo.currentData() or "")
+
+        combo.currentIndexChanged.connect(switch)
+        arm.currentIndexChanged.connect(switch_arm)
+        pose.from_reference = lambda values: convert(values, "", previous) if previous else values
 
     def _bind_dynamic_select_sources(self) -> None:
         for field_name, schema in self._field_schemas.items():
@@ -1209,6 +1267,14 @@ class SchemaActionForm(QWidget):
         schema: ActionFieldSchema,
     ) -> tuple[str, list[tuple[str, str]]]:
         source = schema.get("options_source", "")
+        if source == "user_frames":
+            widget = self._field_widgets.get("臂")
+            arm = widget.currentData() if isinstance(widget, QComboBox) else self._values.get("臂", "左")
+            try:
+                choices = self._frames.choices("left" if arm == "左" else "right") if self._frames else []
+            except (ValueError, OSError) as exc:
+                return f"读取标定失败：{exc}", []
+            return ("设备参考系（默认）", choices)
         if source == "tube_racks":
             try:
                 choices = self._rack_choices_reader() if self._rack_choices_reader else []
@@ -1379,6 +1445,7 @@ class ActionConfigDialog(AppDialog):
         station_choices_reader: StationChoicesReader | None = None,
         camera_choices_reader: CameraChoicesReader | None = None,
         rack_choices_reader: RackChoicesReader | None = None,
+        frames: UserFrames | None = None,
         tool_choices_reader: Callable[[str, str | None], list[tuple[str, str]]] | None = None,
         tool_description_reader: Callable[[str], ToolPresentation | None] | None = None,
         allow_node_output: bool = False,
@@ -1420,6 +1487,7 @@ class ActionConfigDialog(AppDialog):
             station_choices_reader=station_choices_reader,
             camera_choices_reader=camera_choices_reader,
             rack_choices_reader=rack_choices_reader,
+            frames=frames,
             tool_choices_reader=tool_choices_reader,
             tool_description_reader=tool_description_reader,
         )

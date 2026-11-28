@@ -53,3 +53,19 @@ class RackGeometry:
             x += distance * cos(radians(angle)) / 1000
             y += distance * sin(radians(angle)) / 1000
         return [x, y, z + (self.clearance_mm / 1000 if above else 0), *orientation]
+
+
+@dataclass(frozen=True)
+class FramedRackGeometry(RackGeometry):
+    frame_id: str
+    transform: tuple[tuple[float, ...], ...]
+
+    def pose(self, index: int, *, above: bool) -> list[float]:
+        if not 0 <= index < self.rows * self.columns:
+            raise ValueError("孔位超出试管架范围")
+        row, col = divmod(index, self.columns)
+        x, y = col * self.column_pitch_mm / 1000, row * self.row_pitch_mm / 1000
+        xyz = [a*x + b*y + t for a, b, _, t in self.transform[:3]]
+        if above:
+            xyz[2] += self.clearance_mm / 1000
+        return [*xyz, *self.origin[3:]]

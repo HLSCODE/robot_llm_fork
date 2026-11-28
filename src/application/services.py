@@ -56,6 +56,7 @@ from .teaching import TeachingService
 if TYPE_CHECKING:
     from .data_collection import DataCollectionService
     from ..persistence.tube_racks import TubeRacks
+    from ..persistence.user_frames import UserFrames
 
 
 _ResultT = TypeVar("_ResultT")
@@ -500,6 +501,7 @@ def _arm_id(arm: str | ArmId) -> ArmId:
 
 @dataclass(frozen=True, slots=True)
 class ApplicationServices:
+    user_frames: UserFrames
     racks: TubeRacks
     camera_access: CameraAccessService
     vision: VisionService

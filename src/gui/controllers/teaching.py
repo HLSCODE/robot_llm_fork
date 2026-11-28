@@ -11,6 +11,8 @@ from PySide6.QtCore import QEvent, QObject, QTimer, Signal
 from PySide6.QtWidgets import QApplication
 
 from ...application.services import ApplicationServices
+from ...application.teaching import transform_pose
+from ...geometry.pose_compensation import invert_transform
 from ...devices.runtime.arm_models import ArmId, ArmState
 from ...domain.models import ActionDefinition, ActionType
 from ..app_dialogs import ask_text
@@ -37,6 +39,7 @@ class TeachingController(QObject):
         self._command: Future[None] | None = None
         self._stop: Future[None] | None = None
         self._last_state_at = 0.0
+        self._read_started = 0.0
         self._command_started = 0.0
         self._closing = False
         self._announced_active = False
@@ -47,9 +50,10 @@ class TeachingController(QObject):
         view.step_requested.connect(self.step)
         view.save_requested.connect(self.save)
         provider = services.settings.robot.provider
-        view.frame_label.setText(
-            "参考坐标系：世界坐标系" if provider == "tianji" else "参考坐标系：机械臂基座"
-        )
+        self._device_frame = "世界坐标系" if provider == "tianji" else "机械臂基座"
+        view.arm.currentIndexChanged.connect(lambda: self.refresh_frames(reset=True))
+        view.frame.currentIndexChanged.connect(self._select_frame)
+        self.refresh_frames(reset=True)
         self._timer = QTimer(self)
         self._timer.setInterval(200)
         self._timer.timeout.connect(self._tick)
@@ -57,6 +61,35 @@ class TeachingController(QObject):
         application = QApplication.instance()
         if application is not None:
             application.installEventFilter(self)
+
+    def refresh_frames(self, *, reset: bool = False) -> None:
+        box = self.view.frame
+        previous = "" if reset else box.currentData()
+        box.blockSignals(True)
+        try:
+            box.clear()
+            box.addItem(self._device_frame, "")
+            for key, label in self.services.user_frames.choices(self.view.arm.currentData()):
+                box.addItem(label, key)
+        except ValueError as error:
+            self._report("读取坐标系列表失败", error)
+        finally:
+            box.setPlaceholderText("请选择参考坐标系")
+            box.setCurrentIndex(box.findData(previous) if previous is not None else -1)
+            box.blockSignals(False)
+        self._select_frame()
+
+    def _select_frame(self) -> None:
+        view = self.view
+        key = view.frame.currentData()
+        try:
+            view.frame_matrix = self.services.user_frames.matrix(key, view.arm.currentData()) if key else None
+        except ValueError as error:
+            view.frame.setCurrentIndex(-1)
+            self._report("无法使用所选坐标系", error)
+            return
+        view.render_pose()
+        self._render_controls()
 
     def begin(self) -> None:
         if self._closing or self._command is not None or self._read is not None or self._stop is not None:
@@ -68,16 +101,20 @@ class TeachingController(QObject):
             return
         self._last_state_at = 0.0
         self._set_active(True)
+        self.view.preview.clear()
         self.view.status.setText("已取得控制权，正在读取实际状态…")
         self._tick()
 
     def step(self, joint: bool, axis: int, amount: float, speed: int) -> None:
         if not self._ready() or self._command is not None or self._closing:
             return
+        if not joint and self.view.frame.currentIndex() < 0:
+            return
         self._saving = False
         self._command_started = time.monotonic()
         self._command = self._commands.submit(
             self.teaching.step, joint=joint, axis=axis, amount=amount, speed=speed,
+            frame=None if joint else self.view.frame_matrix,
         )
         self.view.status.setText("单步移动中；可点击停止，禁止连续提交")
         self._render_controls()
@@ -126,7 +163,8 @@ class TeachingController(QObject):
                 state = read.result()
                 if self.teaching.enabled:
                     self._last_state_at = time.monotonic()
-                    self.view.render_state(state, joints_supported=self.teaching.supports_joints)
+                    self.view.render_state(state, joints_supported=self.teaching.supports_joints,
+                                           sampled_at=self._read_started)
                     if self._command is None:
                         self.view.status.setText("示教就绪 · 状态已更新")
             except Exception as error:
@@ -135,6 +173,7 @@ class TeachingController(QObject):
                     self.stop()
         if self.teaching.enabled:
             if self._read is None:
+                self._read_started = time.monotonic()
                 self._read = self._reader.submit(self.teaching.read_state)
             if self._command is not None and not self._saving:
                 if time.monotonic() - self._command_started > MOTION_TIMEOUT_SECONDS:
@@ -171,10 +210,13 @@ class TeachingController(QObject):
         if not accepted or not name.strip() or not self._ready():
             return
         self._saving = True
-        self._command = self._commands.submit(self._save_point, name.strip(), joint)
+        if not joint and self.view.frame.currentIndex() < 0:
+            return
+        self._command = self._commands.submit(self._save_point, name.strip(), joint,
+                                              self.view.frame.currentData(), self.view.frame_matrix)
         self._render_controls()
 
-    def _save_point(self, name: str, joint: bool) -> None:
+    def _save_point(self, name: str, joint: bool, key: str, frame: list[list[float]] | None) -> None:
         state = self.teaching.read_state()
         parameters: dict[str, object] = {
             "目标": "机械臂", "臂": "左" if state.arm is ArmId.LEFT else "右",
@@ -187,7 +229,11 @@ class TeachingController(QObject):
                 raise ValueError("当前动作格式仅支持七关节目标；请保存笛卡尔位姿")
             parameters["关节角"] = state.joints.to_list()
         else:
-            parameters["点位"] = state.pose.to_list()
+            pose = state.pose
+            if frame is not None:
+                pose = transform_pose(pose, invert_transform(frame))
+                parameters["user_frame"] = key
+            parameters["点位"] = pose.to_list()
             parameters["补偿"] = {"mode": "none"}
         self.services.composition.create_action(
             ActionDefinition(

@@ -7,6 +7,8 @@ from ...domain.execution_context import ExecutionContext
 from ...domain.models import ActionType
 from ...domain.action_schema import arm_speed_override, validate_action_parameters
 from ..target_pose import resolve_robot_target_pose
+from ...persistence.user_frames import UserFrames
+from ...geometry.pose_compensation import matmul, matrix_to_pose, pose_to_matrix, parse_pose
 from ...configuration.settings import VisionSettings
 from ...devices import (
     ArmJointMotion,
@@ -108,12 +110,14 @@ class RobotMoveActionHandler:
         options: MotionHandlerOptions,
         vision_settings: VisionSettings,
         external_localization_reader: Callable[..., dict[str, Any] | None],
+        frames: UserFrames | None = None,
     ) -> None:
         self._device_runtime = device_runtime
         self._execution_context = execution_context
         self._options = options
         self._vision_settings = vision_settings
         self._external_localization_reader = external_localization_reader
+        self._frames = frames
 
     def __call__(
         self,
@@ -134,6 +138,8 @@ class RobotMoveActionHandler:
                 device_id=ROBOT_SYSTEM,
             )
         velocity: _ArmVelocityOverride = {} if speed is None else {"velocity_percent": speed}
+        if parameters.get("user_frame") and (target != "机械臂" or mode_name not in {"move_l", "move_j"}):
+            return context.failure(ActionResultCode.INVALID_PARAMETERS, "仅绝对笛卡尔目标支持用户坐标系", operation=self._OPERATION)
         if mode_name == "move_joints":
             return self._move_joints(parameters, context, velocity)
         context.log(
@@ -176,8 +182,14 @@ class RobotMoveActionHandler:
             pose = pose_result
         else:
             try:
+                resolved = dict(parameters)
+                if key := resolved.get("user_frame"):
+                    if not self._frames or not isinstance(key, str):
+                        raise ValueError("无法解析用户坐标系")
+                    matrix = self._frames.matrix(key, arm.value)
+                    resolved["点位"] = matrix_to_pose(matmul(matrix, pose_to_matrix(parse_pose(target_pose_text))))
                 target_pose = resolve_robot_target_pose(
-                    dict(parameters),
+                    resolved,
                     arm_name,
                     self._execution_context,
                     self._vision_settings,

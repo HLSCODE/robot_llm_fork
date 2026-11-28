@@ -74,6 +74,7 @@ from .trajectory_dialog import TrajectoryRecordingDialog
 from .teaching import TeachingController
 from ..views.teaching import TeachingView
 from ..views.tube_racks import TubeRackDialog
+from ..views.user_frames import FrameDialog
 from ..view_models.models import DeviceViewModel, ExecutionViewModel
 from ..views.workflow import (
     ActionLibraryView,
@@ -425,6 +426,8 @@ class MainWindow(RoundedMainWindow):
         self.ai_assistant_view = AIAssistantWidget(self._services)
         self.workflow_view = WorkflowEditorView()
         self.teaching_view = TeachingView()
+        self._frame_teach_target = ""
+        self.teaching_view.preview.save_button.clicked.connect(lambda: self.manage_user_frames(save=True))
         self._teaching_controller = TeachingController(self.teaching_view, self._services, self)
         self._teaching_controller.session_changed.connect(self._on_teaching_session_changed)
         canvas_scale_provider = self.workflow_view.sequence_list.display_scale
@@ -707,6 +710,7 @@ class MainWindow(RoundedMainWindow):
         )
         device_menu.addAction(panel_actions["controls"])
         self._add_menu_action(device_menu, "device.tube_racks", "试管架管理…", self.manage_tube_racks)
+        self._add_menu_action(device_menu, "device.user_frames", "用户坐标系管理…", self.manage_user_frames)
 
         help_menu = menubar.addMenu("帮助")
         self._add_menu_action(
@@ -722,6 +726,34 @@ class MainWindow(RoundedMainWindow):
             f"关于 {APPLICATION_NAME}",
             lambda: show_about_dialog(self),
         )
+
+    def manage_user_frames(self, *, save: bool = False) -> None:
+        view = self.teaching_view
+        preview = view.preview
+        if save and (preview.canvas.axes is None or not preview.allowed):
+            return
+        dialog = FrameDialog(self._services.user_frames, view.arm.currentData(),
+                             points=[preview.canvas.points[i].tolist() for i in range(3)] if save else None,
+                             simulation=self._services.simulation, parent=self)
+        try:
+            if save and self._frame_teach_target:
+                index = dialog.items.findData(self._frame_teach_target)
+                if index >= 0:
+                    dialog.items.setCurrentIndex(index)
+            elif not save and not view.arm.isEnabled():
+                dialog.arm.setEnabled(False)
+            if dialog.exec() and dialog.start_teaching:
+                self._frame_teach_target = dialog.teach_target
+                if self.workbench_view.active_side_page != "teaching":
+                    self.workbench_view.toggle_side_page("teaching")
+                if view.arm.isEnabled():
+                    view.arm.setCurrentIndex(view.arm.findData(dialog.arm.currentData()))
+            elif save and dialog.result():
+                self._frame_teach_target = ""
+                preview.note.setText("坐标系已保存；未改变当前运动参考系。")
+        finally:
+            self._teaching_controller.refresh_frames()
+            dialog.deleteLater()
 
     def manage_tube_racks(self) -> None:
         dialog = TubeRackDialog(
@@ -1067,6 +1099,7 @@ class MainWindow(RoundedMainWindow):
             station_choices_reader=self._services.vision.list_station_choices,
             camera_choices_reader=self._camera_choices,
             rack_choices_reader=self._services.racks.station_choices,
+            frames=self._services.user_frames,
             tool_choices_reader=self._services.manual_control.end_effectors.choices,
             tool_description_reader=self._services.manual_control.end_effectors.describe_tool,
         )
@@ -1214,6 +1247,7 @@ class MainWindow(RoundedMainWindow):
             station_choices_reader=self._services.vision.list_station_choices,
             camera_choices_reader=self._camera_choices,
             rack_choices_reader=self._services.racks.station_choices,
+            frames=self._services.user_frames,
             tool_choices_reader=self._services.manual_control.end_effectors.choices,
             tool_description_reader=self._services.manual_control.end_effectors.describe_tool,
         )
@@ -2015,6 +2049,7 @@ class MainWindow(RoundedMainWindow):
             station_choices_reader=self._services.vision.list_station_choices,
             camera_choices_reader=self._camera_choices,
             rack_choices_reader=self._services.racks.station_choices,
+            frames=self._services.user_frames,
             tool_choices_reader=self._services.manual_control.end_effectors.choices,
             tool_description_reader=self._services.manual_control.end_effectors.describe_tool,
             allow_node_output=True,

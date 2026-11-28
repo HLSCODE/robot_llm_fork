@@ -213,6 +213,7 @@ _ACTION_SCHEMAS: dict[str, ActionTypeSchema] = {
                         placeholder=("例如: [-0.048, -0.269, -0.101, 3.109, -0.094, -1.592]"),
                         current_pose={"arm_field": "臂", "arm": "left"},
                     ),
+                    "user_frame": _field("select", "点位参考系", options_source="user_frames", options_source_field="臂"),
                     "补偿": _field(
                         "compensation",
                         "补偿方式",
@@ -1063,6 +1064,7 @@ def get_action_fields(
     if (action_type is ActionType.MOVE and variant_name == "机械臂"
             and parameters.get("模式") == "move_joints"):
         fields.pop("点位")
+        fields.pop("user_frame")
         fields.pop("补偿")
         fields["关节角"] = _field(
             "joints", "七关节角", unit="°", required=True,
@@ -1205,7 +1207,7 @@ def _validate_field_value(
             message=f"必填动作参数 {field_name} 不能为空",
         )
     if (
-        schema.get("options_source") in {"all_cameras", "tube_racks"} and not isinstance(value, str)
+        schema.get("options_source") in {"all_cameras", "tube_racks", "user_frames"} and not isinstance(value, str)
     ) or not _matches_field_type(value, field_type):
         return ActionParameterIssue(
             code=ActionParameterIssueCode.INVALID_TYPE,

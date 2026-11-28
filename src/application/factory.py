@@ -54,6 +54,7 @@ from .workflow_compiler import WorkflowCompiler
 from .workflow_preflight import WorkflowPreflightService
 from .saved_tasks import SavedTaskService
 from ..persistence.tube_racks import TubeRacks
+from ..persistence.user_frames import UserFrames
 
 
 def create_application_services(
@@ -138,7 +139,8 @@ def create_application_services(
         relocalization_pipeline=(vision_fixture.relocalize if vision_fixture else None),
         station_storage=station_storage,
     )
-    racks = TubeRacks(data_paths.profile_root / "racks", composition.list_actions, simulation=simulation)
+    frames = UserFrames.for_profile(data_paths.profile_root, simulation)
+    racks = TubeRacks(data_paths.profile_root / "racks", composition.list_actions, simulation=simulation, frames=frames)
     engine = ActionEngine(
         device_runtime,
         settings.execution,
@@ -149,6 +151,7 @@ def create_application_services(
         vision,
         camera_runtime=None if simulation else camera_access,
         tube_racks=racks,
+        user_frames=frames,
         rack_velocity=settings.robot.move_velocity,
         robot_profile_id=robot_profile_id,
     )
@@ -234,6 +237,7 @@ def create_application_services(
     )
     return ApplicationServices(
         racks=racks,
+        user_frames=frames,
         camera_access=camera_access,
         vision=vision,
         external_localization=external_localization,
