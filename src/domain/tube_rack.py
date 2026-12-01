@@ -41,18 +41,23 @@ class RackGeometry:
         if abs(cos(radians(self.row_direction_deg - self.column_direction_deg))) > 0.035:
             raise ValueError("行列方向不垂直（允许误差 2°）")
 
-    def pose(self, index: int, *, above: bool) -> list[float]:
+    def _offset_xy(self, index: int) -> tuple[float, float]:
         if not 0 <= index < self.rows * self.columns:
             raise ValueError("孔位超出试管架范围")
         row, column = divmod(index, self.columns)
-        x, y, z, *orientation = self.origin
+        x = y = 0.0
         for distance, angle in (
             (row * self.row_pitch_mm, self.row_direction_deg),
             (column * self.column_pitch_mm, self.column_direction_deg),
         ):
             x += distance * cos(radians(angle)) / 1000
             y += distance * sin(radians(angle)) / 1000
-        return [x, y, z + (self.clearance_mm / 1000 if above else 0), *orientation]
+        return x, y
+
+    def pose(self, index: int, *, above: bool) -> list[float]:
+        dx, dy = self._offset_xy(index)
+        x, y, z, *orientation = self.origin
+        return [x + dx, y + dy, z + (self.clearance_mm / 1000 if above else 0), *orientation]
 
 
 @dataclass(frozen=True)
@@ -61,11 +66,11 @@ class FramedRackGeometry(RackGeometry):
     transform: tuple[tuple[float, ...], ...]
 
     def pose(self, index: int, *, above: bool) -> list[float]:
-        if not 0 <= index < self.rows * self.columns:
-            raise ValueError("孔位超出试管架范围")
-        row, col = divmod(index, self.columns)
-        x, y = col * self.column_pitch_mm / 1000, row * self.row_pitch_mm / 1000
-        xyz = [a*x + b*y + t for a, b, _, t in self.transform[:3]]
+        dx, dy = self._offset_xy(index)
+        xyz = [
+            self.origin[i] + axis[0] * dx + axis[1] * dy
+            for i, axis in enumerate(self.transform[:3])
+        ]
         if above:
             xyz[2] += self.clearance_mm / 1000
         return [*xyz, *self.origin[3:]]

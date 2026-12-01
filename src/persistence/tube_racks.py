@@ -14,7 +14,9 @@ import tomllib
 from uuid import uuid4
 
 from ..domain.models import ActionType, ActionDefinition
+from ..domain.pose import matmul, matrix_to_pose, pose_to_matrix
 from ..domain.tube_rack import RackGeometry, FramedRackGeometry
+from ..domain.user_frame import point_in_user_frame
 from .user_frames import UserFrames
 
 
@@ -78,8 +80,18 @@ class TubeRacks:
             spec = catalog["specs"][station["spec"]]
             arm = station["arm"]
             actions = self.actions()
+            transform = None
+            frame_id = station.get("user_frame")
+            if "user_frame" in station:
+                if not isinstance(frame_id, str) or not frame_id:
+                    raise ValueError("user_frame 必须指定标定版本")
+                if "row_direction_deg" in station or "column_direction_deg" in station:
+                    raise ValueError("user_frame 不能与基座方向角同时使用")
+                if ("row_action" in station) != ("column_action" in station):
+                    raise ValueError("使用 user_frame 示教行列方向时必须同时配置 row_action 和 column_action")
+                transform = self.frames.matrix(frame_id, arm)
 
-            def taught(key: str) -> tuple[float, ...]:
+            def taught(key: str) -> tuple[tuple[float, ...], str]:
                 matches = [a for a in actions if a.name == station[key]]
                 if len(matches) != 1:
                     raise ValueError(f"缺少唯一示教动作: {station[key]}")
@@ -89,7 +101,6 @@ class TubeRacks:
                     a.type is not ActionType.MOVE
                     or p.get("目标", "机械臂") != "机械臂"
                     or p.get("模式") not in {"move_j", "move_l"}
-                    or p.get("user_frame")
                     or p.get("臂") != {"left": "左", "right": "右"}.get(arm)
                     or (p.get("补偿") or {}).get("mode", "none") != "none"
                 ):
@@ -103,31 +114,44 @@ class TubeRacks:
                     or not all(type(v) in (int, float) and isfinite(v) for v in pose)
                 ):
                     raise ValueError(f"{a.name} 必须包含六个有限的笛卡尔位姿分量")
-                return tuple(pose)
+                point_frame = p.get("user_frame") or ""
+                if point_frame and point_frame != frame_id:
+                    raise ValueError(f"{a.name} 必须使用设备默认参考系或工位指定的标定版本")
+                return tuple(pose), point_frame
 
-            origin = taught("origin_action")
-            if "user_frame" in station:
-                if any(k in station for k in ("row_action", "column_action", "row_direction_deg", "column_direction_deg")):
-                    raise ValueError("user_frame 不能与行列方向配置同时使用")
-                key = station["user_frame"]
-                if not isinstance(key, str) or not key:
-                    raise ValueError("user_frame 必须指定标定版本")
-                transform = self.frames.matrix(key, arm)
-                return FramedRackGeometry(
-                    arm, spec["rows"], spec["columns"], spec["row_pitch_mm"], spec["column_pitch_mm"],
-                    (*[r[3] for r in transform[:3]], *origin[3:]), 90., 0., station["clearance_mm"],
-                    key, tuple(tuple(r) for r in transform))
+            origin, origin_frame = taught("origin_action")
+            plane_origin = origin[:3]
+            if transform is not None:
+                if origin_frame:
+                    origin = tuple(matrix_to_pose(matmul(transform, pose_to_matrix(origin))))
+                else:
+                    plane_origin = point_in_user_frame(origin, transform)
 
             def direction(axis: str) -> float:
                 if f"{axis}_action" not in station:
                     return station[f"{axis}_direction_deg"]
                 if f"{axis}_direction_deg" in station:
                     raise ValueError(f"{axis} 方向不能同时由角度和示教点指定")
-                point = taught(f"{axis}_action")
-                dx, dy = point[0] - origin[0], point[1] - origin[1]
-                if hypot(dx, dy) < 0.001 or abs(point[2] - origin[2]) > 0.002:
-                    raise ValueError("方向示教点需与首孔等高且不重合；仅支持水平架")
+                point, point_frame = taught(f"{axis}_action")
+                if not point_frame and transform is not None:
+                    point = point_in_user_frame(point, transform)
+                dx, dy, dz = (point[i] - plane_origin[i] for i in range(3))
+                if hypot(dx, dy) < 0.001 or abs(dz) > 0.002:
+                    raise ValueError("方向示教点须与首孔在同一架面内（高度差 ≤ 2 mm），且相距至少 1 mm")
                 return degrees(atan2(dy, dx))
+
+            if transform is not None:
+                if "column_action" in station:
+                    row_angle, column_angle = direction("row"), direction("column")
+                else:
+                    # Frame-only stations historically use the calibration origin as A1.
+                    origin = tuple(axis[3] for axis in transform[:3]) + origin[3:]
+                    row_angle, column_angle = 90.0, 0.0
+                return FramedRackGeometry(
+                    arm, spec["rows"], spec["columns"], spec["row_pitch_mm"], spec["column_pitch_mm"],
+                    origin, row_angle, column_angle, station["clearance_mm"],
+                    frame_id, tuple(tuple(r) for r in transform),
+                )
 
             return RackGeometry(
                 arm,

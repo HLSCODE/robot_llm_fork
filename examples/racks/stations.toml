@@ -14,8 +14,12 @@ column_pitch_mm = 9.0   # 相邻两列孔的中心距（mm）
 
 # tube_rack 是工位 ID；每个工位可独立选择规格、机械臂和示教点。
 [stations.tube_rack]
-# 可选：从「设备 → 用户坐标系管理」复制固定版本；启用时删除下面所有行列方向字段。
-# user_frame = "<id>:1"   # A1=标定原点，列沿 UX，行沿 UY；origin_action 仅提供姿态
+# 从「设备 → 用户坐标系管理」复制标定版本，启用时删除两个基座方向角。
+# user_frame = "<id>:1"
+# 单用标定时，A1 位于标定原点，列沿 +UX，行沿 +UY。
+# 若 A1 或行列方向另有示教，同时启用下方 column_action 和 row_action。
+# 此时 origin_action 的 XYZ 为 A1，建议三个动作统一用此标定版本示教。
+# 已保存在设备默认参考系的点位也可直接引用。
 label = "离心管接收架"  # 可选显示别名；动作与库存仍引用 tube_rack
 spec = "small"              # 引用上面定义的规格 ID，例如 small 或 large
 arm = "left"                # 操作臂：left（左臂）或 right（右臂）
