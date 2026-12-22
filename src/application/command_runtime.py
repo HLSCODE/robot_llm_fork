@@ -210,6 +210,8 @@ class CommandRuntime:
             ActionType.CHANGE_GUN,
             ActionType.VISION_RELOCALIZE,
             ActionType.TRAJECTORY,
+            ActionType.CENTRIFUGE_TRANSFER,
+            ActionType.SHAKER_TRANSFER,
         }
     )
     _MEDIUM_RISK_ACTIONS = frozenset({ActionType.VISION_CAPTURE})

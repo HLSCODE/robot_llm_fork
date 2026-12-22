@@ -44,6 +44,8 @@ from .action_control import (
     resolve_manipulate_control_policy,
     resolve_move_control_policy,
     resolve_trajectory_control_policy,
+    resolve_centrifuge_control_policy,
+    resolve_shaker_control_policy,
     resolve_vision_capture_control_policy,
     resolve_meniscus_control_policy,
     resolve_vision_relocalization_control_policy,
@@ -72,6 +74,10 @@ from .handlers import (
     VisionCaptureActionHandler,
     VisionRelocalizationActionHandler,
     WaitActionHandler,
+    CentrifugeHandler,
+    CentrifugePoints,
+    ShakerHandler,
+    ShakerStation,
     create_manipulation_handler,
 )
 from .handlers.vision import CameraRuntimeControl, MeniscusActionHandler
@@ -108,9 +114,21 @@ class ActionEngine:
         tube_racks: TubeRacks | None = None,
         user_frames: UserFrames | None = None,
         rack_velocity: int = 10,
+        centrifuge_points: CentrifugePoints | Mapping[str, CentrifugePoints] | None = None,
+        shaker_stations: Mapping[str, ShakerStation] | ShakerStation | None = None,
     ) -> None:
         self._device_runtime = device_runtime
         self._rack_handler = RackHandler(device_runtime, tube_racks, rack_velocity)
+        self._centrifuge_handler = CentrifugeHandler(
+            device_runtime,
+            centrifuge_points or CentrifugePoints({}),
+            velocity_percent=rack_velocity,
+        )
+        self._shaker_handler = ShakerHandler(
+            device_runtime,
+            shaker_stations or {},
+            velocity_percent=rack_velocity,
+        )
         self._user_frames = user_frames
         self.execution_context = execution_context
         self._vision_service = vision_service
@@ -242,6 +260,24 @@ class ActionEngine:
             ),
             resolve_trajectory_control_policy,
         )
+        registry.register(
+            ActionType.CENTRIFUGE_TRANSFER,
+            self._centrifuge_handler,
+            lambda parameters: self._tool_policy(
+                ActionType.CENTRIFUGE_TRANSFER,
+                parameters,
+                resolve_centrifuge_control_policy(parameters),
+            ),
+        )
+        registry.register(
+            ActionType.SHAKER_TRANSFER,
+            self._shaker_handler,
+            lambda parameters: self._tool_policy(
+                ActionType.SHAKER_TRANSFER,
+                parameters,
+                resolve_shaker_control_policy(parameters),
+            ),
+        )
         registry.validate_complete()
         return registry
 
@@ -289,6 +325,8 @@ class ActionEngine:
             return replace(result, outputs=self._outputs.snapshot(), outputs_complete=result.success)
         finally:
             self._rack_handler.end_run()
+            self._centrifuge_handler.end_run()
+            self._shaker_handler.end_run()
             self._callbacks = None
 
     def required_resources(

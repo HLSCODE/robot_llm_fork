@@ -24,6 +24,17 @@ def resolve_tool_policy(
             "快换手": "tool_changer",
             "右臂转圈注液": "pipette",
         }.get(executor)
+    elif kind is ActionType.CENTRIFUGE_TRANSFER:
+        tool_kind = "gripper"
+        # A legacy integrated robot gripper can execute the transfer without
+        # an end-effector profile.  When a profile exists, it is still used so
+        # Tianji/exchangeable tools receive their proper resource lease.
+        if not routing.settings.configured:
+            return policy
+    elif kind is ActionType.SHAKER_TRANSFER:
+        tool_kind = "gripper"
+        if not routing.settings.configured:
+            return policy
     elif kind is ActionType.VISION_CAPTURE:
         target = routing.resolve(
             "gripper",

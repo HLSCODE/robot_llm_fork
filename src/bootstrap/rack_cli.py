@@ -28,7 +28,7 @@ def main() -> int:
         )
         if args.command == "preview":
             geometry = racks.geometry(args.station)
-            print(f"{args.station}: {geometry.arm}, {geometry.rows} 行 × {geometry.columns} 列")
+            print(f"{args.station}: {geometry.arm}, {geometry.rows} 行 × {geometry.columns} 列（四角示教）")
             for index in dict.fromkeys(
                 (
                     0,

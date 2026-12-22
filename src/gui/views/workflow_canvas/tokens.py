@@ -147,6 +147,8 @@ ACTION_COLORS = {
     ActionType.VISION_MENISCUS: QColor("#0891b2"),
     ActionType.VISION_RELOCALIZE: QColor("#06b6d4"),
     ActionType.TRAJECTORY: QColor("#14b8a6"),
+    ActionType.CENTRIFUGE_TRANSFER: QColor("#f97316"),
+    ActionType.SHAKER_TRANSFER: QColor("#a855f7"),
 }
 
 STATUS_LABELS = {

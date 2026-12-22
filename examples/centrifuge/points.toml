@@ -1,0 +1,21 @@
+# 离心机转移点位映射示例。
+# 文件应复制到 data/profiles/<robot-profile>/centrifuge/points.toml。
+# 值是动作库中已示教的“移动类”动作名称，不是新的坐标数据。
+# 点位动作必须属于对应机械臂，且使用未补偿的绝对笛卡尔位姿。
+
+[left.points]
+# 放入离心机（左臂）；试管进入本处理器前应已由其他动作夹持。
+centrifuge_via = "离心机放管前后中间位置_L_L"
+centrifuge_front = "离心机放置位，孔口位置（带管插入前置）新_L_L"
+centrifuge_bottom = "离心机放置位完全插入新_L_L"
+# 退出阶段复用入口和中转点，便于与 TJ_DebugStation 点位一致。
+centrifuge_front_exit = "离心机放置位，孔口位置（带管插入前置）新_L_L"
+centrifuge_via_exit = "离心机放管前后中间位置_L_L"
+
+[right.points]
+# 从离心机取出（右臂）；退出中转位后由其他动作负责下一目标。
+centrifuge_via = "离心机试管提起中间位置（离心机上方位置）_R_L"
+centrifuge_lift = "离心机试管提起位置_R_L"
+centrifuge_pick = "离心机试管抓取位新新_R_L"
+centrifuge_lift_exit = "离心机试管提起位置_R_L"
+centrifuge_via_exit = "离心机试管提起中间位置（离心机上方位置）_R_L"

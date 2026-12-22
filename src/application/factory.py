@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from functools import partial
+import logging
 
 from ..configuration.data_paths import ApplicationDataPaths
 from ..configuration.runtime_paths import application_root
@@ -55,6 +56,11 @@ from .workflow_preflight import WorkflowPreflightService
 from .saved_tasks import SavedTaskService
 from ..persistence.tube_racks import TubeRacks
 from ..persistence.user_frames import UserFrames
+from ..execution.handlers.centrifuge import CentrifugePoints
+from ..execution.handlers.shaker import load_shaker_stations
+
+
+logger = logging.getLogger(__name__)
 
 
 def create_application_services(
@@ -141,6 +147,30 @@ def create_application_services(
     )
     frames = UserFrames.for_profile(data_paths.profile_root, simulation)
     racks = TubeRacks(data_paths.profile_root / "racks", composition.list_actions, simulation=simulation, frames=frames)
+    centrifuge_points = {}
+    centrifuge_file = data_paths.profile_root / "centrifuge" / "points.toml"
+    for arm in ("left", "right"):
+        try:
+            centrifuge_points[arm] = CentrifugePoints.from_file(
+                centrifuge_file,
+                composition.list_actions(),
+                arm=arm,
+            )
+        except (OSError, TypeError, ValueError) as exc:
+            # Point files are optional profile data.  A missing or stale file
+            # must not prevent the application from starting; the action will
+            # report the exact missing point when a centrifuge stage runs.
+            logger.warning("Unable to load centrifuge points for %s: %s", arm, exc)
+            centrifuge_points[arm] = CentrifugePoints({})
+    shaker_stations = {}
+    shaker_file = data_paths.profile_root / "shakers" / "stations.toml"
+    try:
+        shaker_stations = load_shaker_stations(
+            shaker_file,
+            composition.list_actions(),
+        )
+    except (OSError, TypeError, ValueError) as exc:
+        logger.warning("Unable to load shaker stations: %s", exc)
     engine = ActionEngine(
         device_runtime,
         settings.execution,
@@ -154,6 +184,8 @@ def create_application_services(
         user_frames=frames,
         rack_velocity=settings.robot.move_velocity,
         robot_profile_id=robot_profile_id,
+        centrifuge_points=centrifuge_points,
+        shaker_stations=shaker_stations,
     )
     manager = ExecutionManager(
         engine=engine,

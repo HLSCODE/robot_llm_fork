@@ -247,6 +247,18 @@ def resolve_trajectory_control_policy(
     return _robot_stoppable_policy("trajectory.send")
 
 
+def resolve_centrifuge_control_policy(
+    _parameters: ActionParameters,
+) -> ActionControlPolicy:
+    return _robot_stoppable_policy("centrifuge.transfer")
+
+
+def resolve_shaker_control_policy(
+    _parameters: ActionParameters,
+) -> ActionControlPolicy:
+    return _robot_stoppable_policy("shaker.transfer")
+
+
 def _cooperative_policy(operation: str) -> ActionControlPolicy:
     return ActionControlPolicy(
         operation=operation,

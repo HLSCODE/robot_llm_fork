@@ -226,6 +226,8 @@ GUI 主要包含：
 - 执行日志
 - [机械臂示教工作区](docs/teaching.md)：单步移动、实测位姿/关节角、示教点保存；三维区域暂保留占位。
 - [固定试管架与阵列孔位](docs/tube-racks.md)：规格复用、孔位示教、单管与批量取放、中断后的库存核对。
+- [离心机试管转移](docs/centrifuge-transfers.md)：按 TJ_DebugStation 示教点编排振荡仪/离心机取放流程。
+- [振荡仪试管取放](docs/shaker-transfers.md)：每个孔位独立示教放入点和夹取点，按固定提拉距离完成取放。
 
 GUI 启动时会按配置初始化硬件；没有真实硬件时，请使用
 `uv run robot-llm --simulation` 做界面、接口和流程联调。

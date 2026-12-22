@@ -35,7 +35,7 @@ def test_categories_start_collapsed_and_group_all_action_types(library: ActionLi
     library.render_actions([action(kind) for kind in ActionType])
     tree = library.action_tree
     assert list(tree.category_items) == [category for category, _ in ACTION_LIBRARY_CATEGORIES]
-    assert [item.childCount() for item in tree.category_items.values()] == [2, 2, 1, 1, 3, 1]
+    assert [item.childCount() for item in tree.category_items.values()] == [2, 2, 1, 1, 3, 1, 2]
     assert all(not item.isExpanded() for item in tree.category_items.values())
     assert all(button.isHidden() for button in tree.create_buttons.values())
     assert all(str(item.childCount()) in item.text(0) for item in tree.category_items.values())
@@ -56,6 +56,23 @@ def test_empty_selection_prompts_for_category_before_create(library: ActionLibra
     library.category_menu.close()
     assert requested == [ActionType.VISION_CAPTURE]
     assert tree.currentItem() is tree.category_items[ActionType.VISION_CAPTURE]
+
+
+def test_shaker_and_centrifuge_share_the_workstation_transfer_category(
+    library: ActionLibraryView,
+) -> None:
+    library.render_actions(
+        [
+            action(ActionType.CENTRIFUGE_TRANSFER, "离心机节点"),
+            action(ActionType.SHAKER_TRANSFER, "振荡仪节点"),
+        ]
+    )
+    category = library.action_tree.category_items[ActionType.CENTRIFUGE_TRANSFER]
+    assert category.childCount() == 2
+    assert library.action_tree.category_items.get(ActionType.SHAKER_TRANSFER) is None
+    shaker_item = category.child(1)
+    library.action_tree.setCurrentItem(shaker_item)
+    assert library.current_category_type() is ActionType.CENTRIFUGE_TRANSFER
 
 
 def test_selection_drives_commands_even_after_toolbar_takes_focus(library: ActionLibraryView) -> None:

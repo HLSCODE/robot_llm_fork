@@ -228,6 +228,13 @@ _ACTION_SCHEMAS: dict[str, ActionTypeSchema] = {
                     "目标": _field("select", "目标", options=["阵列孔位"], default="阵列孔位"),
                     "rack": _field("select", "试管架工位", options_source="tube_racks", required=True),
                     "direction": _field("select", "取放方向", options=["放管", "取管"], required=True),
+                    "hole": _field(
+                        "integer",
+                        "指定孔位（可选）",
+                        minimum=1,
+                        maximum=10000,
+                        placeholder="留空按库存自动选择",
+                    ),
                     "stage": _field("select", "孔位步骤",
                                     options=["预留", "到孔上方", "下探", "抬升", "完成"], required=True),
                     ARM_SPEED_PERCENT: _ARM_SPEED_FIELD,
@@ -994,6 +1001,159 @@ _ACTION_SCHEMAS: dict[str, ActionTypeSchema] = {
                         ],
                         default="move_j",
                     ),
+                },
+            ),
+        },
+    },
+    ActionType.CENTRIFUGE_TRANSFER.value: {
+        "label": "离心机转移",
+        "description": "只负责离心机内部取管或放管；来源和目标由其他动作负责",
+        "variant_key": "route",
+        "variant_label": "转移流程",
+        "variants": {
+            "centrifuge_place": _variant(
+                "机械臂已夹持试管，将其插入离心机转子并退出",
+                {
+                    "route": _field(
+                        "select", "转移流程",
+                        options=[
+                            {"value": "centrifuge_place", "label": "放入离心机"},
+                            {"value": "centrifuge_pick", "label": "从离心机取出"},
+                        ], default="centrifuge_place",
+                    ),
+                    "stage": _field(
+                        "select", "执行阶段", required=True,
+                        options=[
+                            {"value": "centrifuge_via", "label": "离心机中转位"},
+                            {"value": "centrifuge_front", "label": "离心机孔口位"},
+                            {"value": "centrifuge_bottom", "label": "离心机完全插入位"},
+                            {"value": "release", "label": "释放试管"},
+                            {"value": "centrifuge_front_exit", "label": "退出离心机孔口"},
+                            {"value": "centrifuge_via_exit", "label": "返回离心机中转位"},
+                        ],
+                    ),
+                    "arm": _field("select", "机械臂", options=[
+                        {"value": "left", "label": "左臂"},
+                        {"value": "right", "label": "右臂"},
+                    ], default="left", required=True),
+                    "tool_id": _field(
+                        "select", "夹爪实例", options_source="tools:gripper",
+                        options_source_field="arm",
+                    ),
+                    ARM_SPEED_PERCENT: _ARM_SPEED_FIELD,
+                },
+            ),
+            "centrifuge_pick": _variant(
+                "从离心机转子夹取试管并退出；目标位置由后续动作负责",
+                {
+                    "route": _field(
+                        "select", "转移流程",
+                        options=[
+                            {"value": "centrifuge_place", "label": "放入离心机"},
+                            {"value": "centrifuge_pick", "label": "从离心机取出"},
+                        ], default="centrifuge_pick",
+                    ),
+                    "stage": _field(
+                        "select", "执行阶段", required=True,
+                        options=[
+                            {"value": "open", "label": "张开空爪"},
+                            {"value": "centrifuge_via", "label": "离心机中转位"},
+                            {"value": "centrifuge_lift", "label": "离心机提起位"},
+                            {"value": "centrifuge_pick", "label": "离心机抓取位"},
+                            {"value": "grip", "label": "夹取试管"},
+                            {"value": "centrifuge_lift_exit", "label": "提起试管"},
+                            {"value": "centrifuge_via_exit", "label": "返回离心机中转位"},
+                        ],
+                    ),
+                    "arm": _field("select", "机械臂", options=[
+                        {"value": "left", "label": "左臂"},
+                        {"value": "right", "label": "右臂"},
+                    ], default="right", required=True),
+                    "tool_id": _field(
+                        "select", "夹爪实例", options_source="tools:gripper",
+                        options_source_field="arm",
+                    ),
+                    ARM_SPEED_PERCENT: _ARM_SPEED_FIELD,
+                },
+            ),
+        },
+    },
+    ActionType.SHAKER_TRANSFER.value: {
+        "label": "振荡仪取放",
+        "description": "使用每个孔位独立示教的放入点和夹取点完成离心管取放",
+        "variant_key": "operation",
+        "variant_label": "操作",
+        "variants": {
+            "place": _variant(
+                "机械臂已夹持试管，压入指定孔位后释放",
+                {
+                    "operation": _field(
+                        "select", "操作", options=[
+                            {"value": "place", "label": "放入试管"},
+                            {"value": "pick", "label": "夹取试管"},
+                        ], default="place",
+                    ),
+                    "stage": _field(
+                        "select", "执行阶段", required=True,
+                        options=[
+                            {"value": "safe_in", "label": "进入安全位"},
+                            {"value": "place", "label": "移动到放入点"},
+                            {"value": "release", "label": "释放试管"},
+                            {"value": "safe_out", "label": "退出到安全位"},
+                        ], default="safe_in",
+                    ),
+                    "station_id": _field("text", "振荡仪工位", required=True,
+                                          placeholder="例如 shaker_1"),
+                    "hole_id": _field("text", "孔位", required=True,
+                                      placeholder="例如 hole_1"),
+                    "arm": _field(
+                        "select", "机械臂", required=True, options=[
+                            {"value": "left", "label": "左臂"},
+                            {"value": "right", "label": "右臂"},
+                        ], default="left",
+                    ),
+                    "tool_id": _field(
+                        "select", "夹爪实例", options_source="tools:gripper",
+                        options_source_field="arm",
+                    ),
+                    ARM_SPEED_PERCENT: _ARM_SPEED_FIELD,
+                },
+            ),
+            "pick": _variant(
+                "打开夹爪，移动到夹取点夹持，再按工位固定距离提起",
+                {
+                    "operation": _field(
+                        "select", "操作", options=[
+                            {"value": "place", "label": "放入试管"},
+                            {"value": "pick", "label": "夹取试管"},
+                        ], default="pick",
+                    ),
+                    "stage": _field(
+                        "select", "执行阶段", required=True,
+                        options=[
+                            {"value": "open", "label": "打开夹爪"},
+                            {"value": "safe_in", "label": "进入安全位"},
+                            {"value": "pick", "label": "移动到夹取点"},
+                            {"value": "grip", "label": "夹持试管"},
+                            {"value": "lift", "label": "固定高度提起"},
+                            {"value": "safe_out", "label": "退出到安全位"},
+                        ], default="open",
+                    ),
+                    "station_id": _field("text", "振荡仪工位", required=True,
+                                          placeholder="例如 shaker_1"),
+                    "hole_id": _field("text", "孔位", required=True,
+                                      placeholder="例如 hole_1"),
+                    "arm": _field(
+                        "select", "机械臂", required=True, options=[
+                            {"value": "left", "label": "左臂"},
+                            {"value": "right", "label": "右臂"},
+                        ], default="left",
+                    ),
+                    "tool_id": _field(
+                        "select", "夹爪实例", options_source="tools:gripper",
+                        options_source_field="arm",
+                    ),
+                    ARM_SPEED_PERCENT: _ARM_SPEED_FIELD,
                 },
             ),
         },

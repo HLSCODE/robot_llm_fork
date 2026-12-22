@@ -1,5 +1,3 @@
-from pathlib import Path
-
 import pytest
 from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
@@ -13,23 +11,33 @@ from src.persistence.tube_racks import TubeRacks
 
 @pytest.fixture
 def racks(tmp_path):
-    example = Path(__file__).resolve().parents[1] / "examples/racks/stations.toml"
-    text = example.read_text(encoding="utf-8")
-    station = text[text.index("[stations.tube_rack]") :]
     (tmp_path / "stations.toml").write_text(
-        text + "\n" + station.replace("[stations.tube_rack]", "[stations.spare]"),
+        "[specs.small]\nrows = 3\ncolumns = 4\n\n"
+        "[specs.large]\nrows = 10\ncolumns = 10\n\n"
+        "[stations.tube_rack]\nlabel = \"Tube rack\"\narm = \"left\"\n"
+        "spec = \"small\"\nclearance_mm = 35\n"
+        "corner_actions = [\"rack_a1\", \"rack_a4\", \"rack_c1\", \"rack_c4\"]\n\n"
+        "[stations.spare]\nlabel = \"Spare rack\"\narm = \"left\"\n"
+        "spec = \"small\"\nclearance_mm = 35\n"
+        "corner_actions = [\"rack_a1\", \"rack_a4\", \"rack_c1\", \"rack_c4\"]\n",
         encoding="utf-8",
     )
     actions = [
         ActionDefinition(
-            "o",
-            "架子首孔",
+            name,
+            name,
             ActionType.MOVE,
             {
                 "臂": "左",
                 "模式": "move_l",
-                "点位": [0] * 6,
+                "点位": list(pose),
             },
+        )
+        for name, pose in (
+            ("rack_a1", (0.00, 0.00, 0.10, 0, 0, 0)),
+            ("rack_a4", (0.00, 0.045, 0.10, 0, 0, 0)),
+            ("rack_c1", (0.030, 0.00, 0.10, 0, 0, 0)),
+            ("rack_c4", (0.030, 0.045, 0.10, 0, 0, 0)),
         )
     ]
     return TubeRacks(tmp_path, lambda: actions, simulation=True)
@@ -86,12 +94,12 @@ def test_pending_and_changed_layout_require_new_review(racks, monkeypatch):
         encoding="utf-8",
     )
     dialog.save.click()
-    assert "变化" in warnings[-1]
+    assert "changed" in warnings[-1]
     dialog.reload_button.click()
-    assert dialog.grid.slots == [None] * 96
+    assert dialog.grid.slots == [None] * 100
     dialog.full.click()
     dialog.save.click()
-    assert racks.status("tube_rack") == ("1" * 96, None)
+    assert racks.status("tube_rack") == ("1" * 100, None)
     dialog.deleteLater()
     app.processEvents()
 
@@ -102,7 +110,7 @@ def test_stale_draft_cannot_replace_later_inventory(racks):
     before = racks.snapshot("tube_rack")
     index, token = racks.reserve("tube_rack", geometry, True)
     racks.finish("tube_rack", index, token, True)
-    with pytest.raises(ValueError, match="重新载入"):
+    with pytest.raises(ValueError, match="reload"):
         racks.save_reviewed("tube_rack", geometry, before, {2})
     assert racks.status("tube_rack") == ("1" + "0" * 11, None)
 
@@ -143,9 +151,8 @@ def test_last_hole_on_scrolled_unequal_pitch_rack(racks):
     catalog = racks.directory / "stations.toml"
     catalog.write_text(
         catalog.read_text(encoding="utf-8")
-        .replace("rows = 3 ", "rows = 100 ")
-        .replace("columns = 4 ", "columns = 100 ")
-        .replace("column_pitch_mm = 15.0", "column_pitch_mm = 30.0"),
+        .replace("rows = 3", "rows = 100")
+        .replace("columns = 4", "columns = 100"),
         encoding="utf-8",
     )
     dialog = view.TubeRackDialog(racks, simulation=True, running=lambda: False)
@@ -153,7 +160,7 @@ def test_last_hole_on_scrolled_unequal_pitch_rack(racks):
     app.processEvents()
     face = dialog.rack_view
     layout = face.face_layout()
-    assert layout.dx == pytest.approx(2 * layout.dy)
+    assert layout.dx == pytest.approx(1.5 * layout.dy)
     target = layout.center(99, 99).toPoint()
     area = face.scroll_area
     area.ensureVisible(target.x(), target.y())

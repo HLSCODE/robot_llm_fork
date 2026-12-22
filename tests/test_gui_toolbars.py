@@ -61,7 +61,7 @@ class GuiToolbarTests(unittest.TestCase):
     def test_action_library_commands_are_icon_only_and_camera_state_is_visible(self) -> None:
         view = ActionLibraryView()
 
-        self.assertEqual(6, view.action_tree.topLevelItemCount())
+        self.assertEqual(7, view.action_tree.topLevelItemCount())
         self.assertIsNone(view.current_category_type())
         self.assertEqual("基础动作", view.header.title_label.text())
         self.assertFalse(view.edit_button.isEnabled())

@@ -134,7 +134,9 @@ class MainWindow(RoundedMainWindow):
             ActionType.VISION_CAPTURE: [],
             ActionType.VISION_RELOCALIZE: [],
             ActionType.VISION_MENISCUS: [],
-            ActionType.TRAJECTORY: []
+            ActionType.TRAJECTORY: [],
+            ActionType.CENTRIFUGE_TRANSFER: [],
+            ActionType.SHAKER_TRANSFER: [],
         }
         self.settings = services.settings
         self.robot_pose_cache: dict[str, list[float] | None] = {
@@ -1406,6 +1408,21 @@ class MainWindow(RoundedMainWindow):
             if not ok:
                 return None
             return ActionType.WAIT if selected == "等待" else ActionType.MANIPULATE
+
+        if category is ActionType.CENTRIFUGE_TRANSFER:
+            selected, ok = choose_item(
+                self,
+                "选择工位转移动作",
+                "请选择要编排的设备流程：",
+                ["离心机取放", "振荡仪取放"],
+            )
+            if not ok:
+                return None
+            return (
+                ActionType.CENTRIFUGE_TRANSFER
+                if selected == "离心机取放"
+                else ActionType.SHAKER_TRANSFER
+            )
 
         # 移动类需要选择具体类型。
         if category is ActionType.MOVE:

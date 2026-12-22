@@ -1,0 +1,36 @@
+# TJ_DebugStation 96/24 孔试管架配置。
+# 复制到当前 Robot Profile 的 racks/stations.toml 后，按现场实测修改 clearance_mm。
+# corner_actions 顺序固定为：A1、首行末孔、末行首孔、末行末孔；对应动作必须是 move_l。
+# 这些动作名与 TJ_DebugStation_96_Centrifuge_24_src_20261222/src/rack_grid.cpp 一致。
+
+[specs.tj_left96]
+rows = 12
+columns = 8
+
+[stations.tj_left96]
+label = "96孔试管架（左臂）"
+spec = "tj_left96"
+arm = "left"
+clearance_mm = 35.0
+corner_actions = [
+  "96孔试管架第一孔（第一排第一孔）夹取合拢位置_L_L",
+  "96孔试管架第8孔（第一排最后一孔）夹取合拢位置_L_L",
+  "96孔试管架第89孔（最后一排第一孔）夹取合拢位置_L_L",
+  "96孔试管架第96孔夹取合拢位置新_L_L",
+]
+
+[specs.tj_right24]
+rows = 6
+columns = 4
+
+[stations.tj_right24]
+label = "24孔试管架（右臂）"
+spec = "tj_right24"
+arm = "right"
+clearance_mm = 35.0
+corner_actions = [
+  "24孔试管架第一孔下放试管位置新_R_L",
+  "24孔试管架第4孔下放/抓取位置_R_L",
+  "24孔试管架第21孔下放/抓取位置_R_L",
+  "24孔试管架第24孔下放/抓取位置_R_L",
+]

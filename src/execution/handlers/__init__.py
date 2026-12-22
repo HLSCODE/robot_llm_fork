@@ -25,6 +25,8 @@ from .trajectory import (
     TrajectoryActionHandler,
     TrajectoryHandlerOptions,
 )
+from .centrifuge import CentrifugeHandler, CentrifugePoints
+from .shaker import ShakerHandler, ShakerHole, ShakerStation, load_shaker_stations
 from .vision import (
     VisionCaptureActionHandler,
     VisionRelocalizationActionHandler,
@@ -34,6 +36,12 @@ __all__ = [
     "BaseMoveActionHandler",
     "BodyMoveActionHandler",
     "ChangeToolActionHandler",
+    "CentrifugeHandler",
+    "CentrifugePoints",
+    "ShakerHandler",
+    "ShakerHole",
+    "ShakerStation",
+    "load_shaker_stations",
     "CircleDispenseActionHandler",
     "ExpressionDisplayActionHandler",
     "InspectActionHandler",

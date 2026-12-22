@@ -84,9 +84,14 @@ ACTION_TYPE_ICONS: dict[ActionType, IconName] = {
     ActionType.INSPECT: IconName.ACTION_INSPECT,
     ActionType.CHANGE_GUN: IconName.ACTION_TOOL_CHANGE,
     ActionType.VISION_CAPTURE: IconName.ACTION_VISION,
-    ActionType.VISION_MENISCUS: IconName.ACTION_VISION,
+    # Liquid-level detection is a pipetting/measurement operation, not a
+    # generic camera capture; keeping it distinct also makes action lists
+    # scannable when the two vision actions appear together.
+    ActionType.VISION_MENISCUS: IconName.ACTION_PIPETTE,
     ActionType.VISION_RELOCALIZE: IconName.ACTION_LOCATE,
     ActionType.TRAJECTORY: IconName.ACTION_TRAJECTORY,
+    ActionType.CENTRIFUGE_TRANSFER: IconName.ACTION_ARM_MOVE,
+    ActionType.SHAKER_TRANSFER: IconName.ACTION_CIRCLE_DISPENSE,
 }
 
 

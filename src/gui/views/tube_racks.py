@@ -15,7 +15,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ...domain.tube_rack import RackGeometry
+from ...domain.tube_rack import FourCornerRackGeometry
 from ...persistence.tube_racks import InventorySnapshot, TubeRacks
 from ..app_dialogs import AppDialog, ask_confirmation, show_warning
 from ..theme import set_theme_role
@@ -99,7 +99,7 @@ class TubeRackDialog(AppDialog):
         self.running = running
         self.mode = "仿真库存" if simulation else "真机库存"
         self.station = ""
-        self.geometry_record: RackGeometry | None = None
+        self.geometry_record: FourCornerRackGeometry | None = None
         self.baseline: InventorySnapshot | None = None
         self.initial: list[bool | None] = []
         self.setWindowTitle(f"试管架管理 · {self.mode}")
@@ -222,9 +222,10 @@ class TubeRackDialog(AppDialog):
         self.initial = initial
         self.rack_view.set_pitch(geometry.row_pitch_mm, geometry.column_pitch_mm)
         self.grid.load(geometry.columns, initial.copy())
+        layout_hint = "四角示教 · 估算行距 / 列距 "
         self.description.setText(
             f"{station}  ·  {geometry.rows} 行 × {geometry.columns} 列  ·  "
-            f"行距 / 列距 {geometry.row_pitch_mm:g} / {geometry.column_pitch_mm:g} mm\n{status}"
+            f"{layout_hint}{geometry.row_pitch_mm:g} / {geometry.column_pitch_mm:g} mm\n{status}"
         )
         self.save.setText("初始化库存…" if baseline is None else "保存盘点…")
         self._update_controls()

@@ -27,6 +27,8 @@ ACTION_TYPE_LABELS = {
     ActionType.VISION_RELOCALIZE: "视觉重定位",
     ActionType.VISION_MENISCUS: "离心管液面检测",
     ActionType.TRAJECTORY: "轨迹",
+    ActionType.CENTRIFUGE_TRANSFER: "离心机转移",
+    ActionType.SHAKER_TRANSFER: "振荡仪取放",
 }
 
 

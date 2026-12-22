@@ -12,6 +12,8 @@
 | [web/test_client.html](web/test_client.html) | WebSocket 浏览器测试客户端 |
 | [web/test_panel.html](web/test_panel.html) | 浏览器端机器人控制测试面板 |
 | [network/udp-receiver.py](network/udp-receiver.py) | 独立 UDP 位置信息接收工具 |
+| [racks/tj_debug_station.toml](racks/tj_debug_station.toml) | TJ_DebugStation 试管架四角示教配置模板 |
+| [shakers/stations.toml](shakers/stations.toml) | 振荡仪工位、两点位孔位和固定提拉距离配置示例 |
 
 ## 使用约定
 

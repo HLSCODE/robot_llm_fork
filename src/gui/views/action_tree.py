@@ -21,12 +21,14 @@ ACTION_LIBRARY_CATEGORIES: tuple[tuple[ActionType, str], ...] = (
     (ActionType.CHANGE_GUN, "换枪类"),
     (ActionType.VISION_CAPTURE, "视觉类"),
     (ActionType.TRAJECTORY, "轨迹类"),
+    (ActionType.CENTRIFUGE_TRANSFER, "工位转移类"),
 )
 _CATEGORY_ALIASES = {
     ActionType.BASE_MOVE: ActionType.MOVE,
     ActionType.WAIT: ActionType.MANIPULATE,
     ActionType.VISION_RELOCALIZE: ActionType.VISION_CAPTURE,
     ActionType.VISION_MENISCUS: ActionType.VISION_CAPTURE,
+    ActionType.SHAKER_TRANSFER: ActionType.CENTRIFUGE_TRANSFER,
 }
 _DATA_ROLE = Qt.ItemDataRole.UserRole
 

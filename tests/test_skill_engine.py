@@ -76,6 +76,19 @@ def _skill_with_action_types(*action_types: object) -> Skill:
                 "station_name": "station-a",
             },
             ActionType.TRAJECTORY: {"file_path": "trajectory.json"},
+            ActionType.CENTRIFUGE_TRANSFER: {
+                "route": "centrifuge_place",
+                "stage": "centrifuge_via",
+                "arm": "left",
+                "tool_id": "gripper",
+            },
+            ActionType.SHAKER_TRANSFER: {
+                "operation": "place",
+                "stage": "safe_in",
+                "station_id": "shaker_1",
+                "hole_id": "hole_1",
+                "arm": "left",
+            },
         }.get(action_type, {})
 
     return Skill(
