@@ -171,6 +171,111 @@ def test_rotation_timeout_and_cancellation_stop_without_replay():
     assert bus.writes[-1] == (0x0502, 1)
 
 
+@pytest.mark.parametrize("start,relative,actual", [
+    (0, False, 899),       # 89.9° for a 90° target
+    (0, False, 905),       # upper boundary
+    (-1800, True, -905),   # lower boundary on a negative cumulative target
+    (11696, True, 12595),  # nonzero starting angle after several turns
+])
+def test_rotation_accepts_reached_feedback_within_half_degree(start, relative, actual):
+    bus = Bus()
+    bus.registers[0x0208] = start & 0xFFFF
+    gripper = RGDGripper(bus, configuration(rotation_units_per_degree=10))
+
+    def reached_with_offset():
+        bus.registers[0x0208] = actual & 0xFFFF
+
+    with patch("src.devices.tools.dh_rgd.driver.time.monotonic", side_effect=[0, 0, 61]), patch(
+        "src.devices.tools.dh_rgd.driver.time.sleep"
+    ):
+        gripper.rotate(90, relative=relative, checkpoint=reached_with_offset)
+    assert bus.writes[-1] == (0x0109 if relative else 0x0105, 900)
+
+
+@pytest.mark.parametrize("scale,angle,actual", [
+    (10, 90, 906),   # 0.6° error
+    (1, 90, 89),     # a single count on coarse firmware is already 1°
+    (10, 450, 900),  # correct single-turn angle, wrong accumulated angle
+    (10, 0.5, 0),    # stale reached state at the start of a small movement
+])
+def test_rotation_rejects_out_of_tolerance_or_stale_feedback(scale, angle, actual):
+    bus = Bus()
+    gripper = RGDGripper(bus, configuration(rotation_units_per_degree=scale))
+
+    def stale_feedback():
+        bus.registers[0x0208] = actual
+
+    with patch("src.devices.tools.dh_rgd.driver.time.monotonic", side_effect=[0, 0, 61]), patch(
+        "src.devices.tools.dh_rgd.driver.time.sleep"
+    ), pytest.raises(TimeoutError, match="旋转"):
+        gripper.rotate(angle, checkpoint=stale_feedback)
+    assert bus.writes[-1] == (0x0502, 1)
+
+
+def test_small_rotation_accepts_offset_only_after_motion():
+    bus = Bus()
+    gripper = RGDGripper(bus, configuration(rotation_units_per_degree=10))
+    samples = iter([(1, 0), (0, 2), (1, 4)])
+
+    def next_feedback():
+        bus.registers[0x020B], bus.registers[0x0208] = next(samples)
+
+    with patch(
+        "src.devices.tools.dh_rgd.driver.time.monotonic", side_effect=[0, 0, 1, 2, 61]
+    ), patch("src.devices.tools.dh_rgd.driver.time.sleep"):
+        gripper.rotate(0.5, relative=True, checkpoint=next_feedback)
+    assert bus.registers[0x0208] == 4
+    assert bus.writes[-1] == (0x0109, 5)
+
+
+def test_relative_rotation_timeout_records_signed_feedback_without_replaying(caplog):
+    bus = Bus()
+    bus.registers[0x0208] = (-1800) & 0xFFFF
+    gripper = RGDGripper(bus, configuration(rotation_units_per_degree=10))
+
+    def reached_with_offset():
+        bus.registers[0x0208] = (-906) & 0xFFFF
+
+    with caplog.at_level("INFO"), patch(
+        "src.devices.tools.dh_rgd.driver.time.monotonic", side_effect=[0, 0, 1, 61]
+    ), patch("src.devices.tools.dh_rgd.driver.time.sleep"), pytest.raises(
+        TimeoutError, match="旋转"
+    ):
+        gripper.rotate(90, relative=True, checkpoint=reached_with_offset)
+
+    assert bus.writes.count((0x0109, 900)) == 1
+    assert bus.writes[-1] == (0x0502, 1)
+    for field in ("mode=relative", "start=-1800", "target=-900", "state=1",
+                  "last_reached=-906", "error_units=-6", "reached_polls=2"):
+        assert field in caplog.text
+
+
+def test_rotation_timeout_distinguishes_moving_from_reached(caplog):
+    bus = Bus()
+    bus.registers[0x020B] = 0
+    gripper = RGDGripper(bus, configuration())
+    with caplog.at_level("INFO"), patch(
+        "src.devices.tools.dh_rgd.driver.time.monotonic", side_effect=[0, 0, 61]
+    ), patch("src.devices.tools.dh_rgd.driver.time.sleep"), pytest.raises(
+        TimeoutError, match="旋转"
+    ):
+        gripper.rotate(90)
+    assert "state=0" in caplog.text
+    assert "moving_polls=1" in caplog.text
+    assert "reached_polls=0" in caplog.text
+    assert "last_reached=None" in caplog.text
+
+
+def test_init_timeout_identifies_operation():
+    bus = Bus()
+    bus.registers[0x020A] = 0
+    with patch("src.devices.tools.dh_rgd.driver.time.monotonic", side_effect=[0, 0, 61]), patch(
+        "src.devices.tools.dh_rgd.driver.time.sleep"
+    ), pytest.raises(TimeoutError, match="初始化"):
+        RGDGripper(bus, configuration()).initialize()
+    assert bus.writes == [(0x0100, 1)]
+
+
 def test_crc_station_and_angle_validation():
     bus = Bus()
     gripper = RGDGripper(bus, configuration())
