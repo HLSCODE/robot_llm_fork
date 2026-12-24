@@ -15,6 +15,8 @@ import pytest
 from src.application import create_application_services
 from src.application.saved_tasks import TaskServiceError
 from src.configuration.settings import ApplicationSettings
+from src.devices import MotionMode
+from src.devices.runtime.fakes import SimulatedRobotSystem
 from src.domain.holes import AUTO_SHAKER_HOLE, REMOTE_SHAKER_HOLE
 from src.domain.models import ActionDefinition, ActionType
 from src.domain.outputs import NodeOutput
@@ -401,6 +403,38 @@ def test_auto_shaker_order_overrides_and_retry_do_not_change_saved_mode(app):
         n.definition.parameters["hole_id"] == AUTO_SHAKER_HOLE
         for n in app.composition.load_workflow("place-auto").root.children
     )
+
+
+def test_remote_override_uses_selected_hole_for_both_vertical_paths(app):
+    send = controller(app)
+    stock = app.shaker_inventory
+    stock.initialize("shake", stock.geometry("shake"), set())
+    save_shaker_task(app, "place-auto")
+    save_shaker_task(app, "pick-auto", "pick")
+
+    # The profile omits approach_height_mm. A4 has different place and pick XYs.
+    for operation, x, heights in [
+        ("place", 0.1, [0.05, 0.0, 0.05]),
+        ("pick", 0.0, [0.05, 0.0, 0.02, 0.05]),
+    ]:
+        with patch.object(
+            SimulatedRobotSystem,
+            "move_to_pose",
+            autospec=True,
+            side_effect=SimulatedRobotSystem.move_to_pose,
+        ) as move:
+            send("task.run", operation, task=f"{operation}-auto", holes={"shake": "A4"})
+            run = app.execution.wait(5)
+        assert run.state.value == "succeeded", run.error
+        assert run.outputs["hole"] == "A4"
+        assert all(call.args[3] is MotionMode.LINEAR for call in move.call_args_list)
+        common = [0.0, 0.0, 0.0]
+        assert [call.args[2].to_list()[:3] for call in move.call_args_list] == [
+            common,
+            *([x, 0.2, z] for z in heights),
+            common,
+        ]
+    assert stock.status("shake") == ("00000", None)
 
 
 def test_auto_shaker_simulates_all_iterations_before_moving_and_reports_real_holes(app):

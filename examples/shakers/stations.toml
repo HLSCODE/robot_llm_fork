@@ -2,12 +2,13 @@
 #
 # 复制到 data/profiles/<robot-profile>/shakers/stations.toml 后使用。
 # 这里不直接保存坐标，而是引用动作库中已经示教完成的 MOVE 动作：
-# - safe_action：进入/退出振荡仪的安全中转位；
+# - safe_action：整个工位共用的进出中转位，不是各孔的正上方点；
 # - 每个孔位同时配置 place_action（放入/压管点）和
 #   pick_action（夹取点）。
 #
-# lift_distance_mm 是夹取成功后沿基坐标系 Z 正方向提起的固定距离。
-# 该值只用于 pick 路由的 lift 阶段，单位为毫米。
+# 每孔正上方点自动从对应的 place_action / pick_action 沿基坐标系 +Z 计算。
+# 两项高度均为相对距离（0 < mm <= 500），不是绝对 Z 坐标，也不相加。
+# 下列数值为示例，使用前请按现场净空和机械臂行程核对。
 #
 # 自动选孔只访问下面实际声明的孔，按 TOML 声明顺序（不按孔名或坐标排序）。
 # 在“设备 → 试管架与振荡仪管理”盘点后，同次取放的所有阶段都选“自动选择孔位”。
@@ -17,7 +18,8 @@
 label = "振荡仪 1"
 arm = "left"
 safe_action = "振荡仪安全中转位"
-lift_distance_mm = 20.0
+approach_height_mm = 50.0  # 进出孔位的过渡高度；省略时默认 50 mm
+lift_distance_mm = 20.0    # 夹取后先提起的距离；不足过渡高度时，退出阶段继续上升
 
 [stations.shaker_1.holes.hole_1]
 label = "孔位 1"

@@ -1119,12 +1119,12 @@ _ACTION_SCHEMAS: dict[str, ActionTypeSchema] = {
     },
     ActionType.SHAKER_TRANSFER.value: {
         "label": "振荡仪取放",
-        "description": "使用每个孔位独立示教的放入点和夹取点完成离心管取放",
+        "description": "按放入点或夹取点自动计算孔位上方点，沿基坐标系 Z 轴直线进出",
         "variant_key": "operation",
         "variant_label": "操作",
         "variants": {
             "place": _variant(
-                "机械臂已夹持试管，压入指定孔位后释放",
+                "机械臂已夹持试管，垂直放入并释放，退出时先上升再回安全位",
                 {
                     "operation": _field(
                         "select", "操作", options=[
@@ -1136,7 +1136,7 @@ _ACTION_SCHEMAS: dict[str, ActionTypeSchema] = {
                         "select", "执行阶段", required=True,
                         options=[
                             {"value": "safe_in", "label": "进入安全位"},
-                            {"value": "place", "label": "移动到放入点"},
+                            {"value": "place", "label": "经孔位上方下降到放入点"},
                             {"value": "release", "label": "释放试管"},
                             {"value": "safe_out", "label": "退出到安全位"},
                         ], default="safe_in",
@@ -1145,7 +1145,7 @@ _ACTION_SCHEMAS: dict[str, ActionTypeSchema] = {
                 },
             ),
             "pick": _variant(
-                "打开夹爪，移动到夹取点夹持，再按工位固定距离提起",
+                "打开夹爪，垂直下降到夹取点夹持，提起并退到安全位",
                 {
                     "operation": _field(
                         "select", "操作", options=[
@@ -1158,7 +1158,7 @@ _ACTION_SCHEMAS: dict[str, ActionTypeSchema] = {
                         options=[
                             {"value": "open", "label": "打开夹爪"},
                             {"value": "safe_in", "label": "进入安全位"},
-                            {"value": "pick", "label": "移动到夹取点"},
+                            {"value": "pick", "label": "经孔位上方下降到夹取点"},
                             {"value": "grip", "label": "夹持试管"},
                             {"value": "lift", "label": "固定高度提起"},
                             {"value": "safe_out", "label": "退出到安全位"},

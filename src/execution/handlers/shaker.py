@@ -55,6 +55,14 @@ from ..handler_api import (
     ActionTimeoutError,
 )
 
+_DEFAULT_APPROACH_HEIGHT_MM = 50.0
+_DEFAULT_LIFT_DISTANCE_MM = 20.0
+
+
+def _raised_pose(pose: tuple[float, ...], distance_mm: float) -> tuple[float, ...]:
+    """Offset along base Z without changing the taught XY or tool orientation."""
+    return (*pose[:2], pose[2] + distance_mm / 1000.0, *pose[3:])
+
 
 @dataclass(frozen=True, slots=True)
 class ShakerHole:
@@ -90,14 +98,15 @@ class ShakerHole:
 
 @dataclass(frozen=True, slots=True)
 class ShakerStation:
-    """A named shaker station with a shared safe pose and fixed lift distance."""
+    """A shared transit pose, with local vertical approaches at each taught hole."""
 
     station_id: str
     arm: ArmId
     safe_pose: tuple[float, ...]
     holes: Mapping[str, ShakerHole]
-    lift_distance_mm: float = 20.0
+    lift_distance_mm: float = _DEFAULT_LIFT_DISTANCE_MM
     label: str = ""
+    approach_height_mm: float = _DEFAULT_APPROACH_HEIGHT_MM
 
     def __post_init__(self) -> None:
         station_id = str(self.station_id).strip()
@@ -106,13 +115,16 @@ class ShakerStation:
         object.__setattr__(self, "station_id", station_id)
         object.__setattr__(self, "arm", shaker_arm(self.arm))
         object.__setattr__(self, "safe_pose", _parse_pose(self.safe_pose, "safe_pose"))
-        try:
-            lift = float(self.lift_distance_mm)
-        except (TypeError, ValueError) as exc:
-            raise ValueError("shaker lift_distance_mm must be numeric") from exc
-        if not math.isfinite(lift) or lift <= 0 or lift > 500:
-            raise ValueError("shaker lift_distance_mm must be between 0 and 500")
-        object.__setattr__(self, "lift_distance_mm", lift)
+        for name, value in (
+            ("lift_distance_mm", self.lift_distance_mm),
+            ("approach_height_mm", self.approach_height_mm),
+        ):
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not 0 < value <= 500
+            ):
+                raise ValueError(f"振荡仪 {station_id} 的 {name} 必须大于 0 且不超过 500 mm")
         normalized: dict[str, ShakerHole] = {}
         for hole_id, hole in self.holes.items():
             key = str(hole_id).strip()
@@ -158,9 +170,12 @@ class ShakerStation:
             ) from exc
 
     def lift_pose(self, hole_id: str) -> tuple[float, ...]:
-        pose = list(self.hole(hole_id).pick_pose)
-        pose[2] += self.lift_distance_mm / 1000.0
-        return tuple(pose)
+        return _raised_pose(self.hole(hole_id).pick_pose, self.lift_distance_mm)
+
+    def approach_pose(self, hole_id: str, *, placing: bool) -> tuple[float, ...]:
+        hole = self.hole(hole_id)
+        target = hole.place_pose if placing else hole.pick_pose
+        return _raised_pose(target, self.approach_height_mm)
 
 
 def load_shaker_stations(
@@ -219,17 +234,25 @@ def _station_from_document(
             coordinate=raw_hole.get("coordinate", ""),
             label=str(raw_hole.get("label", "")).strip(),
         )
-    lift = document.get("lift_distance_mm", 20.0)
-    if not isinstance(lift, (int, float, str)) or isinstance(lift, bool):
-        raise ValueError("shaker lift_distance_mm must be numeric")
     return ShakerStation(
         station_id=station_id,
         label=str(document.get("label", "")),
         arm=arm,
         safe_pose=safe_pose,
         holes=holes,
-        lift_distance_mm=float(lift),
+        lift_distance_mm=_config_mm(document, "lift_distance_mm", _DEFAULT_LIFT_DISTANCE_MM),
+        approach_height_mm=_config_mm(document, "approach_height_mm", _DEFAULT_APPROACH_HEIGHT_MM),
     )
+
+
+def _config_mm(document: Mapping[str, object], name: str, default: float) -> float:
+    value = document.get(name, default)
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        raise ValueError(f"振荡仪 {name} 必须是数值（毫米）")
+    try:
+        return float(value)
+    except (OverflowError, ValueError) as exc:
+        raise ValueError(f"振荡仪 {name} 必须是数值（毫米）") from exc
 
 
 def _actions_by_name(
@@ -357,7 +380,7 @@ class ShakerHandler:
                 context.log(f"振荡仪 {step.station_id}：选中孔位 {self.current.hole_id}", "info")
             selected = self.current
             hole_id = selected.hole_id
-            self._execute_stage(station, hole_id, step.arm, step.stage, parameters, context)
+            self._execute_stage(station, hole_id, step, parameters, context)
             if following is None:
                 if selected.reservation is not None:
                     assert self._inventory is not None
@@ -404,31 +427,17 @@ class ShakerHandler:
         self,
         station: ShakerStation,
         hole_id: str,
-        arm: ArmId,
-        stage: str,
+        step: ShakerStep,
         parameters: ActionParameters,
         context: ActionExecutionContext,
     ) -> None:
+        stage = step.stage
         if stage in {"open", "release", "grip"}:
-            gripper = self._resolve_gripper(arm, parameters)
+            gripper = self._resolve_gripper(step.arm, parameters)
             operation = gripper.open if stage in {"open", "release"} else gripper.grip
             context.invoke(f"{self._OPERATION}.{stage}", operation)
             return
-        hole = station.hole(hole_id)
-        if stage in {"safe_in", "safe_out"}:
-            pose = station.safe_pose
-            mode = MotionMode.LINEAR
-        elif stage == "place":
-            pose = hole.place_pose
-            mode = hole.place_mode
-        elif stage == "pick":
-            pose = hole.pick_pose
-            mode = hole.pick_mode
-        elif stage == "lift":
-            pose = station.lift_pose(hole_id)
-            mode = hole.pick_mode
-        else:
-            raise ValueError(f"unsupported shaker stage: {stage}")
+
         motion = self._runtime.require(ROBOT_SYSTEM, ArmMotion)
         speed = arm_speed_override(parameters)
         options = MotionOptions(
@@ -437,12 +446,37 @@ class ShakerHandler:
             connected=False,
             blend_radius=0,
         )
-        context.invoke(
-            f"{self._OPERATION}.{stage}",
-            lambda: motion.move_to_pose(
-                arm, CartesianPose.from_iterable(pose), mode, options
-            ),
-        )
+
+        def move(
+            segment: str, pose: tuple[float, ...], mode: MotionMode = MotionMode.LINEAR
+        ) -> None:
+            # Keep a checkpoint on both sides of every blocking device call.
+            target = CartesianPose.from_iterable(pose)
+            context.invoke(
+                f"{self._OPERATION}.{segment}",
+                lambda: motion.move_to_pose(step.arm, target, mode, options),
+            )
+
+        if stage == "safe_in":
+            move(stage, station.safe_pose)
+        elif stage in {"place", "pick"}:
+            hole = station.hole(hole_id)
+            # The taught mode only applies to transit. Never use joint motion in the hole.
+            move(
+                f"{stage}.approach",
+                station.approach_pose(hole_id, placing=step.placing),
+                hole.place_mode if step.placing else hole.pick_mode,
+            )
+            move(stage, hole.place_pose if step.placing else hole.pick_pose)
+        elif stage == "lift":
+            move(stage, station.lift_pose(hole_id))
+        elif stage == "safe_out":
+            # A pick may already have lifted past the approach point. Never descend to it.
+            if step.placing or station.lift_distance_mm < station.approach_height_mm:
+                move("safe_out.retreat", station.approach_pose(hole_id, placing=step.placing))
+            move(stage, station.safe_pose)
+        else:
+            raise ValueError(f"unsupported shaker stage: {stage}")
 
     def _resolve_gripper(self, arm: ArmId, parameters: ActionParameters) -> Gripper:
         routing = end_effectors(self._runtime)
