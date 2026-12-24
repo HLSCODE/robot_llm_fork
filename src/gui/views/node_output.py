@@ -30,8 +30,10 @@ class NodeOutputEditor(QWidget):
         form = QFormLayout(self.details)
         form.setContentsMargins(0, 0, 0, 0)
         form.setSpacing(8)
-        self.name = QLineEdit(output.name if output else "vision_result")
-        self.name.setPlaceholderText("例如 tube_liquid_level")
+        shaker = action_type is ActionType.SHAKER_TRANSFER
+        default_name = "shaker_result" if shaker else "vision_result"
+        self.name = QLineEdit(output.name if output else default_name)
+        self.name.setPlaceholderText("例如 shaker_hole" if shaker else "例如 tube_liquid_level")
         form.addRow("输出名称", self.name)
         self.field = QComboBox()
         self.field.setEditable(True)
@@ -54,12 +56,22 @@ class NodeOutputEditor(QWidget):
                 ("未检出原因", "reason"),
             ):
                 self.field.addItem(label, "/" + field)
-        self.field.addItem("处理帧数", "/frames_processed")
-        self.field.addItem("推理次数", "/inference_count")
-        self.field.addItem("处理耗时（秒）", "/duration_seconds")
-        self.field.setToolTip(
-            "可选择现有字段，或输入 JSON Pointer，例如 /height；不会创建检测数据。"
-        )
+        if shaker:
+            self.field.addItem("实际孔位坐标", "/coordinate")
+            self.field.addItem("实际孔位 ID", "/hole_id")
+            self.field.addItem("振荡仪工位 ID", "/station_id")
+            self.field.addItem("取放操作", "/operation")
+            self.field.addItem("执行阶段", "/stage")
+            self.field.setToolTip(
+                "建议在退出到安全位节点输出；未配置坐标的自定义孔位请使用孔位 ID。"
+            )
+        else:
+            self.field.addItem("处理帧数", "/frames_processed")
+            self.field.addItem("推理次数", "/inference_count")
+            self.field.addItem("处理耗时（秒）", "/duration_seconds")
+            self.field.setToolTip(
+                "可选择现有字段，或输入 JSON Pointer，例如 /height；不会创建检测数据。"
+            )
         if output and output.field:
             index = self.field.findData(output.field)
             if index >= 0:

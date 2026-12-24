@@ -18,6 +18,7 @@ from ..devices.runtime.ids import (
     RELAY_BANK,
     ROBOT_SYSTEM,
 )
+from ..domain.holes import require_bound_shaker_hole
 
 
 ActionParameters = Mapping[str, Any]
@@ -254,8 +255,9 @@ def resolve_centrifuge_control_policy(
 
 
 def resolve_shaker_control_policy(
-    _parameters: ActionParameters,
+    parameters: ActionParameters,
 ) -> ActionControlPolicy:
+    require_bound_shaker_hole(parameters)
     return _robot_stoppable_policy("shaker.transfer")
 
 

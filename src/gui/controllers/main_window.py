@@ -711,7 +711,7 @@ class MainWindow(RoundedMainWindow):
             self.refresh_arm_poses,
         )
         device_menu.addAction(panel_actions["controls"])
-        self._add_menu_action(device_menu, "device.tube_racks", "试管架管理…", self.manage_tube_racks)
+        self._add_menu_action(device_menu, "device.tube_racks", "试管架与振荡仪管理…", self.manage_tube_racks)
         self._add_menu_action(device_menu, "device.user_frames", "用户坐标系管理…", self.manage_user_frames)
 
         help_menu = menubar.addMenu("帮助")
@@ -759,8 +759,13 @@ class MainWindow(RoundedMainWindow):
 
     def manage_tube_racks(self) -> None:
         dialog = TubeRackDialog(
-            self._services.racks, simulation=self._services.simulation,
-            running=lambda: self._services.execution.snapshot().active, parent=self,
+            self._services.racks,
+            simulation=self._services.simulation,
+            shaker_inventory=self._services.shaker_inventory,
+            shaker_choices=self._services.shaker_choices,
+            last_run_id=lambda: self._services.execution.snapshot().run_id,
+            running=lambda: self._services.execution.snapshot().active,
+            parent=self,
         )
         try:
             dialog.exec()
@@ -1101,6 +1106,7 @@ class MainWindow(RoundedMainWindow):
             station_choices_reader=self._services.vision.list_station_choices,
             camera_choices_reader=self._camera_choices,
             rack_choices_reader=self._services.racks.station_choices,
+            shaker_choices=self._services.shaker_choices,
             frames=self._services.user_frames,
             tool_choices_reader=self._services.manual_control.end_effectors.choices,
             tool_description_reader=self._services.manual_control.end_effectors.describe_tool,
@@ -1260,6 +1266,7 @@ class MainWindow(RoundedMainWindow):
             station_choices_reader=self._services.vision.list_station_choices,
             camera_choices_reader=self._camera_choices,
             rack_choices_reader=self._services.racks.station_choices,
+            shaker_choices=self._services.shaker_choices,
             frames=self._services.user_frames,
             tool_choices_reader=self._services.manual_control.end_effectors.choices,
             tool_description_reader=self._services.manual_control.end_effectors.describe_tool,
@@ -2126,6 +2133,7 @@ class MainWindow(RoundedMainWindow):
             station_choices_reader=self._services.vision.list_station_choices,
             camera_choices_reader=self._camera_choices,
             rack_choices_reader=self._services.racks.station_choices,
+            shaker_choices=self._services.shaker_choices,
             frames=self._services.user_frames,
             tool_choices_reader=self._services.manual_control.end_effectors.choices,
             tool_description_reader=self._services.manual_control.end_effectors.describe_tool,

@@ -3,6 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+from PySide6.QtCore import QEvent
 from PySide6.QtWidgets import QApplication
 from PySide6.QtGui import QFont, QFontDatabase
 
@@ -18,6 +19,7 @@ from src.gui.views import WorkflowCanvasWidget
 def application():
     app = QApplication.instance() or QApplication([])
     yield app
+    app.sendPostedEvents(None, QEvent.Type.DeferredDelete)
     app.processEvents()
 
 
@@ -45,6 +47,7 @@ def test_output_editor_is_opt_in_and_roundtrips(application):
         (ActionType.VISION_RELOCALIZE, False, False),
         (ActionType.VISION_RELOCALIZE, True, True),
         (ActionType.VISION_MENISCUS, True, True),
+        (ActionType.SHAKER_TRANSFER, True, True),
     ],
 )
 def test_only_output_capable_workflow_nodes_show_export_controls(
@@ -53,6 +56,17 @@ def test_only_output_capable_workflow_nodes_show_export_controls(
     dialog = ActionConfigDialog(action_type, allow_node_output=allow)
     assert (dialog.output_editor is not None) is shown
     dialog.close()
+    dialog.deleteLater()
+
+
+def test_shaker_output_offers_actual_hole_and_not_vision_fields(application):
+    editor = NodeOutputEditor(action_type=ActionType.SHAKER_TRANSFER)
+    assert editor.field.findData("/frames_processed") < 0
+    assert editor.field.findData("/hole_id") >= 0
+    editor.enabled.setChecked(True)
+    editor.field.setCurrentIndex(editor.field.findData("/coordinate"))
+    assert editor.value() == NodeOutput("shaker_result", "/coordinate")
+    editor.deleteLater()
 
 
 def test_meniscus_editor_uses_logical_camera_and_offers_measurement_fields(application):
@@ -84,6 +98,7 @@ def test_meniscus_editor_uses_logical_camera_and_offers_measurement_fields(appli
     ):
         assert dialog.output_editor.field.findData("/" + field) >= 0
     dialog.close()
+    dialog.deleteLater()
 
 
 def test_node_export_is_separate_from_action_definition(application):
@@ -103,6 +118,7 @@ def test_node_export_is_separate_from_action_definition(application):
     assert dialog.get_node_output() == NodeOutput("tube", "/height")
     assert "output" not in dialog.get_action_definition().to_dict()
     dialog.close()
+    dialog.deleteLater()
 
 
 def test_canvas_output_edit_undo_and_redo(application):
@@ -131,6 +147,7 @@ def test_canvas_output_edit_undo_and_redo(application):
         == binding
     )
     canvas.close()
+    canvas.deleteLater()
 
 
 @pytest.mark.parametrize("theme", ["light", "dark"])
@@ -172,6 +189,7 @@ def test_output_form_has_no_overlaps_in_both_themes(application, theme):
         assert dialog.grab().save(str(directory / f"node-output-{theme}.png"))
     finally:
         dialog.close()
+        dialog.deleteLater()
         application.setPalette(original)
         application.setStyleSheet(original_style)
         application.setFont(original_font)

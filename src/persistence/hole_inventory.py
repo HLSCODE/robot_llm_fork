@@ -1,0 +1,224 @@
+"""Profile- and mode-local storage shared by rectangular racks and taught shakers."""
+
+from __future__ import annotations
+
+from abc import ABC, abstractmethod
+from collections.abc import Iterator, Mapping
+from contextlib import closing, contextmanager
+from dataclasses import asdict, dataclass
+import json
+from pathlib import Path
+import sqlite3
+from uuid import uuid4
+
+from ..domain.hole_inventory import InventoryLayout, ShakerLayout, select_hole_index, updated_slots
+
+
+class InventoryRequestError(ValueError):
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+@dataclass(frozen=True)
+class InventorySnapshot:
+    geometry_json: str
+    slots: str
+    pending: int | None
+    token: str | None
+
+    def matches_layout(self, geometry: InventoryLayout) -> bool:
+        try:
+            stored = json.loads(self.geometry_json)
+        except (TypeError, ValueError):
+            return False
+        return stored == json.loads(json.dumps(asdict(geometry)))
+
+    def valid_for_size(self, size: int) -> bool:
+        if (
+            not isinstance(self.slots, str)
+            or len(self.slots) != size
+            or set(self.slots) - {"0", "1"}
+        ):
+            return False
+        if self.pending is None:
+            return self.token is None
+        return (
+            type(self.pending) is int
+            and 0 <= self.pending < size
+            and isinstance(self.token, str)
+            and bool(self.token)
+        )
+
+
+class StationInventory[Layout: InventoryLayout](ABC):
+    """One layout per station. A lease spans physical work, not a SQL transaction."""
+
+    def __init__(self, directory: Path, *, simulation: bool) -> None:
+        self.directory = directory
+        self.simulation = simulation
+        self.database = directory / ("simulation.sqlite3" if simulation else "inventory.sqlite3")
+
+    @abstractmethod
+    def geometry(self, name: str) -> Layout: ...
+
+    @contextmanager
+    def inventory_lease(self) -> Iterator[None]:
+        """Exclude manual reconciliation and transfers during inventory writes."""
+        self.directory.mkdir(parents=True, exist_ok=True)
+        with closing(
+            sqlite3.connect(self.database.with_suffix(".lease"), timeout=0, check_same_thread=False)
+        ) as lock:
+            try:
+                lock.execute("BEGIN IMMEDIATE")
+            except sqlite3.OperationalError as exc:
+                raise InventoryRequestError(
+                    "busy", "station inventory is being used by another operation"
+                ) from exc
+            yield
+
+    @contextmanager
+    def transaction(self) -> Iterator[sqlite3.Connection]:
+        self.directory.mkdir(parents=True, exist_ok=True)
+        with closing(sqlite3.connect(self.database)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS racks (name TEXT PRIMARY KEY, geometry TEXT NOT NULL, "
+                "slots TEXT NOT NULL, pending INTEGER, token TEXT)"
+            )
+            yield db
+
+    def initialize(
+        self,
+        name: str,
+        geometry: Layout,
+        occupied: set[int],
+        *,
+        replace: bool = False,
+    ) -> None:
+        with self.inventory_lease(), self.transaction() as db:
+            if not replace and self._snapshot(db, name) is not None:
+                raise ValueError(
+                    "inventory already exists; verify the physical station before reset"
+                )
+            self._write_inventory(db, name, geometry, occupied)
+
+    @staticmethod
+    def _write_inventory(
+        db: sqlite3.Connection,
+        name: str,
+        geometry: Layout,
+        occupied: set[int],
+    ) -> None:
+        size = geometry.slot_count
+        if any(type(index) is not int or not 0 <= index < size for index in occupied):
+            raise ValueError("occupied hole is outside the station")
+        slots = "".join("1" if index in occupied else "0" for index in range(size))
+        db.execute(
+            "INSERT OR REPLACE INTO racks (name,geometry,slots,pending,token) VALUES(?,?,?,NULL,NULL)",
+            (name, json.dumps(asdict(geometry)), slots),
+        )
+
+    @staticmethod
+    def _snapshot(db: sqlite3.Connection, name: str) -> InventorySnapshot | None:
+        row = db.execute(
+            "SELECT geometry,slots,pending,token FROM racks WHERE name=?", (name,)
+        ).fetchone()
+        return InventorySnapshot(*row) if row is not None else None
+
+    def snapshot(self, name: str) -> InventorySnapshot | None:
+        if not self.database.is_file():
+            return None
+        uri = self.database.resolve().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=0)) as db:
+            if not db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='racks'"
+            ).fetchone():
+                return None
+            return self._snapshot(db, name)
+
+    def checked_snapshot(self, name: str, geometry: Layout) -> InventorySnapshot | None:
+        stock = self.snapshot(name)
+        if stock is None:
+            return None
+        if not stock.matches_layout(geometry):
+            raise InventoryRequestError("not_ready", f"{name} 标定已变更，请重新盘点库存")
+        if not stock.valid_for_size(geometry.slot_count):
+            raise InventoryRequestError("not_ready", f"{name} 库存数据无效，请重新盘点")
+        return stock
+
+    def save_reviewed(
+        self,
+        name: str,
+        geometry: Layout,
+        expected: InventorySnapshot | None,
+        occupied: set[int],
+    ) -> None:
+        with self.inventory_lease(), self.transaction() as db:
+            if self._snapshot(db, name) != expected or self.geometry(name) != geometry:
+                raise ValueError("inventory or station calibration changed; reload and verify")
+            self._write_inventory(db, name, geometry, occupied)
+
+    def status(self, name: str) -> tuple[str, int | None]:
+        snapshot = self.snapshot(name)
+        if snapshot is None:
+            raise ValueError("station inventory has not been initialized")
+        return snapshot.slots, snapshot.pending
+
+    def reserve(
+        self,
+        name: str,
+        geometry: Layout,
+        placing: bool,
+        *,
+        requested_index: int | None = None,
+    ) -> tuple[int, str]:
+        with self.transaction() as db:
+            record = self._snapshot(db, name)
+            if record is None:
+                raise ValueError("initialize the station inventory first")
+            if not record.matches_layout(geometry):
+                raise ValueError("station calibration changed; reload and reinitialize inventory")
+            if not record.valid_for_size(geometry.slot_count):
+                raise ValueError("库存数据无效，请重新盘点")
+            if record.pending is not None:
+                raise ValueError(f"hole {record.pending + 1} is pending physical confirmation")
+            index = select_hole_index(geometry, record.slots, placing, requested_index)
+            token = uuid4().hex
+            db.execute(
+                "UPDATE racks SET pending=?,token=? WHERE name=?",
+                (index, token, name),
+            )
+            return index, token
+
+    def finish(self, name: str, index: int, token: str, placing: bool) -> None:
+        with self.transaction() as db:
+            row = db.execute(
+                "SELECT slots FROM racks WHERE name=? AND pending=? AND token=?",
+                (name, index, token),
+            ).fetchone()
+            if row is None:
+                raise ValueError("pending hole reservation is invalid or expired")
+            slots = row[0]
+            if not 0 <= index < len(slots) or slots[index] != ("0" if placing else "1"):
+                raise ValueError("预留孔位状态与取放操作不符，请重新核对实物")
+            db.execute(
+                "UPDATE racks SET slots=?,pending=NULL,token=NULL WHERE name=?",
+                (updated_slots(slots, index, placing), name),
+            )
+
+
+class ShakerInventory(StationInventory[ShakerLayout]):
+    """Use the same startup snapshot as the shaker motion handler."""
+
+    def __init__(
+        self, directory: Path, layouts: Mapping[str, ShakerLayout], *, simulation: bool
+    ) -> None:
+        super().__init__(directory, simulation=simulation)
+        self._layouts = dict(layouts)
+
+    def geometry(self, name: str) -> ShakerLayout:
+        try:
+            return self._layouts[name]
+        except KeyError as exc:
+            raise ValueError(f"未配置振荡仪工位 {name}") from exc

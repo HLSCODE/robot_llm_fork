@@ -146,11 +146,15 @@ uv run --env-file .env python examples/network/tcp-task-client.py --host robot.e
 ```json
 {"version":1,"request_id":"move-001","command":"task.run","task":"96孔取放到24孔","holes":{"left_tube_rack":"L8","right_tube_rack":"F4"}}
 {"version":1,"request_id":"shake-001","command":"task.run","task":"振荡仪取管","hole":"A1"}
-{"version":1,"request_id":"shake-002","command":"task.run","task":"试管架放入振荡仪","holes":{"left_tube_rack":"A2","shaker_1":"A1"}}
+{"version":1,"request_id":"shake-002","command":"task.run","task":"试管架放入振荡仪","holes":{"left_tube_rack":"A3","shaker_1":"A4"}}
+{"version":1,"request_id":"shake-003","command":"task.run","task":"试管架放入振荡仪","holes":{"left_tube_rack":"A5"}}
 ```
 
-- `hole` 只适用于恰好有一个孔位工位的任务。`holes` 可指定部分或全部工位。两种字段互斥。未指定的工位沿用保存的孔位或自动选孔规则。
-- 指定坐标对本次任务中该工位的所有取放阶段、子流程和循环生效。每轮都使用同一孔，不会自动递增。调用结束后，已保存的流程保持原样。
+- `hole` 只适用于恰好有一个孔位工位的任务。`holes` 可指定部分或全部工位。两种字段互斥。未指定的工位沿用保存的选孔模式。
+- 如果振荡仪各阶段均选“自动选择孔位”，`shake-003` 会从试管架 A5 取管，放入振荡仪按配置顺序找到的第一个空孔。自动取管则找第一个有管孔。只操作振荡仪时可直接省略 `hole` 和 `holes`。自动模式必须先在[设备菜单中盘点振荡仪库存](shaker-transfers.md#盘点库存与自动选孔)，`rack.init` 只管理试管架。初始化后固定、远程、自动三种模式都检查占用。满载、空载、指定孔不可用或未核对的预留会阻止启动。
+- 如果振荡仪任一阶段选择了“由远程调用指定”，则必须提供该工位坐标。上例中 `shaker_1` 需已示教 A4；仅传试管架 A3 会返回 `invalid_request`，不会启动取管。传坐标而非孔位 ID 或界面别名。要再次转移，使用新的 `request_id` 和所需坐标。
+- 指定坐标对本次任务中该工位的所有取放阶段、子流程和循环生效。指定后每轮都使用同一孔；如需循环自动换孔，请将对应工位设为自动并省略它的坐标。不要发送 `@auto` 或 `@remote`。调用结束后，已保存的流程保持原样。相同请求重试应复用原 `request_id`，再次取放应使用新 ID。
+- 在振荡仪“退出到安全位”节点导出 `/coordinate`，例如命名为 `shaker_hole`，任务成功后可从 `result.outputs.shaker_hole` 读取实际孔位。循环收集全部时读取每项的 `value` 和 `source.loop_iteration`。见[流程节点输出](workflow-outputs.md)。
 - 启动前会检查所有指定的试管架孔位。取管要求有管，放管要求空孔。跨架转移时建议同时指定源孔和目标孔，这样可在抓取前发现目标孔已被占用。执行到预留阶段仍会复查实时库存，指定孔不可用时不会自动换孔。坐标格式错误、越界或任务未引用该工位都会在启动前被拒绝。
 - 振荡仪取放使用 [振荡仪示教配置](shaker-transfers.md) 中的夹取点和放入点。可用 `coordinate="B1"` 映射已示教的孔，或直接将孔 ID 命名为 `B1`。未配置坐标的 `hole_1`、`hole_2` 分别对应 A1、A2。多行布局需明确映射。无匹配或多孔重名时拒绝执行。
 
@@ -334,7 +338,7 @@ uv run --env-file .env python examples/network/tcp-task-client.py --task 移液 
 | `task_not_found` / `task_forbidden` | 使用 `task.list` 返回名称，核对 Profile、保存状态和 `task_allowlist` |
 | `invalid_request` | 核对顶层字段、工位 ID、坐标范围、振荡仪映射、未检出策略与任务节点是否匹配 |
 | `confirmation_required` | 目标架已有库存，核实整架后才可用 `confirmed=true` 覆盖 |
-| `inventory_pending` | 预留尚未完成，先在设备端核对实物并处理预留，再尝试初始化 |
+| `inventory_pending` | 试管架或振荡仪有未完成的预留，请在“设备 → 试管架与振荡仪管理”核对实物并保存盘点，再执行任务 |
 | `request_conflict` | 同一 ID 的任务或库存参数发生变化。重试须保留原参数 |
 | `history_full` | 回执数量达到上限。检查服务端的保留期限和数量配置 |
 | `invalid_workflow` / `not_ready` | 按返回消息检查流程、设备、工位标定及指定孔库存。源孔应有管，目标孔应为空 |

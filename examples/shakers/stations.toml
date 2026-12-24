@@ -8,6 +8,10 @@
 #
 # lift_distance_mm 是夹取成功后沿基坐标系 Z 正方向提起的固定距离。
 # 该值只用于 pick 路由的 lift 阶段，单位为毫米。
+#
+# 自动选孔只访问下面实际声明的孔，按 TOML 声明顺序（不按孔名或坐标排序）。
+# 在“设备 → 试管架与振荡仪管理”盘点后，同次取放的所有阶段都选“自动选择孔位”。
+# 若 A1 有管、A2 空闲，则下一次放入 A2，下一次取管优先从 A1 取。
 
 [stations.shaker_1]
 label = "振荡仪 1"
@@ -27,4 +31,13 @@ coordinate = "A2"
 place_action = "振荡仪孔位2放入点"
 pick_action = "振荡仪孔位2夹取点"
 
-# 继续按 holes.<hole_id> 增加其他孔位。coordinate 是 TCP 取放时使用的唯一孔位标签。
+# 继续按 holes.<hole_id> 增加其他孔位。界面显示 coordinate · label，动作保存 hole_id。
+# 例如 TCP 要传 A4，请先示教该孔，再取消以下五行注释并填入实际动作名：
+# [stations.shaker_1.holes.hole_4]
+# label = "孔位 4"
+# coordinate = "A4"
+# place_action = "振荡仪孔位4放入点"
+# pick_action = "振荡仪孔位4夹取点"
+#
+# @auto、@remote 是保留值，不能用作实际孔位 ID 或 TCP 坐标。
+# 配置或引用的示教点变更后需重启应用。

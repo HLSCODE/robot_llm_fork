@@ -97,7 +97,12 @@ class NodeOutput:
 
 def supports_action_output(action_type: object) -> bool:
     """Capability catalog; extend when a new output-producing action is added."""
-    return getattr(action_type, "value", action_type) in {"VISION_CAPTURE", "VISION_RELOCALIZE", "VISION_MENISCUS"}
+    return getattr(action_type, "value", action_type) in {
+        "VISION_CAPTURE",
+        "VISION_RELOCALIZE",
+        "VISION_MENISCUS",
+        "SHAKER_TRANSFER",
+    }
 
 
 def validate_output_specs(specs: Iterable[tuple[str, NodeOutput | None]]) -> None:

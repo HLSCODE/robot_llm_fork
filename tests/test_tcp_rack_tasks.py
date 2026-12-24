@@ -15,6 +15,7 @@ import pytest
 from src.application import create_application_services
 from src.application.saved_tasks import TaskServiceError
 from src.configuration.settings import ApplicationSettings
+from src.domain.holes import AUTO_SHAKER_HOLE, REMOTE_SHAKER_HOLE
 from src.domain.models import ActionDefinition, ActionType
 from src.domain.outputs import NodeOutput
 from src.domain.workflow import (
@@ -120,6 +121,11 @@ place_action="left1"
 [stations.shake.holes.B2]
 pick_action="left2"
 place_action="left1"
+[stations.shake.holes.slot4]
+coordinate="A4"
+label="外圈"
+pick_action="left2"
+place_action="left3"
 """,
         encoding="utf-8",
     )
@@ -268,6 +274,7 @@ def test_inventory_overwrite_is_explicit_locked_and_idempotent(app):
     assert app.racks.status("left") == ("1" * 96, 95)
 
 
+@pytest.mark.parametrize("saved_hole", ["hole_1", REMOTE_SHAKER_HOLE])
 @pytest.mark.parametrize(
     "operation,stages",
     [
@@ -275,7 +282,9 @@ def test_inventory_overwrite_is_explicit_locked_and_idempotent(app):
         ("place", ("safe_in", "place", "release", "safe_out")),
     ],
 )
-def test_shaker_hole_binds_every_stage_and_checks_teaching_before_start(app, operation, stages):
+def test_shaker_hole_binds_every_stage_and_checks_teaching_before_start(
+    app, operation, stages, saved_hole
+):
     from src.domain.execution_plan import iter_execution_steps
 
     save_task(
@@ -288,7 +297,7 @@ def test_shaker_hole_binds_every_stage_and_checks_teaching_before_start(app, ope
                     "station_id": "shake",
                     "operation": operation,
                     "stage": stage,
-                    "hole_id": "hole_1",
+                    "hole_id": saved_hole,
                     "arm": "left",
                 },
             )
@@ -308,6 +317,244 @@ def test_shaker_hole_binds_every_stage_and_checks_teaching_before_start(app, ope
         with pytest.raises(TaskServiceError):
             send("task.run", "unknown", task="shake", hole="C1")
         assert start.call_count == 3
+        if saved_hole == REMOTE_SHAKER_HOLE:
+            with pytest.raises(TaskServiceError, match="由远程调用指定"):
+                send("task.run", "no-hole", task="shake")
+            assert start.call_count == 3
+        else:
+            send("task.run", "fixed-hole", task="shake")
+            assert app.execution.wait(5).state.value == "succeeded"
+            assert all(
+                item.definition.parameters["hole_id"] == saved_hole
+                for _, item in iter_execution_steps(start.call_args.args[0])
+            )
+
+
+def shaker_steps(operation="place", hole=AUTO_SHAKER_HOLE):
+    stages = (
+        ("safe_in", "place", "release", "safe_out")
+        if operation == "place"
+        else ("open", "safe_in", "pick", "grip", "lift", "safe_out")
+    )
+    for stage in stages:
+        yield (
+            ActionType.SHAKER_TRANSFER,
+            {
+                "station_id": "shake",
+                "arm": "left",
+                "operation": operation,
+                "stage": stage,
+                "hole_id": hole,
+            },
+        )
+
+
+def save_shaker_task(app, name, operation="place", *, count=1, hole=AUTO_SHAKER_HOLE):
+    save_task(app, name, *shaker_steps(operation, hole))
+    doc = app.composition.load_workflow(name)
+    last = replace(
+        doc.root.children[-1],
+        output=NodeOutput("hole", "/coordinate", "all" if count > 1 else "single"),
+    )
+    body = WorkflowSequence((*doc.root.children[:-1], last))
+    if count > 1:
+        body = WorkflowSequence((WorkflowLoopNode("loop", "loop", count, body),))
+    app.composition.save_workflow(name, replace(doc, root=body), origin="test")
+
+
+def test_auto_shaker_order_overrides_and_retry_do_not_change_saved_mode(app):
+    send = controller(app)
+    stock = app.shaker_inventory
+    save_shaker_task(app, "place-auto")
+    save_shaker_task(app, "pick-auto", "pick")
+    for i, args in enumerate(({}, {"hole": "A2"})):
+        with pytest.raises(TaskServiceError, match="尚未初始化") as error:
+            send("task.run", f"no-stock-{i}", task="place-auto", **args)
+        assert error.value.code == "not_ready"
+    assert not stock.database.exists()
+    stock.initialize("shake", stock.geometry("shake"), set())
+
+    def run(name, key, **args):
+        reply = send("task.run", key, task=name, **args)
+        result = app.execution.wait(5)
+        assert result.state.value == "succeeded", result.error
+        assert result.outputs_complete
+        return reply["run_id"], result.outputs["hole"]
+
+    first_run, selected = run("place-auto", "first")
+    assert selected == "A1"
+    replay = send("task.run", "first", task="place-auto")
+    assert replay["duplicate"] and replay["run_id"] == first_run
+    assert stock.status("shake") == ("10000", None)
+    assert run("place-auto", "override", hole="A4")[1] == "A4"
+    assert run("place-auto", "next")[1] == "A2"
+    assert stock.status("shake") == ("11001", None)
+    with pytest.raises(TaskServiceError, match="已有管"):
+        send("task.run", "no-overwrite", task="place-auto", holes={"shake": "A4"})
+    assert run("pick-auto", "pick")[1] == "A1"
+    assert run("pick-auto", "pick2")[1] == "A2"
+    assert run("pick-auto", "pick3")[1] == "A4"
+    with pytest.raises(TaskServiceError, match="已空"):
+        send("task.run", "empty", task="pick-auto")
+    assert stock.status("shake") == ("00000", None)
+    assert all(
+        n.definition.parameters["hole_id"] == AUTO_SHAKER_HOLE
+        for n in app.composition.load_workflow("place-auto").root.children
+    )
+
+
+def test_auto_shaker_simulates_all_iterations_before_moving_and_reports_real_holes(app):
+    send = controller(app)
+    stock = app.shaker_inventory
+    stock.initialize("shake", stock.geometry("shake"), {1, 4})
+    save_shaker_task(app, "too-many", count=4)
+    save_shaker_task(app, "batch", count=3)
+    with patch.object(app.execution, "start", wraps=app.execution.start) as start:
+        with pytest.raises(TaskServiceError, match="已满"):
+            send("task.run", "too-many", task="too-many")
+        with pytest.raises(TaskServiceError, match="已有管"):
+            send("task.run", "one-hole", task="batch", hole="A1")
+        assert not start.called
+    assert stock.status("shake") == ("01001", None)
+    send("task.run", "batch", task="batch")
+    result = app.execution.wait(5)
+    assert result.state.value == "succeeded", result.error
+    assert [entry["value"] for entry in result.outputs["hole"]] == ["A1", "B1", "B2"]
+    assert [entry["source"]["loop_iteration"] for entry in result.outputs["hole"]] == [1, 2, 3]
+    assert stock.status("shake") == ("11111", None)
+
+
+def test_auto_shaker_rejects_full_destination_before_rack_pickup_and_handles_partial_map(app):
+    send = controller(app)
+    stock = app.shaker_inventory
+    layout = stock.geometry("shake")
+    save_task(app, "transfer-auto", *rack_steps("left", "取管"), *shaker_steps())
+    send("rack.init", "stock", rack="left", occupied=["A3", "A4"])
+    stock.initialize("shake", layout, set(range(5)))
+    with pytest.raises(TaskServiceError, match="已满"):
+        send("task.run", "full", task="transfer-auto", holes={"left": "A3"})
+    assert send("rack.status", "before", rack="left")["occupied"] == ["A3", "A4"]
+    stock.initialize("shake", layout, {0}, replace=True)
+    send("task.run", "auto", task="transfer-auto", holes={"left": "A3"})
+    assert app.execution.wait(5).state.value == "succeeded"
+    assert stock.status("shake") == ("11000", None)
+    send("task.run", "manual", task="transfer-auto", holes={"left": "A4", "shake": "A4"})
+    assert app.execution.wait(5).state.value == "succeeded"
+    assert stock.status("shake") == ("11001", None)
+    assert send("rack.status", "after", rack="left")["occupied"] == []
+
+
+@pytest.mark.parametrize("target,args", [("hole_1", {}), (REMOTE_SHAKER_HOLE, {"hole": "A1"})])
+def test_fixed_and_remote_modes_obey_stock_after_initialization(app, target, args):
+    send = controller(app)
+    stock = app.shaker_inventory
+    save_shaker_task(app, "place-one", hole=target)
+    save_shaker_task(app, "pick-one", "pick", hole=target)
+    stock.initialize("shake", stock.geometry("shake"), set())
+    send("task.run", "first", task="place-one", **args)
+    assert app.execution.wait(5).state.value == "succeeded"
+    with pytest.raises(TaskServiceError, match="已有管"):
+        send("task.run", "again", task="place-one", **args)
+    assert stock.status("shake") == ("10000", None)
+    send("task.run", "remove", task="pick-one", **args)
+    assert app.execution.wait(5).state.value == "succeeded"
+    with pytest.raises(TaskServiceError, match="为空"):
+        send("task.run", "double-pick", task="pick-one", **args)
+    assert stock.status("shake") == ("00000", None)
+
+
+def test_local_shaker_execution_rechecks_inventory_under_lease_before_source_pickup(app):
+    stock = app.shaker_inventory
+    layout = stock.geometry("shake")
+    stock.initialize("shake", layout, set())
+    app.racks.initialize("left", app.racks.geometry("left"), {0})
+    save_task(app, "local", *rack_steps("left", "取管"), *shaker_steps())
+    compiled = app.workflow_compiler.compile(app.composition.load_workflow("local"))
+    assert app.workflow_preflight.check(compiled).ready
+    with stock.inventory_lease():
+        app.execution.start(compiled.plan, origin="gui")
+        assert app.execution.wait(5).state.value == "failed"
+    assert app.racks.status("left") == ("1" + "0" * 95, None)
+    stock.reserve("shake", layout, True)
+    check = app.workflow_preflight.check(compiled)
+    assert not check.ready and "预留" in check.issues[0].message
+    with pytest.raises(TaskServiceError, match="预留") as pending:
+        controller(app)("task.run", "blocked", task="local")
+    assert pending.value.code == "inventory_pending"
+    app.execution.start(compiled.plan, origin="gui")
+    assert app.execution.wait(5).state.value == "failed"
+    assert app.racks.status("left") == ("1" + "0" * 95, None)
+    stock.save_reviewed("shake", layout, stock.snapshot("shake"), set())
+    app.execution.start(compiled.plan, origin="gui")
+    assert app.execution.wait(5).state.value == "succeeded"
+    assert app.racks.status("left") == ("0" * 96, None)
+    assert stock.status("shake") == ("10000", None)
+
+
+def test_incomplete_or_mixed_mode_shaker_route_rejected_before_reservation(app):
+    send = controller(app)
+    stock = app.shaker_inventory
+    stock.initialize("shake", stock.geometry("shake"), set())
+    stages = list(shaker_steps())
+    save_task(app, "short", *stages[:-1])
+    save_task(app, "mixed", stages[0], *list(shaker_steps(hole="hole_1"))[1:])
+    for name in ("short", "mixed"):
+        with pytest.raises(TaskServiceError, match="振荡仪"):
+            send("task.run", name, task=name)
+    assert not app.execution.snapshot().run_id
+    assert stock.status("shake") == ("00000", None)
+
+
+def test_remote_shaker_destination_is_mandatory_before_picking_from_rack(app):
+    from src.domain.execution_plan import iter_execution_steps
+
+    assert ("slot4", "A4 · 外圈") in app.shaker_choices.holes("shake")
+    save_task(
+        app,
+        "to-shaker",
+        *rack_steps("left", "取管"),
+        *[
+            (
+                ActionType.SHAKER_TRANSFER,
+                {
+                    "station_id": "shake",
+                    "operation": "place",
+                    "stage": stage,
+                    "hole_id": REMOTE_SHAKER_HOLE,
+                    "arm": "left",
+                },
+            )
+            for stage in ("safe_in", "place", "release", "safe_out")
+        ],
+    )
+    send = controller(app)
+    send("rack.init", "stock", rack="left", occupied=["A3", "B2"])
+    saved = app.composition.load_workflow("to-shaker")
+    compiled = app.workflow_compiler.compile(saved)
+    readiness = app.workflow_preflight.check(compiled)
+    assert not readiness.ready
+    assert "由远程调用指定" in readiness.issues[0].message
+    with pytest.raises(ValueError, match="由远程调用指定"):
+        app.execution.start(compiled.plan, origin="gui")
+
+    with patch.object(app.execution, "start", wraps=app.execution.start) as start:
+        for index, args in enumerate([{}, {"holes": {"left": "A3"}}, {"holes": {"shake": "C9"}}]):
+            with pytest.raises(TaskServiceError) as error:
+                send("task.run", f"missing-{index}", task="to-shaker", **args)
+            assert error.value.code == "invalid_request"
+            assert "shake" in str(error.value)
+        assert not start.called
+        assert send("rack.status", "stock-before", rack="left")["occupied"] == ["A3", "B2"]
+        for source, target, expected in (("A3", "A4", "slot4"), ("B2", "A2", "hole_2")):
+            send("task.run", source, task="to-shaker", holes={"left": source, "shake": target})
+            assert app.execution.wait(5).state.value == "succeeded"
+            assert [
+                item.definition.parameters["hole_id"]
+                for _, item in iter_execution_steps(start.call_args.args[0])
+                if item.definition.type is ActionType.SHAKER_TRANSFER
+            ] == [expected] * 4
+    assert send("rack.status", "stock-after", rack="left")["occupied"] == []
+    assert app.composition.load_workflow("to-shaker") == saved
 
 
 def test_inventory_refuses_active_execution_and_uses_explicit_partial_set(app):
@@ -389,6 +636,9 @@ def test_per_run_decision_is_not_persisted_and_never_replaces_a_measurement(app)
 
 def test_tcp_round_trip_lease_init_pick_status_and_placement(app):
     save_measurement(app)
+    save_shaker_task(app, "shake-auto")
+    inventory = app.shaker_inventory
+    inventory.initialize("shake", inventory.geometry("shake"), set())
 
     async def scenario():
         access = ServerAccessController("", security_enabled=False, control_lease_seconds=30)
@@ -445,6 +695,18 @@ def test_tcp_round_trip_lease_init_pick_status_and_placement(app):
                 assert receipt["arguments"] == {"hole": pos}
             assert "L8" not in (await send("rack.status", "summary", rack="left"))["occupied"]
             assert (await send("rack.status", "summary2", rack="right"))["occupied"] == ["F4"]
+            for expected, args in [("A1", {}), ("A4", {"hole": "A4"}), ("A2", {})]:
+                response = await send("task.run", "shake-" + expected, task="shake-auto", **args)
+                assert response["ok"], response
+                for _ in range(30):
+                    event = await read()
+                    if event["event"] == "run.finished":
+                        break
+                assert event["status"] == "succeeded"
+                assert event["result"]["outputs"] == {"hole": expected}
+                receipt = await send("run.status", "read-" + expected, run_id=response["run_id"])
+                assert receipt["result"]["outputs"] == {"hole": expected}
+            assert inventory.status("shake") == ("11001", None)
             for height, expected in (
                 (199, "不需要补液"),
                 (198, "不需要补液"),

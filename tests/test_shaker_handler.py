@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
+from src.application.shaker_choices import ShakerChoices
 from src.devices import (
     ArmId,
     CartesianPose,
@@ -13,14 +17,16 @@ from src.devices import (
 )
 from src.devices.runtime.ids import ROBOT_SYSTEM
 from src.domain.action_schema import validate_action_parameters
+from src.domain.holes import AUTO_SHAKER_HOLE, REMOTE_SHAKER_HOLE
 from src.domain.models import ActionType
-from src.execution import ActionExecutionContext, ExecutionControl
+from src.execution import ActionCancelledError, ActionExecutionContext, ExecutionControl
 from src.execution.handlers.shaker import (
     ShakerHandler,
     ShakerHole,
     ShakerStation,
     load_shaker_stations,
 )
+from src.persistence.hole_inventory import InventoryRequestError, ShakerInventory
 
 
 class _Robot:
@@ -95,6 +101,11 @@ def test_shaker_schema_exposes_place_and_pick_with_required_point_keys():
         },
     )
     assert valid.is_valid
+    for name in ("station_id", "hole_id"):
+        for bad_id in (1, 1.5, True, " "):
+            assert not validate_action_parameters(
+                ActionType.SHAKER_TRANSFER, {**valid.parameters, name: bad_id}
+            ).is_valid
     assert not validate_action_parameters(
         ActionType.SHAKER_TRANSFER,
         {
@@ -210,11 +221,14 @@ def test_shaker_station_file_resolves_two_taught_actions_per_hole(tmp_path: Path
     path.write_text(
         """
 [stations.shaker_1]
+label = "恒温振荡仪"
 arm = "left"
 safe_action = "安全位"
 lift_distance_mm = 15
 
 [stations.shaker_1.holes.hole_1]
+label = "靠近出口"
+coordinate = "b3"
 place_action = "放入点"
 pick_action = "夹取点"
 """,
@@ -223,3 +237,160 @@ pick_action = "夹取点"
     stations = load_shaker_stations(path, actions)
     assert stations["shaker_1"].hole("hole_1").place_pose == (0.1, 0.0, 0.2, 0.0, 0.0, 0.0)
     assert stations["shaker_1"].lift_pose("hole_1")[2] == 0.115
+    choices = ShakerChoices(stations)
+    assert choices.stations() == [("shaker_1", "恒温振荡仪（左臂）")]
+    assert choices.holes("shaker_1")[0] == ("hole_1", "B3 · 靠近出口")
+    assert stations["shaker_1"].hole_at("B3") == "hole_1"
+    with pytest.raises(ValueError, match="未示教"):
+        stations["shaker_1"].hole_at("A1")
+
+
+def test_shaker_choices_disambiguate_names_and_do_not_offer_unaddressable_remote_holes():
+    hole = _station().hole("hole_1")
+    with pytest.raises(ValueError, match="已保留"):
+        ShakerStation("s", ArmId.LEFT, hole.pick_pose, {REMOTE_SHAKER_HOLE: hole})
+    stations = {
+        key: ShakerStation(
+            key,
+            ArmId.LEFT,
+            hole.pick_pose,
+            {"A1": hole, "hole_1": hole, "custom": hole},
+            label="振荡仪",
+        )
+        for key in ("first", "second")
+    }
+    choices = ShakerChoices(stations)
+    assert len({label for _, label in choices.stations()}) == 2
+    assert choices.holes("first") == [
+        ("A1", "A1"),
+        ("hole_1", "A1 · hole_1"),
+        ("custom", "custom"),
+        (AUTO_SHAKER_HOLE, "自动选择孔位"),
+    ]
+    with pytest.raises(ValueError, match="重复映射"):
+        stations["first"].hole_at("A1")
+
+
+def _stock_handler(tmp_path):
+    robot = _Robot()
+    station = _station()
+    other = ShakerHole((0.3, 0.1, 0.2, 0, 0, 0), (0.3, 0.1, 0.25, 0, 0, 0))
+    station = replace(station, holes={"hole_7": other, **station.holes})
+    layout = station.inventory_layout()
+    stock = ShakerInventory(tmp_path, {station.station_id: layout}, simulation=True)
+    stock.initialize(station.station_id, layout, {0})
+    handler = ShakerHandler(_runtime(robot), station, inventory=stock)
+    return handler, stock, station, robot
+
+
+def _place_step(stage, hole_id=AUTO_SHAKER_HOLE):
+    return {
+        "station_id": "shaker_1",
+        "operation": "place",
+        "stage": stage,
+        "hole_id": hole_id,
+        "arm": "left",
+    }
+
+
+def test_auto_reserves_one_hole_through_safe_exit_and_uses_real_taught_pose(tmp_path):
+    handler, stock, station, robot = _stock_handler(tmp_path)
+    name = station.station_id
+    for stage in ("safe_in", "place", "release", "safe_out"):
+        result = handler(_place_step(stage), _context())
+        assert result.successful, result.message
+        assert result.outputs["hole_id"] == "hole_1" and result.outputs["coordinate"] == "A1"
+        if stage != "safe_out":
+            assert stock.status(name) == ("10", 1)
+            with pytest.raises(InventoryRequestError, match="being used"):
+                stock.initialize(name, stock.geometry(name), set(), replace=True)
+    assert stock.status(name) == ("11", None)
+    assert robot.moves[1][1].to_list() == list(station.holes["hole_1"].place_pose)
+    assert handler.current is None
+    full = handler(_place_step("safe_in"), _context())
+    assert not full.successful and "已满" in full.message
+    assert len(robot.moves) == 3
+    with stock.inventory_lease():
+        assert stock.status(name) == ("11", None)
+
+
+@pytest.mark.parametrize("problem", ["cancel", "error", "wrong_hole", "aborted"])
+def test_interrupted_transfer_keeps_unknown_hole_until_physical_review(
+    tmp_path, monkeypatch, problem
+):
+    handler, stock, station, robot = _stock_handler(tmp_path)
+    name = station.station_id
+    for stage in ("safe_in", "place", "release"):
+        assert handler(_place_step(stage), _context()).successful
+    if problem == "cancel":
+        cancelled = _context()
+        cancelled.control.cancel()
+        with pytest.raises(ActionCancelledError):
+            handler(_place_step("safe_out"), cancelled)
+    elif problem == "error":
+
+        def fail(*args, **kwargs):
+            raise RuntimeError("move failed")
+
+        monkeypatch.setattr(robot, "move_to_pose", fail)
+        assert not handler(_place_step("safe_out"), _context()).successful
+    elif problem == "wrong_hole":
+        assert not handler(_place_step("safe_out", "hole_7"), _context()).successful
+    else:
+        handler.end_run()
+
+    reopened = ShakerInventory(tmp_path, {name: station.inventory_layout()}, simulation=True)
+    assert reopened.status(name) == ("10", 1)
+    next_robot = _Robot()
+    restarted = ShakerHandler(_runtime(next_robot), station, inventory=reopened)
+    for hole in (AUTO_SHAKER_HOLE, "hole_1"):
+        rejected = restarted(_place_step("safe_in", hole), _context())
+        assert not rejected.successful and "预留" in rejected.message
+    assert not next_robot.moves
+    reopened.save_reviewed(name, reopened.geometry(name), reopened.snapshot(name), {0})
+    assert restarted(_place_step("safe_in"), _context()).successful
+    restarted.end_run()
+
+
+def test_shaker_layout_change_invalidates_inventory_but_renaming_does_not(tmp_path):
+    _, stock, station, _ = _stock_handler(tmp_path)
+    key = station.station_id
+    renamed = replace(
+        station, holes={k: replace(h, label="新名称") for k, h in station.holes.items()}
+    )
+    assert stock.checked_snapshot(key, renamed.inventory_layout()).slots == "10"
+    moved = replace(station.holes["hole_7"], place_pose=(0.23, 0.15, 0.41, 0, 0, 0))
+    for changed in (
+        replace(station, holes=dict(reversed(station.holes.items()))),
+        replace(station, holes={**station.holes, "hole_7": moved}),
+        replace(station, arm=ArmId.RIGHT),
+    ):
+        with pytest.raises(InventoryRequestError, match="盘点"):
+            stock.checked_snapshot(key, changed.inventory_layout())
+    with pytest.raises(ValueError, match="已保留"):
+        replace(station, holes={AUTO_SHAKER_HOLE: moved})
+
+
+@pytest.mark.parametrize(
+    "slots,pending,token",
+    [("1", None, None), ("10", 6, "bad"), ("10", 0, None), ("10", None, "bad")],
+)
+def test_invalid_inventory_blocks_all_motion_and_requires_review(tmp_path, slots, pending, token):
+    handler, stock, station, robot = _stock_handler(tmp_path)
+    with stock.transaction() as db:
+        db.execute("UPDATE racks SET slots=?,pending=?,token=?", (slots, pending, token))
+    result = handler(_place_step("safe_in"), _context())
+    assert not result.successful and "盘点" in result.message
+    assert not robot.moves and not robot.gripper
+    key = station.station_id
+    stock.save_reviewed(key, stock.geometry(key), stock.snapshot(key), {1})
+    assert stock.status(key) == ("01", None)
+
+
+def test_reversed_operation_cannot_clear_a_reservation(tmp_path):
+    _, stock, station, _ = _stock_handler(tmp_path)
+    key = station.station_id
+    index, token = stock.reserve(key, stock.geometry(key), True)
+    with pytest.raises(ValueError, match="不符"):
+        stock.finish(key, index, token, False)
+    assert stock.status(key) == ("10", index)

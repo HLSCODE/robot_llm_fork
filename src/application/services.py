@@ -53,10 +53,12 @@ from .workflow_editing import WorkflowEditingSession
 from .workflow_compiler import WorkflowCompiler
 from .workflow_preflight import WorkflowPreflightService
 from .saved_tasks import SavedTaskService
+from .shaker_choices import ShakerChoices
 from .teaching import TeachingService
 
 if TYPE_CHECKING:
     from .data_collection import DataCollectionService
+    from ..persistence.hole_inventory import ShakerInventory
     from ..persistence.tube_racks import TubeRacks
     from ..persistence.user_frames import UserFrames
 
@@ -524,6 +526,8 @@ def _arm_id(arm: str | ArmId) -> ArmId:
 class ApplicationServices:
     user_frames: UserFrames
     racks: TubeRacks
+    shaker_choices: ShakerChoices
+    shaker_inventory: ShakerInventory
     camera_access: CameraAccessService
     vision: VisionService
     external_localization: ExternalLocalizationService

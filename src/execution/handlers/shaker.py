@@ -9,10 +9,12 @@ irregular circular fixtures whose radius and pitch are not known in advance.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from contextlib import ExitStack
+from dataclasses import dataclass, replace
 import json
 import math
 from pathlib import Path
+import sqlite3
 import tomllib
 
 from ...devices import (
@@ -28,8 +30,22 @@ from ...devices.end_effectors import end_effectors
 from ...devices.end_effectors.providers import Gripper
 from ...devices.runtime.ids import ROBOT_SYSTEM
 from ...domain.action_schema import arm_speed_override
-from ...domain.holes import normalize_coordinate
+from ...domain.execution_plan import ExecutionPlan, iter_execution_steps
+from ...domain.hole_inventory import ShakerLayout, ShakerSlot
+from ...domain.holes import (
+    AUTO_SHAKER_HOLE,
+    REMOTE_SHAKER_HOLE,
+    normalize_coordinate,
+)
 from ...domain.models import ActionDefinition, ActionType
+from ...persistence.hole_inventory import ShakerInventory
+from ..shaker_transfers import (
+    ShakerStep,
+    check_shaker_plan,
+    require_shaker_stock,
+    shaker_arm,
+    stock_for_transfer,
+)
 from ..handler_api import (
     ActionCancelledError,
     ActionExecutionContext,
@@ -38,12 +54,6 @@ from ..handler_api import (
     ActionResultCode,
     ActionTimeoutError,
 )
-
-
-_ROUTES: dict[str, tuple[str, ...]] = {
-    "place": ("safe_in", "place", "release", "safe_out"),
-    "pick": ("open", "safe_in", "pick", "grip", "lift", "safe_out"),
-}
 
 
 @dataclass(frozen=True, slots=True)
@@ -55,6 +65,7 @@ class ShakerHole:
     place_mode: MotionMode = MotionMode.LINEAR
     pick_mode: MotionMode = MotionMode.LINEAR
     coordinate: str = ""
+    label: str = ""
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "place_pose", _parse_pose(self.place_pose, "place_pose"))
@@ -63,6 +74,18 @@ class ShakerHole:
         object.__setattr__(self, "pick_mode", _parse_motion_mode(self.pick_mode))
         if self.coordinate != "":
             object.__setattr__(self, "coordinate", normalize_coordinate(self.coordinate))
+
+    def coordinate_for(self, hole_id: str) -> str:
+        """Return the same A1 label for the editor and remote task binding."""
+        if self.coordinate:
+            return self.coordinate
+        if hole_id.startswith("hole_"):
+            hole_id = "A" + hole_id.removeprefix("hole_")
+        try:
+            return normalize_coordinate(hole_id)
+        except ValueError:
+            # Arbitrarily named holes without a coordinate are local-only.
+            return ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -81,7 +104,7 @@ class ShakerStation:
         if not station_id:
             raise ValueError("shaker station_id must not be empty")
         object.__setattr__(self, "station_id", station_id)
-        object.__setattr__(self, "arm", _parse_arm(self.arm))
+        object.__setattr__(self, "arm", shaker_arm(self.arm))
         object.__setattr__(self, "safe_pose", _parse_pose(self.safe_pose, "safe_pose"))
         try:
             lift = float(self.lift_distance_mm)
@@ -95,6 +118,10 @@ class ShakerStation:
             key = str(hole_id).strip()
             if not key:
                 raise ValueError("shaker hole_id must not be empty")
+            if key in {AUTO_SHAKER_HOLE, REMOTE_SHAKER_HOLE}:
+                raise ValueError(f"振荡仪孔位 ID {key} 已保留给选孔模式")
+            if key in normalized:
+                raise ValueError(f"振荡仪孔位 ID 重复：{key}")
             if not isinstance(hole, ShakerHole):
                 raise TypeError(f"shaker hole {key} must be a ShakerHole")
             normalized[key] = hole
@@ -103,16 +130,21 @@ class ShakerStation:
         object.__setattr__(self, "holes", normalized)
         object.__setattr__(self, "label", str(self.label).strip())
 
+    def inventory_layout(self) -> ShakerLayout:
+        return ShakerLayout(
+            self.arm.value,
+            tuple(
+                ShakerSlot(key, hole.coordinate_for(key), hole.place_pose, hole.pick_pose)
+                for key, hole in self.holes.items()
+            ),
+        )
+
     def hole_at(self, coordinate: str) -> str:
         """Resolve a taught hole by label only. Never infer geometry from its order."""
         coordinate = normalize_coordinate(coordinate)
-        matches = []
-        for key, hole in self.holes.items():
-            label = hole.coordinate or key
-            if not hole.coordinate and key.startswith("hole_"):
-                label = "A" + key.removeprefix("hole_")
-            if label.isascii() and label.upper() == coordinate:
-                matches.append(key)
+        matches = [
+            key for key, hole in self.holes.items() if hole.coordinate_for(key) == coordinate
+        ]
         if len(matches) != 1:
             raise ValueError(f"振荡仪 {self.station_id} 孔位 {coordinate} 未示教或存在重复映射")
         return matches[0]
@@ -164,7 +196,7 @@ def _station_from_document(
     document: Mapping[str, object],
     actions: Sequence[ActionDefinition | object],
 ) -> ShakerStation:
-    arm = _parse_arm(document.get("arm", "left"))
+    arm = shaker_arm(document.get("arm", "left"))
     by_name = _actions_by_name(actions)
     safe_action = _config_required_text(document, "safe_action")
     safe_pose, _safe_mode = _pose_from_action(by_name, safe_action, arm)
@@ -185,6 +217,7 @@ def _station_from_document(
             place_mode=place_mode,
             pick_mode=pick_mode,
             coordinate=raw_hole.get("coordinate", ""),
+            label=str(raw_hole.get("label", "")).strip(),
         )
     lift = document.get("lift_distance_mm", 20.0)
     if not isinstance(lift, (int, float, str)) or isinstance(lift, bool):
@@ -229,7 +262,7 @@ def _pose_from_action(
     if parameters.get("目标", "机械臂") != "机械臂":
         raise ValueError(f"shaker taught action {name} must target the robot arm")
     declared_arm = parameters.get("臂")
-    if declared_arm is not None and _parse_arm(declared_arm) is not arm:
+    if declared_arm is not None and shaker_arm(declared_arm) is not arm:
         raise ValueError(f"shaker taught action {name} belongs to another arm")
     compensation = parameters.get("补偿")
     if isinstance(compensation, Mapping) and compensation.get("mode", "none") != "none":
@@ -240,15 +273,13 @@ def _pose_from_action(
 
 @dataclass(frozen=True, slots=True)
 class _TransferState:
-    operation: str
-    station_id: str
+    expected: ShakerStep
     hole_id: str
-    arm: ArmId
-    next_stage: str
+    reservation: tuple[int, str] | None
 
 
 class ShakerHandler:
-    """Execute one explicit stage of a shaker pick/place route."""
+    """Execute a complete taught route against one reserved physical hole."""
 
     _OPERATION = "shaker.transfer"
 
@@ -258,6 +289,7 @@ class ShakerHandler:
         stations: Mapping[str, ShakerStation] | ShakerStation,
         *,
         velocity_percent: int = 10,
+        inventory: ShakerInventory | None = None,
     ) -> None:
         if not 1 <= velocity_percent <= 100:
             raise ValueError("shaker velocity_percent must be between 1 and 100")
@@ -266,10 +298,45 @@ class ShakerHandler:
             stations = {stations.station_id: stations}
         self._stations = dict(stations)
         self._velocity_percent = velocity_percent
+        self._inventory = inventory
+        self._lease = ExitStack()
+        self._plan_locked = False
         self.current: _TransferState | None = None
+
+    def begin_run(self, plan: ExecutionPlan) -> None:
+        # Check under the same lease that protects the entire transfer, including
+        # any earlier pickup from another device. Do not lock unrelated workflows.
+        if self._inventory is not None and any(
+            item.definition.type is ActionType.SHAKER_TRANSFER
+            for _, item in iter_execution_steps(plan)
+        ):
+            self._lease.enter_context(self._inventory.inventory_lease())
+            self._plan_locked = True
+            check_shaker_plan(plan, self._inventory)
 
     def end_run(self) -> None:
         self.current = None
+        self._lease.close()
+        self._plan_locked = False
+
+    def _start(self, step: ShakerStep, station: ShakerStation) -> _TransferState:
+        name = step.station_id
+        inventory = self._inventory
+        if inventory is not None and not self._plan_locked:
+            self._lease.enter_context(inventory.inventory_lease())
+        slots = stock_for_transfer(inventory, name) if inventory is not None else None
+        require_shaker_stock(step, slots)
+        if slots is None or inventory is None:
+            station.hole(step.hole_id)
+            return _TransferState(step, step.hole_id, None)
+        layout = inventory.geometry(name)
+        if layout != station.inventory_layout():
+            raise ValueError(f"振荡仪 {name} 示教已变更，请重新核对库存")
+        reservation = inventory.reserve(
+            name, layout, step.placing, requested_index=layout.requested_number(step.hole_id)
+        )
+        index, _ = reservation
+        return _TransferState(step, layout.holes[index].hole_id, reservation)
 
     def __call__(
         self,
@@ -277,62 +344,43 @@ class ShakerHandler:
         context: ActionExecutionContext,
     ) -> ActionHandlerResult:
         try:
-            operation = _required_text(parameters, "operation").lower()
-            stage = _required_text(parameters, "stage")
-            station_id = _required_text(parameters, "station_id")
-            hole_id = _required_text(parameters, "hole_id")
-            arm = _parse_arm(_required_text(parameters, "arm"))
-            stages = _ROUTES.get(operation)
-            if stages is None:
-                raise ValueError(f"unknown shaker operation: {operation}")
-            if stage not in stages:
-                raise ValueError(f"operation {operation} does not support stage {stage}")
-            station = self._stations.get(station_id)
+            step = ShakerStep.parse(parameters)
+            station = self._stations.get(step.station_id)
             if station is None:
-                raise ValueError(f"shaker station is not configured: {station_id}")
-            if station.arm is not arm:
-                raise ValueError(
-                    f"shaker station {station_id} is configured for {station.arm.value}, "
-                    f"not {arm.value}"
-                )
-            station.hole(hole_id)
+                raise ValueError(f"shaker station is not configured: {step.station_id}")
+            if station.arm is not step.arm:
+                raise ValueError(f"任务臂别与振荡仪 {step.station_id} 不符")
+            following = step.advance(self.current.expected if self.current else None)
+            context.checkpoint()
             if self.current is None:
-                if stage != stages[0]:
-                    raise ValueError(f"shaker {operation} must start with {stages[0]}")
-                self.current = _TransferState(operation, station_id, hole_id, arm, stage)
-            elif (
-                self.current.operation != operation
-                or self.current.station_id != station_id
-                or self.current.hole_id != hole_id
-                or self.current.arm is not arm
-                or self.current.next_stage != stage
-            ):
-                raise ValueError(
-                    "shaker stage order error; "
-                    f"next stage should be {self.current.next_stage}"
-                )
-
-            self._execute_stage(station, hole_id, arm, stage, parameters, context)
-            index = stages.index(stage)
-            if index == len(stages) - 1:
+                self.current = self._start(step, station)
+                context.log(f"振荡仪 {step.station_id}：选中孔位 {self.current.hole_id}", "info")
+            selected = self.current
+            hole_id = selected.hole_id
+            self._execute_stage(station, hole_id, step.arm, step.stage, parameters, context)
+            if following is None:
+                if selected.reservation is not None:
+                    assert self._inventory is not None
+                    self._inventory.finish(step.station_id, *selected.reservation, step.placing)
                 self.current = None
             else:
-                self.current = _TransferState(
-                    operation, station_id, hole_id, arm, stages[index + 1]
-                )
+                self.current = replace(selected, expected=following)
             return context.success(
                 operation=self._OPERATION,
                 device_id=ROBOT_SYSTEM,
                 outputs={
-                    "operation": operation,
-                    "station_id": station_id,
+                    "operation": step.operation,
+                    "station_id": step.station_id,
                     "hole_id": hole_id,
-                    "stage": stage,
+                    "coordinate": station.hole(hole_id).coordinate_for(hole_id),
+                    "stage": step.stage,
                 },
             )
         except (ActionCancelledError, ActionTimeoutError):
+            self.end_run()
             raise
-        except ValueError as exc:
+        except (ValueError, sqlite3.Error) as exc:
+            self.end_run()
             return context.failure(
                 ActionResultCode.OPERATION_REJECTED,
                 str(exc),
@@ -340,6 +388,7 @@ class ShakerHandler:
                 device_id=ROBOT_SYSTEM,
             )
         except Exception as exc:
+            self.end_run()
             return context.failure(
                 ActionResultCode.DEVICE_OPERATION_FAILED,
                 f"shaker transfer failed: {exc}",
@@ -347,6 +396,9 @@ class ShakerHandler:
                 device_id=ROBOT_SYSTEM,
                 error=exc,
             )
+        finally:
+            if self.current is None and not self._plan_locked:
+                self._lease.close()
 
     def _execute_stage(
         self,
@@ -410,13 +462,6 @@ class ShakerHandler:
         return _IntegratedGripper()
 
 
-def _required_text(parameters: Mapping[str, object], name: str) -> str:
-    value = str(parameters.get(name, "")).strip()
-    if not value:
-        raise ValueError(f"shaker action is missing required parameter: {name}")
-    return value
-
-
 def _parse_pose(value: object, name: str) -> tuple[float, ...]:
     if isinstance(value, str):
         try:
@@ -442,17 +487,6 @@ def _parse_motion_mode(value: object) -> MotionMode:
     if isinstance(value, MotionMode):
         return value
     return MotionMode.parse(value)
-
-
-def _parse_arm(value: object) -> ArmId:
-    if isinstance(value, ArmId):
-        return value
-    normalized = str(value).strip().lower()
-    if normalized in {"左臂", "左手"}:
-        return ArmId.LEFT
-    if normalized in {"右臂", "右手"}:
-        return ArmId.RIGHT
-    return ArmId.parse(value)
 
 
 __all__ = [

@@ -15,7 +15,8 @@ from ..execution import ExecutionEvent, ExecutionEventType
 from ..execution.models import ExecutionAlreadyRunningError, ExecutionStateError
 from ..devices import ResourceBusyError
 from ..domain.holes import coordinate_at, occupied_indexes
-from ..persistence.tube_racks import InventoryRequestError, TubeRacks
+from ..persistence.hole_inventory import InventoryRequestError, ShakerInventory
+from ..persistence.tube_racks import TubeRacks
 from .task_inputs import bind_task_arguments, normalize_arguments
 
 if TYPE_CHECKING:
@@ -85,6 +86,7 @@ class SavedTaskService:
         allowlist: tuple[str, ...] = (),
         racks: TubeRacks | None = None,
         shakers: Mapping[str, ShakerStation] | None = None,
+        shaker_inventory: ShakerInventory | None = None,
         inventory_history_limit: int = 10000,
         inventory_retention_seconds: float = 604800,
     ) -> None:
@@ -98,6 +100,7 @@ class SavedTaskService:
         self._allowlist = {name.removesuffix(".workflow.json") for name in allowlist}
         self._racks = racks
         self._shakers = shakers or {}
+        self._shaker_inventory = shaker_inventory
         self._inventory_history_limit = inventory_history_limit
         self._inventory_retention_seconds = inventory_retention_seconds
 
@@ -222,7 +225,9 @@ class SavedTaskService:
             except (ValueError, TypeError) as error:
                 raise TaskServiceError("invalid_workflow", str(error)) from error
             try:
-                bind_task_arguments(workflow.plan, inputs, self._racks, self._shakers)
+                bind_task_arguments(
+                    workflow.plan, inputs, self._racks, self._shakers, self._shaker_inventory
+                )
             except InventoryRequestError as error:
                 raise TaskServiceError(error.code, str(error)) from error
             except (ValueError, TypeError) as error:
@@ -231,11 +236,12 @@ class SavedTaskService:
                 raise TaskServiceError("not_ready", "无法读取工位标定或库存") from error
             readiness = self._preflight.check(workflow)
             if not readiness.ready:
-                code = (
-                    "busy"
-                    if any(i.code.value == "execution_active" for i in readiness.issues)
-                    else "not_ready"
-                )
+                codes = {issue.code.value for issue in readiness.issues}
+                code = "not_ready"
+                if "execution_active" in codes:
+                    code = "busy"
+                elif "inventory_pending" in codes:
+                    code = "inventory_pending"
                 raise TaskServiceError(code, "; ".join(i.message for i in readiness.issues))
             provisional = uuid4().hex
             try:

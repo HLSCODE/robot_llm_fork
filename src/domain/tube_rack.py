@@ -195,6 +195,10 @@ class FourCornerRackGeometry:
             raise ValueError("四角示教点在 XY 平面交叉，请核对四个孔号顺序")
 
     @property
+    def slot_count(self) -> int:
+        return self.rows * self.columns
+
+    @property
     def origin(self) -> tuple[float, ...]:
         return self.corners[0]
 

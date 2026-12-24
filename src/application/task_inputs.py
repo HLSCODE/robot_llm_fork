@@ -7,9 +7,15 @@ from typing import TYPE_CHECKING, Any
 
 from ..domain.action_schema import MENISCUS_MISSING_POLICIES
 from ..domain.execution_plan import ExecutionPlan, iter_execution_steps
-from ..domain.holes import hole_number, normalize_coordinate
+from ..domain.holes import (
+    AUTO_SHAKER_HOLE,
+    hole_number,
+    normalize_coordinate,
+    require_bound_shaker_hole,
+)
 from ..domain.models import ActionDefinition, ActionType
-from ..persistence.tube_racks import InventoryRequestError, TubeRacks
+from ..persistence.hole_inventory import InventoryRequestError, ShakerInventory
+from ..persistence.tube_racks import TubeRacks
 
 if TYPE_CHECKING:
     from ..execution.handlers.shaker import ShakerStation
@@ -71,10 +77,9 @@ def bind_task_arguments(
     arguments: dict[str, Any],
     racks: TubeRacks | None,
     shakers: Mapping[str, ShakerStation],
+    shaker_inventory: ShakerInventory | None = None,
 ) -> None:
     """Modify only the compiler's isolated snapshots before readiness and submission."""
-    if not arguments:
-        return
     stations: dict[str, list[ActionDefinition]] = {}
     measurements: list[ActionDefinition] = []
     for _, item in iter_execution_steps(plan):
@@ -83,6 +88,8 @@ def bind_task_arguments(
         if action.type is ActionType.MOVE and params.get("目标") == "阵列孔位":
             stations.setdefault(params["rack"], []).append(action)
         elif action.type is ActionType.SHAKER_TRANSFER:
+            if "hole" not in arguments and params["station_id"] not in arguments.get("holes", {}):
+                require_bound_shaker_hole(params)
             stations.setdefault(params["station_id"], []).append(action)
         elif action.type is ActionType.VISION_MENISCUS:
             measurements.append(action)
@@ -105,6 +112,12 @@ def bind_task_arguments(
             if shaker is None:
                 raise ValueError(f"未配置振荡仪工位 {station}")
             hole_id = shaker.hole_at(coordinate)
+            # An override must not turn an automatic route into an untracked legacy route.
+            if any(a.parameters.get("hole_id") == AUTO_SHAKER_HOLE for a in actions):
+                if shaker_inventory is None or shaker_inventory.snapshot(station) is None:
+                    raise InventoryRequestError(
+                        "not_ready", f"振荡仪 {station} 尚未初始化，请先在设备菜单中盘点库存"
+                    )
             for action in actions:
                 if action.parameters["arm"] != shaker.arm.value:
                     raise ValueError(f"任务臂别与振荡仪 {station} 不符")

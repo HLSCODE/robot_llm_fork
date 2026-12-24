@@ -10,6 +10,8 @@ from typing import Any, Protocol
 from ..domain.execution_plan import ExecutionPlan
 from ..domain.models import SequenceEntry
 from ..execution import ExecutionSnapshot
+from ..execution.shaker_transfers import check_shaker_plan
+from ..persistence.hole_inventory import InventoryRequestError, ShakerInventory
 from .workflow_compiler import CompiledWorkflow
 
 
@@ -29,6 +31,8 @@ class DeviceStatusPort(Protocol):
 class WorkflowPreflightIssueCode(str, Enum):
     EXECUTION_ACTIVE = "execution_active"
     POLICY_REJECTED = "policy_rejected"
+    INVENTORY_NOT_READY = "inventory_not_ready"
+    INVENTORY_PENDING = "inventory_pending"
     DEVICE_MISSING = "device_missing"
     DEVICE_NOT_READY = "device_not_ready"
 
@@ -51,7 +55,7 @@ class WorkflowPreflightResult:
 
 
 class WorkflowPreflightService:
-    """Check transient readiness without reserving resources or starting I/O.
+    """Check transient readiness without reserving resources or contacting hardware.
 
     The execution runtime remains authoritative and rechecks all constraints
     when the compiled sequence is actually submitted.
@@ -61,9 +65,12 @@ class WorkflowPreflightService:
         self,
         execution: ExecutionPreflightPort,
         devices: DeviceStatusPort,
+        *,
+        shaker_inventory: ShakerInventory | None = None,
     ) -> None:
         self._execution = execution
         self._devices = devices
+        self._shaker_inventory = shaker_inventory
 
     def check(self, workflow: CompiledWorkflow) -> WorkflowPreflightResult:
         return self.check_plan(workflow.plan)
@@ -96,6 +103,23 @@ class WorkflowPreflightService:
                 )
             )
             resources = ()
+
+        if self._shaker_inventory is not None and not issues:
+            try:
+                check_shaker_plan(plan, self._shaker_inventory)
+            except InventoryRequestError as exc:
+                code = (
+                    WorkflowPreflightIssueCode.INVENTORY_PENDING
+                    if exc.code == "inventory_pending"
+                    else WorkflowPreflightIssueCode.INVENTORY_NOT_READY
+                )
+                issues.append(WorkflowPreflightIssue(code, str(exc)))
+            except (ValueError, TypeError) as exc:
+                issues.append(
+                    WorkflowPreflightIssue(
+                        WorkflowPreflightIssueCode.POLICY_REJECTED, f"振荡仪取放预检失败：{exc}"
+                    )
+                )
 
         statuses = self._devices.status()
         for resource_id in resources:

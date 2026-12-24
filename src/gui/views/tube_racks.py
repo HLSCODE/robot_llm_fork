@@ -1,4 +1,4 @@
-"""Manual reconciliation of profile-local rack records. No device calls."""
+"""Manual reconciliation of profile-local rack and shaker records. No device calls."""
 
 from __future__ import annotations
 
@@ -12,30 +12,41 @@ from PySide6.QtWidgets import (
     QLabel,
     QPushButton,
     QScrollArea,
+    QStackedWidget,
+    QVBoxLayout,
     QWidget,
 )
 
+from ...application.shaker_choices import ShakerChoices
 from ...domain.tube_rack import FourCornerRackGeometry
+from ...domain.hole_inventory import ShakerLayout, first_available_index
 from ...domain.holes import row_name as _row_name
-from ...persistence.tube_racks import InventorySnapshot, TubeRacks
+from ...persistence.hole_inventory import InventorySnapshot, ShakerInventory
+from ...persistence.tube_racks import TubeRacks
 from ..app_dialogs import AppDialog, ask_confirmation, show_warning
 from ..theme import set_theme_role
 from .rack_top_view import RackTopView
+from .shaker_holes import ShakerHoleView
 
 ModelIndex = QModelIndex | QPersistentModelIndex
+_SHAKER_ROLE = Qt.ItemDataRole.UserRole + 1
 
 
 class RackGrid(QAbstractTableModel):
-    """Rectangular projection of a flat, row-major inventory draft."""
+    """Shared draft: a rectangular grid or a list of individually named holes."""
 
     def __init__(self, parent: QWidget) -> None:
         super().__init__(parent)
         self.columns = 0
         self.slots: list[bool | None] = []
+        self.labels: list[tuple[str, str]] = []
 
-    def load(self, columns: int, slots: list[bool | None]) -> None:
+    def load(
+        self, columns: int, slots: list[bool | None], labels: list[tuple[str, str]] | None = None
+    ) -> None:
         self.beginResetModel()
         self.columns, self.slots = columns, slots
+        self.labels = labels or []
         self.endResetModel()
 
     def rowCount(self, parent: ModelIndex = QModelIndex()) -> int:  # noqa: N802
@@ -63,6 +74,13 @@ class RackGrid(QAbstractTableModel):
         value = self.slots[pos]
         if role == Qt.ItemDataRole.UserRole:
             return value
+        if self.labels:
+            key, label = self.labels[pos]
+            if role == Qt.ItemDataRole.DisplayRole:
+                return label
+            if role in (Qt.ItemDataRole.ToolTipRole, Qt.ItemDataRole.AccessibleTextRole):
+                state = "待核对" if value is None else ("有管" if value else "空孔")
+                return f"第 {pos + 1} 孔 · {label}（{key}）· {state}"
         if role == Qt.ItemDataRole.DisplayRole:
             return "待核对" if value is None else ("● 有管" if value else "○ 空孔")
         if role == Qt.ItemDataRole.TextAlignmentRole:
@@ -84,30 +102,48 @@ class TubeRackDialog(AppDialog):
         *,
         simulation: bool,
         running: Callable[[], bool],
+        last_run_id: Callable[[], str | None] | None = None,
+        shaker_inventory: ShakerInventory | None = None,
+        shaker_choices: ShakerChoices | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self.racks = racks
+        self.shaker_inventory = shaker_inventory
+        self.shaker_choices = shaker_choices or ShakerChoices({})
+        self._is_shaker = False
         self.running = running
+        self._last_run_id = last_run_id
+        self._seen_run = last_run_id() if last_run_id else ""
         self.mode = "仿真库存" if simulation else "真机库存"
         self.station = ""
-        self.geometry_record: FourCornerRackGeometry | None = None
+        self.geometry_record: FourCornerRackGeometry | ShakerLayout | None = None
         self.baseline: InventorySnapshot | None = None
         self.initial: list[bool | None] = []
-        self.setWindowTitle(f"试管架管理 · {self.mode}")
+        self.setWindowTitle(f"试管架与振荡仪管理 · {self.mode}")
         self.resize(690, 510)
         selector = QHBoxLayout()
         selector.addWidget(QLabel("工位"))
         self.selector = QComboBox()
-        self.selector.setAccessibleName("选择试管架工位")
+        self.selector.setAccessibleName("选择试管架或振荡仪工位")
+        self.selector.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.selector.setMinimumContentsLength(10)
         selector.addWidget(self.selector, 1)
         self.reload_button = QPushButton("重新载入")
         selector.addWidget(self.reload_button)
         self.content_layout.addLayout(selector)
         self.description = QLabel()
+        self.description.setTextFormat(Qt.TextFormat.PlainText)
         self.description.setWordWrap(True)
         self.content_layout.addWidget(self.description)
         self.grid = RackGrid(self)
+        self.views = QStackedWidget()
+        rack_page = QWidget()
+        rack_layout = QVBoxLayout(rack_page)
+        rack_layout.setContentsMargins(0, 0, 0, 0)
+        rack_layout.setSpacing(8)
         scroll = QScrollArea()
         scroll.setFrameShape(QScrollArea.Shape.NoFrame)
         self.rack_view = RackTopView(self.grid, scroll)
@@ -128,10 +164,17 @@ class TubeRackDialog(AppDialog):
             button.setToolTip(hint)
             button.clicked.connect(callback)
             zoom_controls.addWidget(button)
-        self.content_layout.addLayout(zoom_controls)
+        rack_layout.addLayout(zoom_controls)
         self.rack_view.hole_requested.connect(self._toggle)
-        self.content_layout.addWidget(scroll, 1)
+        rack_layout.addWidget(scroll, 1)
+        self.views.addWidget(rack_page)
+        self.shaker_view = ShakerHoleView()
+        self.shaker_view.setModel(self.grid)
+        self.shaker_view.clicked.connect(lambda index: self._toggle(index.row(), index.column()))
+        self.views.addWidget(self.shaker_view)
+        self.content_layout.addWidget(self.views, 1)
         self.summary = QLabel()
+        self.summary.setTextFormat(Qt.TextFormat.PlainText)
         self.summary.setWordWrap(True)
         self.content_layout.addWidget(self.summary)
         actions = QHBoxLayout()
@@ -159,21 +202,40 @@ class TubeRackDialog(AppDialog):
         self.timer.start()
 
     def _reload_catalog(self) -> None:
-        previous = self.station
         self.selector.blockSignals(True)
         try:
             self.selector.clear()
-            for key, label in self.racks.station_choices():
-                self.selector.addItem(label, key)
-            index = self.selector.findData(previous)
-            if index >= 0:
-                self.selector.setCurrentIndex(index)
-        except (ValueError, OSError) as exc:
-            self._clear(str(exc))
-            return
+            self._rack_error = ""
+            try:
+                for key, label in self.racks.station_choices():
+                    self.selector.addItem(
+                        label if label.startswith("试管架") else f"试管架 · {label}", key
+                    )
+            except (ValueError, OSError) as exc:
+                self._rack_error = str(exc)
+                self.selector.addItem("试管架 · 配置加载失败", "")
+            if self.shaker_inventory is not None:
+                choices = self.shaker_choices.stations()
+                if self.shaker_choices.load_error:
+                    choices.append(("", "配置加载失败"))
+                for key, label in choices:
+                    self.selector.addItem(
+                        label if label.startswith("振荡仪") else f"振荡仪 · {label}", key
+                    )
+                    self.selector.setItemData(self.selector.count() - 1, True, _SHAKER_ROLE)
+            self._restore_selection()
         finally:
             self.selector.blockSignals(False)
         self._load()
+
+    def _restore_selection(self) -> None:
+        for row in range(self.selector.count()):
+            if (
+                self.selector.itemData(row) == self.station
+                and bool(self.selector.itemData(row, _SHAKER_ROLE)) == self._is_shaker
+            ):
+                self.selector.setCurrentIndex(row)
+                break
 
     def _clear(self, message: str) -> None:
         self.station = self.selector.currentData() or ""
@@ -185,26 +247,40 @@ class TubeRackDialog(AppDialog):
 
     def _load(self) -> None:
         station = self.selector.currentData()
+        self._is_shaker = bool(self.selector.currentData(_SHAKER_ROLE))
+        self.views.setCurrentIndex(1 if self._is_shaker else 0)
         if not station:
-            self._clear(f"未配置工位。请配置 {self.racks.directory / 'stations.toml'} 后重新载入。")
+            error = self.shaker_choices.load_error if self._is_shaker else self._rack_error
+            self._clear(
+                error
+                or "未配置工位。请检查当前 Profile 的 racks/stations.toml 或 shakers/stations.toml。"
+            )
             return
+        labels: list[tuple[str, str]] = []
         try:
-            geometry = self.racks.geometry(station)
-            baseline = self.racks.snapshot(station)
-            size = geometry.rows * geometry.columns
+            geometry: FourCornerRackGeometry | ShakerLayout
+            if self._is_shaker:
+                assert self.shaker_inventory is not None
+                geometry = self.shaker_inventory.geometry(station)
+                baseline = self.shaker_inventory.snapshot(station)
+                labels = self.shaker_choices.taught_holes(station)
+                if [key for key, _ in labels] != [hole.hole_id for hole in geometry.holes]:
+                    raise ValueError("孔位配置已变更，请重启后核对")
+            else:
+                geometry = self.racks.geometry(station)
+                baseline = self.racks.snapshot(station)
+            size = geometry.slot_count
             initial: list[bool | None] = [None] * size
             if baseline is None:
                 status = "尚未初始化，请按实物盘点"
             elif not baseline.matches_layout(geometry):
                 status = "规格或示教已变更，请按新布局重新盘点全部孔位"
+            elif not baseline.valid_for_size(size):
+                status = "库存记录异常，请按实物重新盘点全部孔位"
             else:
                 status = "已载入库存记录"
-                if len(baseline.slots) != size or set(baseline.slots) - {"0", "1"}:
-                    raise ValueError("库存孔位记录异常，请核对后使用 CLI 重置")
                 initial = [slot == "1" for slot in baseline.slots]
                 if baseline.pending is not None:
-                    if not 0 <= baseline.pending < size:
-                        raise ValueError("预留孔号超出范围，请核对后使用 CLI 重置")
                     initial[baseline.pending] = None
                     status = f"第 {baseline.pending + 1} 孔有预留；停止任务并核对实物后再保存"
         except (OSError, ValueError, TypeError, sqlite3.Error) as exc:
@@ -212,13 +288,17 @@ class TubeRackDialog(AppDialog):
             return
         self.station, self.geometry_record, self.baseline = station, geometry, baseline
         self.initial = initial
-        self.rack_view.set_pitch(geometry.row_pitch_mm, geometry.column_pitch_mm)
-        self.grid.load(geometry.columns, initial.copy())
-        layout_hint = "四角示教 · 估算行距 / 列距 "
-        self.description.setText(
-            f"{station}  ·  {geometry.rows} 行 × {geometry.columns} 列  ·  "
-            f"{layout_hint}{geometry.row_pitch_mm:g} / {geometry.column_pitch_mm:g} mm\n{status}"
-        )
+        if isinstance(geometry, ShakerLayout):
+            self.grid.load(1, initial.copy(), labels)
+            layout_hint = f"{size} 个示教孔位  ·  按自动选孔顺序排列"
+        else:
+            self.rack_view.set_pitch(geometry.row_pitch_mm, geometry.column_pitch_mm)
+            self.grid.load(geometry.columns, initial.copy())
+            layout_hint = (
+                f"{geometry.rows} 行 × {geometry.columns} 列  ·  四角示教 · 估算行距 / 列距 "
+                f"{geometry.row_pitch_mm:g} / {geometry.column_pitch_mm:g} mm"
+            )
+        self.description.setText(f"{station}  ·  {layout_hint}\n{status}")
         self.save.setText("初始化库存…" if baseline is None else "保存盘点…")
         self._update_controls()
 
@@ -242,13 +322,16 @@ class TubeRackDialog(AppDialog):
             self._load()
         else:
             self.selector.blockSignals(True)
-            self.selector.setCurrentIndex(self.selector.findData(self.station))
+            self._restore_selection()
             self.selector.blockSignals(False)
 
     def _check_running(self) -> None:
+        # Fast remote tasks may start and finish between two timer ticks.
+        run_id = self._last_run_id() if self._last_run_id else ""
         running = self.running()
-        if running != self.was_running:
+        if running != self.was_running or run_id != self._seen_run:
             self.was_running = running
+            self._seen_run = run_id
             if not running and self.initial == self.grid.slots:
                 self._load()
             else:
@@ -264,6 +347,19 @@ class TubeRackDialog(AppDialog):
         occupied = slots.count(True)
         self.save.setEnabled(editable and not unknown and slots != self.initial)
         detail = "任务执行中，只读" if running else "点击孔位切换；保存前不更改库存"
+        if isinstance(self.geometry_record, ShakerLayout) and not running and not unknown:
+            inventory = "".join("1" if value else "0" for value in slots)
+            layout = self.geometry_record
+
+            def next_target(placing: bool) -> str:
+                index = first_available_index(layout, inventory, placing=placing)
+                if index is None:
+                    return "已满" if placing else "已空"
+                hole = layout.holes[index]
+                return hole.coordinate or f"第 {index + 1} 孔"
+
+            prefix = "草稿" if slots != self.initial else "下次"
+            detail = f"{prefix}：放管 {next_target(True)}  /  取管 {next_target(False)}"
         self.summary.setText(
             f"● 有管 {occupied}   ○ 空孔 {len(slots) - unknown - occupied}   ? 待核对 {unknown}   ·   {detail}"
         )
@@ -276,7 +372,7 @@ class TubeRackDialog(AppDialog):
 
     def _fill(self, occupied: bool) -> None:
         if self.geometry_record and not self.running():
-            self.grid.load(self.grid.columns, [occupied] * len(self.initial))
+            self.grid.load(self.grid.columns, [occupied] * len(self.initial), self.grid.labels)
             self._update_controls()
 
     def _save(self) -> None:
@@ -295,7 +391,11 @@ class TubeRackDialog(AppDialog):
         try:
             if self.running():
                 raise ValueError("任务执行中，不能修改库存")
-            self.racks.save_reviewed(self.station, geometry, self.baseline, occupied)
+            if isinstance(geometry, ShakerLayout):
+                assert self.shaker_inventory is not None
+                self.shaker_inventory.save_reviewed(self.station, geometry, self.baseline, occupied)
+            else:
+                self.racks.save_reviewed(self.station, geometry, self.baseline, occupied)
         except (OSError, ValueError, TypeError, sqlite3.Error) as exc:
             show_warning(self, "库存未保存", str(exc))
             return

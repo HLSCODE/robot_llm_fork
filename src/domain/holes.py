@@ -1,6 +1,21 @@
 """Shared A1 labelling for the inventory view and remote station selections."""
 
+from collections.abc import Mapping
 import re
+
+
+# A saved task may deliberately have no default physical shaker hole.
+REMOTE_SHAKER_HOLE = "@remote"
+AUTO_SHAKER_HOLE = "@auto"
+
+
+def require_bound_shaker_hole(parameters: Mapping[str, object]) -> None:
+    if str(parameters.get("hole_id", "")).strip() == REMOTE_SHAKER_HOLE:
+        station = parameters.get("station_id", "")
+        raise ValueError(
+            f"振荡仪 {station} 的孔位由远程调用指定。请通过 hole 或 holes 传入孔位，"
+            "或在动作中选择固定孔位或自动选孔。"
+        )
 
 
 def row_name(row: int) -> str:

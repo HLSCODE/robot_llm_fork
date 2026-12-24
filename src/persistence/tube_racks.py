@@ -3,30 +3,26 @@
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Callable, Iterator, Sequence
-from contextlib import closing, contextmanager
+from collections.abc import Callable, Sequence
 from copy import deepcopy
-from dataclasses import asdict, dataclass, replace
+from dataclasses import dataclass, replace
 import json
 import os
 from pathlib import Path
 import shutil
-import sqlite3
 import tempfile
 import time
 import tomllib
-from uuid import uuid4
 
 from ..domain.models import ActionDefinition, ActionType
 from ..domain.pose import matmul, matrix_to_pose, pose_to_matrix
 from ..domain.tube_rack import FourCornerRackGeometry, RackJointCalibration
+from .hole_inventory import (
+    InventoryRequestError as InventoryRequestError,
+    InventorySnapshot as InventorySnapshot,
+    StationInventory,
+)
 from .user_frames import UserFrames
-
-
-class InventoryRequestError(ValueError):
-    def __init__(self, code: str, message: str) -> None:
-        super().__init__(message)
-        self.code = code
 
 
 @dataclass(frozen=True)
@@ -37,18 +33,7 @@ class RackTeachingUpdate:
     catalog: bytes
 
 
-@dataclass(frozen=True)
-class InventorySnapshot:
-    geometry_json: str
-    slots: str
-    pending: int | None
-    token: str | None
-
-    def matches_layout(self, geometry: FourCornerRackGeometry) -> bool:
-        return json.loads(self.geometry_json) == json.loads(json.dumps(asdict(geometry)))
-
-
-class TubeRacks:
+class TubeRacks(StationInventory[FourCornerRackGeometry]):
     """Profile-local rack catalog and inventory for four-corner stations."""
 
     def __init__(
@@ -59,11 +44,9 @@ class TubeRacks:
         simulation: bool,
         frames: UserFrames | None = None,
     ) -> None:
-        self.directory = directory
+        super().__init__(directory, simulation=simulation)
         self.actions = actions
-        self.simulation = simulation
         self.frames = frames or UserFrames.for_profile(directory.parent, simulation)
-        self.database = directory / ("simulation.sqlite3" if simulation else "inventory.sqlite3")
         # Only the current GUI session can contribute to a new group of four.
         self._teaching: dict[str, dict[str, tuple[ActionDefinition, tuple[float, ...]]]] = {}
         self._teaching_catalog = b""
@@ -311,45 +294,6 @@ class TubeRacks:
             raise ValueError(f"左臂试管架 {rack} 缺少夹取前置位 entry_joints_deg")
         return geometry, calibration
 
-    @contextmanager
-    def inventory_lease(self) -> Iterator[None]:
-        """Exclude manual reconciliation and transfers during inventory writes."""
-        self.directory.mkdir(parents=True, exist_ok=True)
-        with closing(
-            sqlite3.connect(self.database.with_suffix(".lease"), timeout=0, check_same_thread=False)
-        ) as lock:
-            try:
-                lock.execute("BEGIN IMMEDIATE")
-            except sqlite3.OperationalError as exc:
-                raise InventoryRequestError(
-                    "busy", "rack inventory is being used by another operation"
-                ) from exc
-            yield
-
-    @contextmanager
-    def transaction(self) -> Iterator[sqlite3.Connection]:
-        self.directory.mkdir(parents=True, exist_ok=True)
-        with closing(sqlite3.connect(self.database)) as db, db:
-            db.execute("BEGIN IMMEDIATE")
-            db.execute(
-                "CREATE TABLE IF NOT EXISTS racks (name TEXT PRIMARY KEY, geometry TEXT NOT NULL, "
-                "slots TEXT NOT NULL, pending INTEGER, token TEXT)"
-            )
-            yield db
-
-    def initialize(
-        self,
-        name: str,
-        geometry: FourCornerRackGeometry,
-        occupied: set[int],
-        *,
-        replace: bool = False,
-    ) -> None:
-        with self.inventory_lease(), self.transaction() as db:
-            if not replace and self._snapshot(db, name) is not None:
-                raise ValueError("inventory already exists; verify the physical rack before reset")
-            self._write_inventory(db, name, geometry, occupied)
-
     def initialize_requested(
         self,
         name: str,
@@ -403,71 +347,6 @@ class TubeRacks:
             )
             return False
 
-    @staticmethod
-    def _write_inventory(
-        db: sqlite3.Connection,
-        name: str,
-        geometry: FourCornerRackGeometry,
-        occupied: set[int],
-    ) -> None:
-        size = geometry.rows * geometry.columns
-        if any(not 0 <= index < size for index in occupied):
-            raise ValueError("occupied hole is outside the rack")
-        slots = "".join("1" if index in occupied else "0" for index in range(size))
-        db.execute(
-            "INSERT OR REPLACE INTO racks (name,geometry,slots,pending,token) VALUES(?,?,?,NULL,NULL)",
-            (name, json.dumps(asdict(geometry)), slots),
-        )
-
-    @staticmethod
-    def _snapshot(db: sqlite3.Connection, name: str) -> InventorySnapshot | None:
-        row = db.execute(
-            "SELECT geometry,slots,pending,token FROM racks WHERE name=?", (name,)
-        ).fetchone()
-        return InventorySnapshot(*row) if row is not None else None
-
-    def snapshot(self, name: str) -> InventorySnapshot | None:
-        if not self.database.is_file():
-            return None
-        uri = self.database.resolve().as_uri() + "?mode=ro"
-        with closing(sqlite3.connect(uri, uri=True)) as db:
-            if not db.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='racks'"
-            ).fetchone():
-                return None
-            return self._snapshot(db, name)
-
-    def checked_snapshot(
-        self, name: str, geometry: FourCornerRackGeometry
-    ) -> InventorySnapshot | None:
-        stock = self.snapshot(name)
-        if stock is None:
-            return None
-        if not stock.matches_layout(geometry):
-            raise InventoryRequestError("not_ready", f"{name} 标定已变更，请重新盘点库存")
-        size = geometry.rows * geometry.columns
-        if len(stock.slots) != size or set(stock.slots) - {"0", "1"}:
-            raise InventoryRequestError("not_ready", f"{name} 库存数据无效，请重新盘点")
-        return stock
-
-    def save_reviewed(
-        self,
-        name: str,
-        geometry: FourCornerRackGeometry,
-        expected: InventorySnapshot | None,
-        occupied: set[int],
-    ) -> None:
-        with self.inventory_lease(), self.transaction() as db:
-            if self._snapshot(db, name) != expected or self.geometry(name) != geometry:
-                raise ValueError("inventory or rack calibration changed; reload and verify")
-            self._write_inventory(db, name, geometry, occupied)
-
-    def status(self, name: str) -> tuple[str, int | None]:
-        snapshot = self.snapshot(name)
-        if snapshot is None:
-            raise ValueError("rack inventory has not been initialized")
-        return snapshot.slots, snapshot.pending
-
     def reserve(
         self,
         name: str,
@@ -478,55 +357,4 @@ class TubeRacks:
     ) -> tuple[int, str]:
         if self.teaching_count(name):
             raise ValueError(f"试管架 {name} 的四角七轴标定尚未确认，暂不能预留")
-        with self.transaction() as db:
-            record = db.execute(
-                "SELECT geometry,slots,pending FROM racks WHERE name=?", (name,)
-            ).fetchone()
-            if record is None:
-                raise ValueError("initialize the rack inventory first")
-            layout, slots, pending = record
-            if pending is not None:
-                raise ValueError(f"hole {pending + 1} is pending physical confirmation")
-            if json.loads(layout) != json.loads(json.dumps(asdict(geometry))):
-                raise ValueError("rack calibration changed; reload and reinitialize inventory")
-            expected = "0" if placing else "1"
-            if requested_index is not None:
-                if type(requested_index) is not int:
-                    raise ValueError("requested hole must be an integer")
-                if not 1 <= requested_index <= len(slots):
-                    raise ValueError(f"requested hole is outside 1..{len(slots)}")
-                index = requested_index - 1
-                if slots[index] != expected:
-                    state = "empty" if placing else "occupied"
-                    raise ValueError(f"hole {requested_index} is not available; expected {state}")
-            else:
-                visit_order = [
-                    geometry.index_at_visit(visit)
-                    for visit in range(len(slots))
-                ]
-                index = next(
-                    (candidate for candidate in visit_order if slots[candidate] == expected),
-                    -1,
-                )
-                if index < 0:
-                    raise ValueError("no empty hole" if placing else "no occupied tube")
-            token = uuid4().hex
-            db.execute(
-                "UPDATE racks SET pending=?,token=? WHERE name=?",
-                (index, token, name),
-            )
-            return index, token
-
-    def finish(self, name: str, index: int, token: str, placing: bool) -> None:
-        with self.transaction() as db:
-            row = db.execute(
-                "SELECT slots FROM racks WHERE name=? AND pending=? AND token=?",
-                (name, index, token),
-            ).fetchone()
-            if row is None:
-                raise ValueError("pending hole reservation is invalid or expired")
-            slots = row[0]
-            db.execute(
-                "UPDATE racks SET slots=?,pending=NULL,token=NULL WHERE name=?",
-                (slots[:index] + ("1" if placing else "0") + slots[index + 1 :], name),
-            )
+        return super().reserve(name, geometry, placing, requested_index=requested_index)

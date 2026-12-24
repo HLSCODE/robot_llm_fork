@@ -144,6 +144,24 @@ _ARM_SPEED_FIELD = _field(
     placeholder="使用全局默认速度",
 )
 
+_SHAKER_TARGET_FIELDS: dict[str, ActionFieldSchema] = {
+    "station_id": _field(
+        "select", "振荡仪工位", required=True, options_source="shaker_stations",
+    ),
+    "hole_id": _field(
+        "select", "孔位", required=True, options_source="shaker_holes",
+        options_source_field="station_id",
+    ),
+    "arm": _field(
+        "select", "机械臂", required=True, readonly=True, default="left",
+        options=[{"value": "left", "label": "左臂"}, {"value": "right", "label": "右臂"}],
+    ),
+    "tool_id": _field(
+        "select", "夹爪实例", options_source="tools:gripper", options_source_field="arm",
+    ),
+    ARM_SPEED_PERCENT: _ARM_SPEED_FIELD,
+}
+
 
 def arm_speed_override(parameters: Mapping[str, Any]) -> int | None:
     """Return the validated per-command speed, or inherit the provider default."""
@@ -1123,21 +1141,7 @@ _ACTION_SCHEMAS: dict[str, ActionTypeSchema] = {
                             {"value": "safe_out", "label": "退出到安全位"},
                         ], default="safe_in",
                     ),
-                    "station_id": _field("text", "振荡仪工位", required=True,
-                                          placeholder="例如 shaker_1"),
-                    "hole_id": _field("text", "孔位", required=True,
-                                      placeholder="例如 hole_1"),
-                    "arm": _field(
-                        "select", "机械臂", required=True, options=[
-                            {"value": "left", "label": "左臂"},
-                            {"value": "right", "label": "右臂"},
-                        ], default="left",
-                    ),
-                    "tool_id": _field(
-                        "select", "夹爪实例", options_source="tools:gripper",
-                        options_source_field="arm",
-                    ),
-                    ARM_SPEED_PERCENT: _ARM_SPEED_FIELD,
+                    **_SHAKER_TARGET_FIELDS,
                 },
             ),
             "pick": _variant(
@@ -1160,21 +1164,7 @@ _ACTION_SCHEMAS: dict[str, ActionTypeSchema] = {
                             {"value": "safe_out", "label": "退出到安全位"},
                         ], default="open",
                     ),
-                    "station_id": _field("text", "振荡仪工位", required=True,
-                                          placeholder="例如 shaker_1"),
-                    "hole_id": _field("text", "孔位", required=True,
-                                      placeholder="例如 hole_1"),
-                    "arm": _field(
-                        "select", "机械臂", required=True, options=[
-                            {"value": "left", "label": "左臂"},
-                            {"value": "right", "label": "右臂"},
-                        ], default="left",
-                    ),
-                    "tool_id": _field(
-                        "select", "夹爪实例", options_source="tools:gripper",
-                        options_source_field="arm",
-                    ),
-                    ARM_SPEED_PERCENT: _ARM_SPEED_FIELD,
+                    **_SHAKER_TARGET_FIELDS,
                 },
             ),
         },
@@ -1388,7 +1378,9 @@ def _validate_field_value(
             message=f"必填动作参数 {field_name} 不能为空",
         )
     if (
-        schema.get("options_source") in {"all_cameras", "tube_racks", "user_frames"} and not isinstance(value, str)
+        schema.get("options_source") in {
+            "all_cameras", "tube_racks", "user_frames", "shaker_stations", "shaker_holes",
+        } and not isinstance(value, str)
     ) or not _matches_field_type(value, field_type):
         return ActionParameterIssue(
             code=ActionParameterIssueCode.INVALID_TYPE,

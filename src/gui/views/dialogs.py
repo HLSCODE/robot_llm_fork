@@ -15,7 +15,6 @@ from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
-    QDialog,
     QDoubleSpinBox,
     QFormLayout,
     QHBoxLayout,
@@ -41,11 +40,13 @@ from ...domain.action_schema import (
     pending_target_fields,
 )
 from ...domain.arm_names import normalize_arm_name
+from ...domain.holes import AUTO_SHAKER_HOLE, REMOTE_SHAKER_HOLE
 from ...devices.runtime.arm_models import ArmState
 from ...domain.models import ActionDefinition, ActionType
 from ...domain.outputs import NodeOutput, supports_action_output
 from .node_output import NodeOutputEditor
 from ...application.end_effectors import ToolPresentation
+from ...application.shaker_choices import ShakerChoices
 from ..app_dialogs import (
     AppDialog,
     ask_confirmation,
@@ -480,6 +481,8 @@ class ContentSizedStackedWidget(QStackedWidget):
 class CompensationEditor(QWidget):
     """Edit the canonical move compensation object without exposing JSON."""
 
+    content_size_changed = Signal()
+
     def __init__(
         self,
         current: object = None,
@@ -631,9 +634,7 @@ class CompensationEditor(QWidget):
         self.pages.setCurrentIndex({"none": 0, "udp": 1, "vision": 2}[mode])
         self.pages.refresh_current_size()
         self.updateGeometry()
-        window = self.window()
-        if isinstance(window, QDialog):
-            QTimer.singleShot(0, window.adjustSize)
+        self.content_size_changed.emit()
 
     def _capture_localization_reference(self) -> None:
         if self._localization_reader is None:
@@ -794,6 +795,7 @@ class SchemaActionForm(QWidget):
         station_choices_reader: StationChoicesReader | None = None,
         camera_choices_reader: CameraChoicesReader | None = None,
         rack_choices_reader: RackChoicesReader | None = None,
+        shaker_choices: ShakerChoices | None = None,
         frames: UserFrames | None = None,
         tool_choices_reader: Callable[[str, str | None], list[tuple[str, str]]] | None = None,
         tool_description_reader: Callable[[str], ToolPresentation | None] | None = None,
@@ -812,6 +814,7 @@ class SchemaActionForm(QWidget):
         self._station_choices_reader = station_choices_reader
         self._camera_choices_reader = camera_choices_reader
         self._rack_choices_reader = rack_choices_reader
+        self._shaker_choices = shaker_choices or ShakerChoices({})
         self._frames = frames
         self._tool_choices_reader = tool_choices_reader
         self._tool_description_reader = tool_description_reader
@@ -926,11 +929,16 @@ class SchemaActionForm(QWidget):
             if not schema.get("required"):
                 continue
             widget = self._field_widgets[field_name]
+            if self._action_type is ActionType.SHAKER_TRANSFER and not widget.isEnabled():
+                continue  # A missing station must be selected before its dependent fields.
             is_missing = not self._field_has_value(widget)
             self._set_field_invalid(widget, is_missing)
             if is_missing:
                 missing.append(field_name)
         return tuple(missing)
+
+    def field_label(self, field_name: str) -> str:
+        return self._field_schemas[field_name].get("label", field_name)
 
     def mark_fields_invalid(self, field_names: Sequence[str]) -> None:
         invalid_names = set(field_names)
@@ -953,6 +961,9 @@ class SchemaActionForm(QWidget):
                     self._values[name] = self._widget_value(widget, self._field_schemas[name])
                 except ValueError:
                     continue  # Keep the previous value until explicit validation on save.
+        if self._action_type is ActionType.SHAKER_TRANSFER:
+            # The shared safe_in is the first stage only for placement.
+            self._values.pop("stage", None)
         self._render_fields()
         self.adjustSize()
         self.updateGeometry()
@@ -1004,6 +1015,8 @@ class SchemaActionForm(QWidget):
                 widget.inherit.toggled.connect(lambda _checked: self.content_size_changed.emit())
         self._bind_current_pose_sources()
         self._bind_dynamic_select_sources()
+        if self._action_type is ActionType.SHAKER_TRANSFER:
+            self._bind_shaker_fields()
         self._bind_frame_editor()
         if self._is_gripper_form():
             for name in ("tool_id", "操作"):
@@ -1139,6 +1152,39 @@ class SchemaActionForm(QWidget):
                 )
             )
 
+    def _bind_shaker_fields(self) -> None:
+        station = self._field_widgets["station_id"]
+        hole = self._field_widgets["hole_id"]
+        arm = self._field_widgets["arm"]
+        tool = self._field_widgets["tool_id"]
+        assert isinstance(station, QComboBox) and isinstance(arm, QComboBox)
+        assert isinstance(hole, QComboBox)
+        arm.setPlaceholderText("跟随振荡仪工位")
+        arm.setToolTip("机械臂由振荡仪工位配置决定")
+
+        def sync_hole_tip() -> None:
+            tip = hole.currentData(Qt.ItemDataRole.ToolTipRole)
+            if hole.currentData() not in {"", None, REMOTE_SHAKER_HOLE, AUTO_SHAKER_HOLE}:
+                tip = f"孔位 ID：{hole.currentData()}"
+            hole.setToolTip(str(tip or ""))
+
+        def sync_station() -> None:
+            station_id = str(station.currentData() or "")
+            side = self._shaker_choices.arm_for(station_id)
+            station.setToolTip(
+                f"工位 ID：{station_id}" if side
+                else self._shaker_choices.load_error or "当前机器人配置：shakers/stations.toml"
+            )
+            # A side change also refreshes the existing arm → gripper binding.
+            arm.setCurrentIndex(arm.findData(side))
+            hole.setEnabled(bool(side))
+            tool.setEnabled(bool(side))
+            sync_hole_tip()
+
+        station.currentIndexChanged.connect(sync_station)
+        hole.currentIndexChanged.connect(sync_hole_tip)
+        sync_station()
+
     def _current_pose_arm(self, schema: ActionFieldSchema) -> str:
         source = schema.get("current_pose", {})
         source_field = source.get("arm_field")
@@ -1230,6 +1276,7 @@ class SchemaActionForm(QWidget):
                 localization_reader=self._localization_reader,
                 station_choices_reader=self._station_choices_reader,
             )
+            widget.content_size_changed.connect(self.content_size_changed)
         elif field_type in {"pose", "joints"} or "current_pose" in schema:
             widget = PoseEditor(
                 value,
@@ -1258,25 +1305,33 @@ class SchemaActionForm(QWidget):
     ) -> None:
         placeholder, choices = self._dynamic_select_choices(schema)
         selected = str(selected_value or "").strip()
+        source = schema.get("options_source", "")
+        configured_targets = {"tube_racks", "shaker_stations", "shaker_holes"}
         widget.blockSignals(True)
         try:
             widget.clear()
             widget.addItem(placeholder, "")
             for option_value, label in choices:
                 widget.addItem(label, option_value)
-                if schema.get("options_source") == "tube_racks":
-                    widget.setItemData(widget.count() - 1, option_value, Qt.ItemDataRole.ToolTipRole)
-                if schema.get("options_source", "").startswith("tools:") and self._tool_description_reader:
+                if source in configured_targets:
+                    tip = option_value
+                    if source == "shaker_holes" and option_value == REMOTE_SHAKER_HOLE:
+                        tip = "远程执行时必须传入此工位的孔位，不能直接在本地运行"
+                    if source == "shaker_holes" and option_value == AUTO_SHAKER_HOLE:
+                        tip = "请先盘点库存。按配置顺序放入首个空孔或取出首个有管孔；远程指定孔位优先。"
+                    widget.setItemData(widget.count() - 1, tip, Qt.ItemDataRole.ToolTipRole)
+                if source.startswith("tools:") and self._tool_description_reader:
                     description = self._tool_description_reader(str(option_value))
                     if description:
                         widget.setItemData(widget.count() - 1, description.details, Qt.ItemDataRole.ToolTipRole)
             selected_index = widget.findData(selected)
             preserve_unknown = (
-                schema.get("options_source") not in {"cameras", "all_cameras"}
+                source not in {"cameras", "all_cameras"}
                 or self._camera_choices_reader is None
             )
-            if selected and selected_index < 0 and schema.get("options_source") == "tube_racks":
-                widget.setItemText(0, f"{selected} 不在工位列表中")
+            if selected and selected_index < 0 and source in configured_targets:
+                kind = "孔位" if source == "shaker_holes" else "工位"
+                widget.setItemText(0, f"{selected} 不在{kind}列表中")
                 widget.setItemData(0, placeholder, Qt.ItemDataRole.ToolTipRole)
             elif selected and selected_index < 0 and preserve_unknown:
                 widget.addItem(f"{selected}（当前配置）", selected)
@@ -1290,6 +1345,19 @@ class SchemaActionForm(QWidget):
         schema: ActionFieldSchema,
     ) -> tuple[str, list[tuple[str, str]]]:
         source = schema.get("options_source", "")
+        if source == "shaker_stations":
+            if self._shaker_choices.load_error:
+                return "振荡仪配置加载失败，悬停查看原因", []
+            choices = self._shaker_choices.stations()
+            if not choices:
+                return "未配置振荡仪，请检查 shakers/stations.toml", []
+            return "请选择振荡仪工位", choices
+        if source == "shaker_holes":
+            station = self._field_widgets["station_id"]
+            assert isinstance(station, QComboBox)
+            if not station.currentData():
+                return "请先选择振荡仪工位", []
+            return "请选择孔位", self._shaker_choices.holes(str(station.currentData()))
         if source == "user_frames":
             widget = self._field_widgets.get("臂")
             arm = widget.currentData() if isinstance(widget, QComboBox) else self._values.get("臂", "左")
@@ -1309,6 +1377,8 @@ class SchemaActionForm(QWidget):
             field = schema.get("options_source_field", "arm")
             source_widget = self._field_widgets.get(field)
             arm = source_widget.currentData() if isinstance(source_widget, QComboBox) else self._values.get(field)
+            if self._action_type is ActionType.SHAKER_TRANSFER and not arm:
+                return "请先选择振荡仪工位", []
             choices = self._tool_choices_reader(source.split(":", 1)[1], str(arm) if arm else None) if self._tool_choices_reader else []
             return "使用固定绑定（快换工具必须选择）", choices
         readers: dict[
@@ -1468,6 +1538,7 @@ class ActionConfigDialog(AppDialog):
         station_choices_reader: StationChoicesReader | None = None,
         camera_choices_reader: CameraChoicesReader | None = None,
         rack_choices_reader: RackChoicesReader | None = None,
+        shaker_choices: ShakerChoices | None = None,
         frames: UserFrames | None = None,
         tool_choices_reader: Callable[[str, str | None], list[tuple[str, str]]] | None = None,
         tool_description_reader: Callable[[str], ToolPresentation | None] | None = None,
@@ -1483,6 +1554,11 @@ class ActionConfigDialog(AppDialog):
         self._definition: ActionDefinition | None = None
         self._node_output = node_output
         self.output_editor: NodeOutputEditor | None = None
+        # Closing a dialog cancels its queued resize, including rapid changes
+        # from nested editors which share this single timer.
+        self._resize_timer = QTimer(self)
+        self._resize_timer.setSingleShot(True)
+        self._resize_timer.timeout.connect(self._adjust_to_content)
 
         schema = get_action_schema()[action_type.value]
         self.setWindowTitle(f"配置 {schema.get('label', action_type.value)} 动作")
@@ -1510,6 +1586,7 @@ class ActionConfigDialog(AppDialog):
             station_choices_reader=station_choices_reader,
             camera_choices_reader=camera_choices_reader,
             rack_choices_reader=rack_choices_reader,
+            shaker_choices=shaker_choices,
             frames=frames,
             tool_choices_reader=tool_choices_reader,
             tool_description_reader=tool_description_reader,
@@ -1519,17 +1596,15 @@ class ActionConfigDialog(AppDialog):
             self.output_editor = NodeOutputEditor(node_output, self.content, action_type=action_type)
             self.output_editor.content_changed.connect(self._schedule_content_resize)
             layout.addWidget(self.output_editor)
-        self.action_form.content_size_changed.connect(
-            self._schedule_content_resize
-        )
+        self.action_form.content_size_changed.connect(self._schedule_content_resize)
         buttons = create_dialog_button_box(self.content)
         buttons.accepted.connect(self._validate_and_accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
-        QTimer.singleShot(0, self._adjust_to_content)
+        self._schedule_content_resize()
 
     def _schedule_content_resize(self) -> None:
-        QTimer.singleShot(0, self._adjust_to_content)
+        self._resize_timer.start(0)
 
     def _adjust_to_content(self) -> None:
         layout = self.layout()
@@ -1544,9 +1619,9 @@ class ActionConfigDialog(AppDialog):
         self._set_name_invalid(name_missing)
         missing_fields = self.action_form.mark_missing_required_fields()
         if name_missing or missing_fields:
-            missing_labels = (["动作名称"] if name_missing else []) + list(
-                missing_fields
-            )
+            missing_labels = (["动作名称"] if name_missing else []) + [
+                self.action_form.field_label(name) for name in missing_fields
+            ]
             show_warning(
                 self,
                 "请填写必填项",

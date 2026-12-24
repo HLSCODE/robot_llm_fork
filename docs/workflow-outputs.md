@@ -31,9 +31,15 @@
 
 现有视觉动作可输出处理帧数 `frames_processed`、推理次数 `inference_count`、处理耗时 `duration_seconds`；以后视觉管线显式提供的其他输出也可沿同一链路返回。图片、本地绝对路径、SDK 对象和内部 `metadata` 不会自动导出。
 
+### 振荡仪取放
+
+各阶段都可导出实际执行的 `station_id`、`hole_id`、`coordinate`、`operation`、`stage`。自动选孔时返回选中的实体孔 ID，而不是 `@auto`。自定义孔名未映射坐标时，`coordinate` 为空字符串，建议导出 `/hole_id`。
+
+建议只在最后一个“退出到安全位”节点导出，避免把预留误当成完成。例如选择“实际孔位坐标”（`/coordinate`），输出名为 `shaker_hole`，单次成功时 `result.outputs` 为 `{"shaker_hole":"A4"}`。循环收集全部时，每项的 `value` 是该次取放的坐标，`source.loop_iteration` 是轮次。
+
 ## 在界面配置
 
-1. 将视觉动作放入流程画布，选择节点并打开“修改动作参数”。
+1. 将视觉或振荡仪取放动作放入流程画布，选择节点并打开“修改动作参数”。
 2. 勾选“将结果作为流程输出”。该设置只属于这个流程节点，不写入基础动作库。
 3. 输入对外名称，例如 `tube_liquid_level`。名称必须以英文字母或下划线开头，只含字母、数字、下划线，长度 1～64，流程内不同节点不得重复。
 4. “输出内容”可选全部结果或现有统计字段；也可输入 JSON Pointer，例如 `/height`、`/measurements/0/height`。JSON Pointer 中 `~0` 代表 `~`，`~1` 代表 `/`。这是对动作实际输出的选择，不是填写检测结果，也不支持表达式求值。

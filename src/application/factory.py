@@ -54,6 +54,8 @@ from .workflow_editing import WorkflowEditingSession
 from .workflow_compiler import WorkflowCompiler
 from .workflow_preflight import WorkflowPreflightService
 from .saved_tasks import SavedTaskService
+from .shaker_choices import ShakerChoices
+from ..persistence.hole_inventory import ShakerInventory
 from ..persistence.tube_racks import TubeRacks
 from ..persistence.user_frames import UserFrames
 from ..execution.handlers.centrifuge import CentrifugePoints
@@ -163,6 +165,7 @@ def create_application_services(
             logger.warning("Unable to load centrifuge points for %s: %s", arm, exc)
             centrifuge_points[arm] = CentrifugePoints({})
     shaker_stations = {}
+    shaker_load_error = ""
     shaker_file = data_paths.profile_root / "shakers" / "stations.toml"
     try:
         shaker_stations = load_shaker_stations(
@@ -170,7 +173,13 @@ def create_application_services(
             composition.list_actions(),
         )
     except (OSError, TypeError, ValueError) as exc:
+        shaker_load_error = str(exc)
         logger.warning("Unable to load shaker stations: %s", exc)
+    shaker_inventory = ShakerInventory(
+        shaker_file.parent,
+        {key: station.inventory_layout() for key, station in shaker_stations.items()},
+        simulation=simulation,
+    )
     engine = ActionEngine(
         device_runtime,
         settings.execution,
@@ -186,6 +195,7 @@ def create_application_services(
         robot_profile_id=robot_profile_id,
         centrifuge_points=centrifuge_points,
         shaker_stations=shaker_stations,
+        shaker_inventory=shaker_inventory,
     )
     manager = ExecutionManager(
         engine=engine,
@@ -239,9 +249,14 @@ def create_application_services(
             CAMERA: lambda: camera_access.status().available,
         },
     )
-    workflow_preflight = WorkflowPreflightService(execution, devices)
+    workflow_preflight = WorkflowPreflightService(
+        execution, devices, shaker_inventory=shaker_inventory
+    )
     saved_tasks = SavedTaskService(
-        composition, workflow_compiler, workflow_preflight, execution,
+        composition,
+        workflow_compiler,
+        workflow_preflight,
+        execution,
         TaskRunJournal(
             data_paths.profile_root / "runtime" / "task-runs.sqlite3",
             max_records=settings.server.task_history_max_records,
@@ -250,6 +265,7 @@ def create_application_services(
         allowlist=settings.server.task_allowlist,
         racks=racks,
         shakers=shaker_stations,
+        shaker_inventory=shaker_inventory,
         inventory_history_limit=settings.server.task_history_max_records,
         inventory_retention_seconds=settings.server.task_history_retention_seconds,
     )
@@ -273,6 +289,8 @@ def create_application_services(
     )
     return ApplicationServices(
         racks=racks,
+        shaker_choices=ShakerChoices(shaker_stations, shaker_load_error),
+        shaker_inventory=shaker_inventory,
         user_frames=frames,
         camera_access=camera_access,
         vision=vision,

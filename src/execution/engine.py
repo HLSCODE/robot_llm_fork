@@ -3,6 +3,7 @@
 from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import logging
+import sqlite3
 from typing import Any
 from dataclasses import replace
 from .outputs import OutputCollector
@@ -82,6 +83,7 @@ from .handlers import (
 )
 from .handlers.vision import CameraRuntimeControl, MeniscusActionHandler
 from .handlers.rack import RackHandler
+from ..persistence.hole_inventory import ShakerInventory
 from ..persistence.tube_racks import TubeRacks
 from ..persistence.user_frames import UserFrames
 from .manager import EngineCallbacks
@@ -116,6 +118,7 @@ class ActionEngine:
         rack_velocity: int = 10,
         centrifuge_points: CentrifugePoints | Mapping[str, CentrifugePoints] | None = None,
         shaker_stations: Mapping[str, ShakerStation] | ShakerStation | None = None,
+        shaker_inventory: ShakerInventory | None = None,
     ) -> None:
         self._device_runtime = device_runtime
         self._rack_handler = RackHandler(device_runtime, tube_racks, rack_velocity)
@@ -128,6 +131,7 @@ class ActionEngine:
             device_runtime,
             shaker_stations or {},
             velocity_percent=rack_velocity,
+            inventory=shaker_inventory,
         )
         self._user_frames = user_frames
         self.execution_context = execution_context
@@ -313,6 +317,16 @@ class ActionEngine:
         self._outputs = OutputCollector()
         identities = {identity.path: identity for identity, _item in iter_execution_steps(plan)}
         try:
+            try:
+                self._shaker_handler.begin_run(plan)
+            except (ValueError, OSError, sqlite3.Error) as exc:
+                return EngineResult(
+                    success=False,
+                    error=f"振荡仪库存预检失败：{exc}",
+                    error_operation="shaker.transfer",
+                    error_code="operation_rejected",
+                    outputs_complete=False,
+                )
             result = self._execute_sequence(
                 plan.root,
                 control,
@@ -320,9 +334,22 @@ class ActionEngine:
                 path="root",
             )
             if result.success and self._rack_handler.current is not None:
-                result = EngineResult(success=False, error="试管架孔位未完成，请核对现场库存",
-                                      error_operation="rack.step", error_code="operation_rejected")
-            return replace(result, outputs=self._outputs.snapshot(), outputs_complete=result.success)
+                result = EngineResult(
+                    success=False,
+                    error="试管架孔位未完成，请核对现场库存",
+                    error_operation="rack.step",
+                    error_code="operation_rejected",
+                )
+            if result.success and self._shaker_handler.current is not None:
+                result = EngineResult(
+                    success=False,
+                    error="振荡仪取放未完成，请核对现场库存",
+                    error_operation="shaker.transfer",
+                    error_code="operation_rejected",
+                )
+            return replace(
+                result, outputs=self._outputs.snapshot(), outputs_complete=result.success
+            )
         finally:
             self._rack_handler.end_run()
             self._centrifuge_handler.end_run()

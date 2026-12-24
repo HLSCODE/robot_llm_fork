@@ -271,7 +271,7 @@ class RackTopView(QWidget):
             for col in cols:
                 center = layout.center(row, col)
                 value = self.model.index(row, col).data(Qt.ItemDataRole.UserRole)
-                self._paint_hole(painter, center, layout.radius, value, border, base, accent, text)
+                self.paint_hole(painter, center, layout.radius, value, border, base, accent, text)
                 if self.hovered == (row, col) or (self.hasFocus() and self.current == (row, col)):
                     painter.setPen(QPen(accent, 2))
                     painter.setBrush(Qt.BrushStyle.NoBrush)
@@ -280,7 +280,7 @@ class RackTopView(QWidget):
         painter.end()
 
     @staticmethod
-    def _paint_hole(
+    def paint_hole(
         painter: QPainter,
         center: QPointF,
         radius: float,
