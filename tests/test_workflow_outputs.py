@@ -269,7 +269,7 @@ def test_optional_last_missing_does_not_reuse_an_earlier_measurement(services):
 def test_meniscus_workflow_exports_simulated_measurement_without_robot(services):
     services.devices.initialize("camera")
     node = SequenceItem("tube", ActionDefinition(
-        "tube", "液面", ActionType.VISION_MENISCUS, {"camera_name": "monitor1", "min_fill_percent": 60},
+        "tube", "液面", ActionType.VISION_MENISCUS, {"camera_name": "monitor2", "upright": False},
         robot_profile_id=services.composition.robot_profile_id,
     ), output=NodeOutput("measurement"))
     services.composition.save_workflow("measure", document(services, [node]), origin="test")
@@ -278,7 +278,50 @@ def test_meniscus_workflow_exports_simulated_measurement_without_robot(services)
     assert snapshot.outputs_complete, snapshot.error
     result = services.saved_tasks.get_run(receipt["run_id"], "tester")["result"]["outputs"]["measurement"]
     assert result["simulated"] and result["detected"]
-    assert result["volume_ml"] == 0.75 and not result["allow_grasp"]
+    assert result["height_px"] == result["threshold_px"] == 198.0
+    assert result["diameter_px"] == 84.0
+    assert result["refill"] is False and result["result"] == "不需要补液"
+
+
+@pytest.mark.parametrize(
+    "height,expected",
+    [(198.01, "不需要补液"), (198.0, "不需要补液"), (197.99, "需要补液"), (None, None)],
+)
+def test_meniscus_result_export_uses_unrounded_height_and_keeps_null(services, height, expected):
+    services.devices.initialize("camera")
+    node = SequenceItem(
+        "tube",
+        ActionDefinition(
+            "tube",
+            "液面",
+            ActionType.VISION_MENISCUS,
+            {"camera_name": "monitor2"},
+            robot_profile_id=services.composition.robot_profile_id,
+        ),
+        output=NodeOutput("decision", "/result"),
+    )
+    services.composition.save_workflow("measure", document(services, [node]), origin="test")
+    observation = VisionPipelineResult(
+        True,
+        1,
+        1,
+        {
+            "detected": height is not None,
+            "height_px": height,
+            "threshold_px": 198.0 if height is not None else None,
+            "reason": "meniscus_not_found" if height is None else None,
+        },
+    )
+    with patch.object(services.vision, "_meniscus_pipeline", return_value=observation):
+        receipt = services.saved_tasks.run_task(
+            "measure", TaskRequestContext("tester", "one", "test")
+        )
+        snapshot = services.execution.wait(3)
+    assert snapshot.outputs_complete, snapshot.error
+    assert snapshot.outputs == {"decision": expected}
+    query = services.saved_tasks.get_run(receipt["run_id"], "tester")
+    assert query["status"] == "succeeded"
+    assert query["result"]["outputs"] == {"decision": expected}
 
 
 def test_vision_pipeline_to_saved_task_and_durable_query(services):

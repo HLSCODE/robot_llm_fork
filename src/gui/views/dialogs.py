@@ -41,6 +41,7 @@ from ...domain.action_schema import (
     pending_target_fields,
 )
 from ...domain.arm_names import normalize_arm_name
+from ...devices.runtime.arm_models import ArmState
 from ...domain.models import ActionDefinition, ActionType
 from ...domain.outputs import NodeOutput, supports_action_output
 from .node_output import NodeOutputEditor
@@ -206,7 +207,7 @@ LocalizationReader = Callable[..., dict[str, Any] | None]
 StationChoicesReader = Callable[[str | None], list[tuple[str, str]]]
 RackChoicesReader = Callable[[], list[tuple[str, str]]]
 CameraChoicesReader = Callable[[str | None], list[tuple[str, str]]]
-PoseReader = Callable[[str], Sequence[float] | None]
+PoseReader = Callable[[str], Sequence[float] | ArmState | None]
 
 
 _DYNAMIC_SELECT_PLACEHOLDERS = {
@@ -275,11 +276,13 @@ class PoseReadWorker(QObject):
                     f"{_arm_display_name(self._arm)}当前位姿不可用，"
                     "请确认设备已连接并完成初始化"
                 )
-            values = _validated_pose_values(pose, self._dimension)
+            values = _validated_pose_values(
+                pose.pose.to_list() if isinstance(pose, ArmState) else pose, self._dimension
+            )
         except Exception as exc:
             self.failed.emit(str(exc) or type(exc).__name__)
         else:
-            self.succeeded.emit(self._arm, values)
+            self.succeeded.emit(self._arm, pose if isinstance(pose, ArmState) else values)
         finally:
             self.finished.emit()
 
@@ -305,6 +308,7 @@ class PoseEditor(QWidget):
         self._field_label = field_label
         self._dimension = dimension
         self._pose_reader = pose_reader
+        self.captured_joints: tuple[float, ...] | None = None
         self._read_thread: QThread | None = None
         self._read_worker: PoseReadWorker | None = None
 
@@ -318,6 +322,7 @@ class PoseEditor(QWidget):
             self.input.setText(current)
         elif current is not None:
             self.input.setText(json.dumps(current, ensure_ascii=False))
+        self.input.textChanged.connect(self._invalidate_capture)
         layout.addWidget(self.input, 1)
 
         self.read_button = IconToolButton(
@@ -333,8 +338,13 @@ class PoseEditor(QWidget):
         self._update_button_description()
 
     def set_arm(self, arm: str) -> None:
+        if arm != self._arm:
+            self._invalidate_capture()
         self._arm = arm
         self._update_button_description()
+
+    def _invalidate_capture(self) -> None:
+        self.captured_joints = None
 
     def text(self) -> str:
         return self.input.text()
@@ -352,6 +362,7 @@ class PoseEditor(QWidget):
             )
             if not should_replace:
                 return
+        self._invalidate_capture()
         thread = QThread()
         thread.setObjectName(f"PoseReadThread-{arm}")
         worker = PoseReadWorker(self._pose_reader, arm, self._dimension)
@@ -388,6 +399,12 @@ class PoseEditor(QWidget):
 
     @Slot(str, object)
     def _apply_pose(self, arm: str, pose: object) -> None:
+        joints = None
+        if isinstance(pose, ArmState):
+            if pose.arm.value != normalize_arm_name(arm) or pose.joints is None:
+                return
+            joints = pose.joints.positions_deg
+            pose = pose.pose.to_list()
         if arm != self._arm or not isinstance(pose, list):
             return
         if self.from_reference is not None:
@@ -399,6 +416,7 @@ class PoseEditor(QWidget):
         self.input.setText(
             "[" + ", ".join(f"{float(value):.6f}" for value in pose) + "]"
         )
+        self.captured_joints = joints
 
     @Slot(str)
     def _show_read_error(self, message: str) -> None:
@@ -861,6 +879,11 @@ class SchemaActionForm(QWidget):
     @property
     def field_names(self) -> tuple[str, ...]:
         return tuple(self._field_widgets)
+
+    @property
+    def captured_corner_joints(self) -> tuple[float, ...] | None:
+        pose = self._field_widgets.get("点位")
+        return pose.captured_joints if isinstance(pose, PoseEditor) else None
 
     @property
     def variant_names(self) -> tuple[str, ...]:

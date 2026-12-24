@@ -95,7 +95,9 @@ uv run --env-file .env python examples/network/tcp-task-client.py --host robot.e
 | `control.acquire` | 无 | 获取共享控制租约；其他连接持有时拒绝 |
 | `control.heartbeat` | 无 | 当前控制连接续租 |
 | `control.release` | 无 | 释放当前连接的租约，返回 `released` |
-| `task.run` | `task` | 持有控制权时启动已保存任务 |
+| `task.run` | `task`，可选 `hole`、`holes`、`on_not_detected` | 持有控制权时启动已保存任务 |
+| `rack.status` | `rack` | 查询试管架规格、库存和预留，需认证或关闭认证 |
+| `rack.init` | `rack`、`occupied`，覆盖时加 `confirmed` | 持有控制权且执行空闲时写入整架库存 |
 | `run.status` | `run_id` | 查询同一操作身份的运行，不需要控制租约 |
 | `run.cancel` | `run_id` | 持有控制权时请求取消同一操作身份的运行 |
 
@@ -116,7 +118,7 @@ uv run --env-file .env python examples/network/tcp-task-client.py --host robot.e
 {"version":1,"request_id":"list-001","ok":true,"tasks":["移液","液面检测"]}
 ```
 
-只接受当前 Profile 已保存且允许远程执行的任务，不接受流程上传、文件路径或临时参数。服务端忙时不排队；不会隐式连接设备、回零或初始化设备。任务必须先满足服务端执行预检。
+只接受当前 Profile 已保存且允许远程执行的任务。`task.run` 只允许临时指定孔位和液面未检出策略。客户端无法上传流程、传入文件路径或修改其他动作参数。服务端忙时不排队，也不会隐式连接设备、回零或初始化设备。任务必须先满足服务端执行预检。
 
 在 GUI 的“另存为流程”窗口勾选 **允许远程调用** 并保存，任务才会出现在客户端列表中；未勾选时按名称直接调用也会返回 `task_forbidden`。新任务和未包含该设置的旧任务默认关闭。打开已有任务再保存可修改此设置；取消勾选并覆盖原名即可撤销开放。该设置保存在流程文件顶层的布尔字段 `allow_remote`，不需要迁移旧文件。已受理任务不会因撤销此设置而自动停止，历史查询与同 ID 回执去重仍可使用。本地执行以及作为其他任务的子流程不受此开关限制。
 
@@ -124,22 +126,128 @@ uv run --env-file .env python examples/network/tcp-task-client.py --host robot.e
 
 已有任务可选中后点击列表顶部的编辑图标，或右键选择“编辑任务属性…”，直接修改名称与远程调用开关，无需打开画布。改名不会复制任务或保存当前画布；与其他任务重名时拒绝覆盖。改名后客户端需使用新名称，配置中的名称白名单、欢迎任务等引用需自行核对；已插入其他流程的子流程快照不会被自动改写。
 
+### 3.1 按坐标取放试管
+
+先用 `task.list` 核对任务名称。下列请求各自独立，发送 `task.run` 前先取得控制权。**取或放由已保存流程决定**。例如流程「试管架抓取」只包含一个试管架工位，可在本次执行中指定 A2。
+
+```json
+{"version":1,"request_id":"pick-001","command":"task.run","task":"试管架抓取","hole":"A2"}
+```
+
+坐标按库存界面的行列标记填写。字母表示行，数字表示从 1 开始的列。小写会转为大写。请勿发送数字孔号、`A0` 或 `A01`。下表对应本项目天机双臂配置，其他 Profile 以 `racks/stations.toml` 和 `rack.status` 返回的行列数为准。
+
+| 工位 ID | 规格 | 坐标范围 | 示例 |
+| --- | --- | --- | --- |
+| `left_tube_rack` | 96 孔，12 行 × 8 列 | A1 至 L8 | A2 为第 2 孔，B1 为第 9 孔，L8 为第 96 孔 |
+| `right_tube_rack` | 24 孔，6 行 × 4 列 | A1 至 F4 | B1 为第 5 孔，F4 为第 24 孔 |
+
+多工位任务使用 `holes`，键为流程中的工位 ID，值为坐标。以下任务名称和振荡仪 ID 仅作示例，需先保存并开放对应流程。
+
+```json
+{"version":1,"request_id":"move-001","command":"task.run","task":"96孔取放到24孔","holes":{"left_tube_rack":"L8","right_tube_rack":"F4"}}
+{"version":1,"request_id":"shake-001","command":"task.run","task":"振荡仪取管","hole":"A1"}
+{"version":1,"request_id":"shake-002","command":"task.run","task":"试管架放入振荡仪","holes":{"left_tube_rack":"A2","shaker_1":"A1"}}
+```
+
+- `hole` 只适用于恰好有一个孔位工位的任务。`holes` 可指定部分或全部工位。两种字段互斥。未指定的工位沿用保存的孔位或自动选孔规则。
+- 指定坐标对本次任务中该工位的所有取放阶段、子流程和循环生效。每轮都使用同一孔，不会自动递增。调用结束后，已保存的流程保持原样。
+- 启动前会检查所有指定的试管架孔位。取管要求有管，放管要求空孔。跨架转移时建议同时指定源孔和目标孔，这样可在抓取前发现目标孔已被占用。执行到预留阶段仍会复查实时库存，指定孔不可用时不会自动换孔。坐标格式错误、越界或任务未引用该工位都会在启动前被拒绝。
+- 振荡仪取放使用 [振荡仪示教配置](shaker-transfers.md) 中的夹取点和放入点。可用 `coordinate="B1"` 映射已示教的孔，或直接将孔 ID 命名为 `B1`。未配置坐标的 `hole_1`、`hole_2` 分别对应 A1、A2。多行布局需明确映射。无匹配或多孔重名时拒绝执行。
+
+### 3.2 查询和初始化整架库存
+
+更换一整架试管后，先用 `rack.status` 查工位、行列数、运行模式和库存，再按实物状态写入。两个指令都同步返回，**只读写库存记录，不会移动机械臂或产生运行事件**。仿真与真机库存分开保存。
+
+```json
+{"version":1,"request_id":"stock-q1","command":"rack.status","rack":"left_tube_rack"}
+```
+
+仅 A1 和 L8 有管时的示例响应如下。`pending` 是已预留尚未完成的孔位，无预留时为 `null`。首次盘点前返回 `initialized=false`，省略 `occupied_count`、`occupied` 和 `pending`。
+
+```json
+{"version":1,"request_id":"stock-q1","ok":true,"rack":"left_tube_rack","rows":12,"columns":8,"simulation":true,"initialized":true,"occupied_count":2,"occupied":["A1","L8"],"pending":null}
+```
+
+`rack.init` 需要 `control.acquire`。仅在执行空闲且没有未完成预留时操作。第一次盘点可省略 `confirmed`。覆盖已有库存必须先核对实物，再发送布尔值 `confirmed=true`。以下三种写法按实际情况选用一条。
+
+```json
+{"version":1,"request_id":"stock-full-001","command":"rack.init","rack":"left_tube_rack","occupied":"full","confirmed":true}
+{"version":1,"request_id":"stock-empty-001","command":"rack.init","rack":"right_tube_rack","occupied":"empty","confirmed":true}
+{"version":1,"request_id":"stock-part-001","command":"rack.init","rack":"left_tube_rack","occupied":["A1","L8"],"confirmed":true}
+```
+
+`full` 表示全部有管，`empty` 或 `[]` 表示全部空孔。数组是**整架有管孔的完整清单**，未列出的孔全部置空。坐标不能重复。第一条的首次成功响应如下。
+
+```json
+{"version":1,"request_id":"stock-full-001","ok":true,"rack":"left_tube_rack","rows":12,"columns":8,"simulation":true,"initialized":true,"occupied_count":96,"duplicate":false}
+```
+
+响应丢失时，同一身份使用原 `request_id` 和原参数重试。回执保留期内返回 `duplicate=true` 时，本次没有重写库存，`occupied_count` 表示原请求写入的数量。请用 `rack.status` 读取最新库存。下次实际换架要分配新的 `request_id`。
+
+### 3.3 液面检测结果
+
+在「离心管液面检测」节点勾选「将结果作为流程输出」，选择「补液判断（文字）」对应的 `/result`，输出名称填 `decision` 并保存流程。调用时无需传入阈值。
+
+```json
+{"version":1,"request_id":"level-001","command":"task.run","task":"液面检测"}
+```
+
+确认 `status="succeeded"` 和 `result.outputs_complete=true` 后，读取 `run.finished` 或 `run.status` 里的 `result.outputs.decision`。按未舍入的实测高度与换算后阈值比较。
+
+| 测量情况 | `result.outputs` |
+| --- | --- |
+| 高度大于或等于阈值 | `{"decision":"不需要补液"}` |
+| 高度低于阈值 | `{"decision":"需要补液"}` |
+| 未检出管身或可靠液面 | `{"decision":null}` |
+
+未检出时保留 `decision` 键并返回 JSON 空值。相机、模型或标定故障仍会导致任务失败。检测动作只返回判断，不执行加液。
+
+如需布尔值，可单独导出 `/refill` 或 `/sufficient`。未检出时两者默认都是 `null`。可通过「未检出时的布尔值」或单次请求的 `on_not_detected` 指定布尔值。该参数对本次任务的全部液面检测节点生效，不改变 `/result` 的文字结果。
+
+| `on_not_detected` | 未检出时的 `refill` | `sufficient` | `fallback_used` |
+| --- | --- | --- | --- |
+| `refill` | `true` | `false` | `true` |
+| `sufficient` | `false` | `true` | `true` |
+| `unknown`（默认） | `null` | `null` | `false` |
+
+例如选「全部结果」并命名为 `liquid`，未找到液面且设置 `on_not_detected="refill"` 时，`result.outputs.liquid` 包含以下字段。
+
+```json
+{"detected":false,"reason":"meniscus_not_found","height_px":null,"threshold_px":null,"refill":true,"sufficient":false,"result":null,"fallback_used":true}
+```
+
+只有正常取帧和推理后未找到管身（`tube_not_found`）或可靠液面（`meniscus_not_found`）才应用上述策略。检出时始终按实测高度判断，`fallback_used=false`。
+
+### 3.4 用示例客户端联调
+
+按实际任务名称和库存选择命令。示例客户端在写库存或执行任务前自动申请控制权。`--holes` 接受 JSON 对象，`--occupied` 接受 `full`、`empty` 或逗号分隔的完整有管孔清单。
+
+```bash
+uv run --env-file .env python examples/network/tcp-task-client.py --rack-status left_tube_rack
+uv run --env-file .env python examples/network/tcp-task-client.py --rack-init left_tube_rack --occupied full --confirmed --request-id stock-full-001
+uv run --env-file .env python examples/network/tcp-task-client.py --task 试管架抓取 --hole A2 --request-id pick-001
+uv run --env-file .env python examples/network/tcp-task-client.py --task 96孔取放到24孔 --holes '{"left_tube_rack":"L8","right_tube_rack":"F4"}'
+uv run --env-file .env python examples/network/tcp-task-client.py --task 液面检测 --on-not-detected sufficient
+```
+
 ## 4. 受理、进度与最终结果
 
 `task.run` 成功响应表示已受理，不表示动作完成：
 
 ```json
-{"version":1,"request_id":"execute-001","ok":true,"run_id":"abc123","status":"accepted","duplicate":false,"steps":5}
+{"version":1,"request_id":"execute-001","ok":true,"run_id":"abc123","status":"accepted","duplicate":false,"steps":5,"arguments":{}}
 ```
 
 保存 `request_id` 与 `run_id`，用于故障恢复和查询。重复提交可能返回已有运行的状态，不能假设响应状态始终是 `accepted`。
 
+受理响应、运行事件和 `run.status` 用 `arguments` 回显本次传入的参数。比如传入 `"hole":"a2"` 会得到 `"arguments":{"hole":"A2"}`。未传参时该对象为空。
+
 该连接随后自动接收 `run.status`、`run.progress`、`run.finished`。进度推送按约 200ms 检查状态，可能合并快速步骤，不保证逐节点完整回放。每个连接仅自动订阅最近一次 `task.run`；`run.status` 查询不会建立订阅。
 
-最终成功事件示例（离心管液面检测节点导出 `/liquid_height_px`，对外名称为 `liquid_height_px`，单位为像素）：
+最终成功事件示例（离心管液面检测节点导出 `/height_px`，对外名称为 `height_px`，单位为像素）：
 
 ```json
-{"version":1,"event":"run.finished","run_id":"abc123","task":"液面检测","status":"succeeded","execution_request_id":"execute-001","created_at":1794550776.94,"updated_at":1794550777.03,"result":{"code":"","operation":"","device_id":"","error_category":"","raw_error_code":"","outputs":{"liquid_height_px":94},"outputs_complete":true,"message":""}}
+{"version":1,"event":"run.finished","run_id":"abc123","task":"液面检测","arguments":{},"status":"succeeded","execution_request_id":"level-002","created_at":1794550776.94,"updated_at":1794550777.03,"result":{"code":"","operation":"","device_id":"","error_category":"","raw_error_code":"","outputs":{"height_px":198.0},"outputs_complete":true,"message":""}}
 ```
 
 客户端应同时判断：
@@ -157,8 +265,8 @@ uv run --env-file .env python examples/network/tcp-task-client.py --host robot.e
 result = message.get("result", {})
 outputs = result.get("outputs", {})
 if message["status"] == "succeeded" and result.get("outputs_complete"):
-    if outputs.get("liquid_height_px") is not None:
-        height = outputs["liquid_height_px"]
+    if outputs.get("height_px") is not None:
+        height = outputs["height_px"]
         # 按双方约定继续校验数值类型、单位和合理范围。
 ```
 
@@ -202,8 +310,8 @@ WebSocket 已有对应指令 `pause`、`resume`、`emergency_stop`，沿用其�
 
 - 断线、超时、未收到受理响应都不代表任务未启动；客户端本地等待超时也不是任务取消。
 - 已知 `run_id`：重连、认证后调用 `run.status`。
-- 未知 `run_id`：重连、认证、获取控制权后，用**原 `request_id` 和完全相同的任务名称**再次提交 `task.run`，利用去重取得原运行；不要换 ID 自动重跑。
-- 同一操作身份下，同 ID 不同任务返回 `request_conflict`。同一 Token 的连接共享操作身份；关闭认证时也共享无认证身份，因此不同客户端的新执行 ID 必须避免冲突。
+- 未知 `run_id` 时，重连、认证、获取控制权后，用**原 `request_id`、相同的任务名和全部原参数**再次提交 `task.run`，利用去重取得原运行。不要换 ID 自动重跑。
+- 同一操作身份下，同 ID 的任务名称或参数不同会返回 `request_conflict`。同一 Token 的连接共享操作身份。关闭认证时也共享无认证身份，因此不同客户端的新请求 ID 必须避免冲突。
 - 服务端重启会将未完成回执标为 `unknown`，不会自动恢复执行。必须先核对现场设备，不能自动重跑。
 - 默认回执保留七天；超出保留期限不保证去重。回执不是对物理动作 exactly-once 的保证。
 
@@ -224,7 +332,12 @@ uv run --env-file .env python examples/network/tcp-task-client.py --task 移液 
 | `invalid_credentials` | 核对服务端与客户端环境中的 Token，修改服务端环境后重启应用 |
 | `control_required` / `control_busy` | 获取控制权或处理其他连接占用；不能绕过租约 |
 | `task_not_found` / `task_forbidden` | 使用 `task.list` 返回名称，核对 Profile、保存状态和 `task_allowlist` |
-| `invalid_workflow` / `not_ready` | 按返回消息检查任务参数、Profile、设备依赖与健康状态 |
+| `invalid_request` | 核对顶层字段、工位 ID、坐标范围、振荡仪映射、未检出策略与任务节点是否匹配 |
+| `confirmation_required` | 目标架已有库存，核实整架后才可用 `confirmed=true` 覆盖 |
+| `inventory_pending` | 预留尚未完成，先在设备端核对实物并处理预留，再尝试初始化 |
+| `request_conflict` | 同一 ID 的任务或库存参数发生变化。重试须保留原参数 |
+| `history_full` | 回执数量达到上限。检查服务端的保留期限和数量配置 |
+| `invalid_workflow` / `not_ready` | 按返回消息检查流程、设备、工位标定及指定孔库存。源孔应有管，目标孔应为空 |
 | `busy` | 当前有执行或资源占用，完成后再由业务方决定是否发起新执行 |
 | `run_not_found` | 核对运行 ID、身份、当前 Profile、回执是否已过期 |
 | `outputs={}` | 检查节点输出设置是否保存、动作是否实际产生该字段；任务成功不等于配置了输出 |

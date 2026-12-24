@@ -12,6 +12,51 @@ from math import acos, isfinite, sin, sqrt
 from .pose import euler_xyz_to_matrix, matrix_to_euler_xyz
 
 
+@dataclass(frozen=True, slots=True)
+class RackJointCalibration:
+    """Original teaching configurations. The geometry already includes the Y offset."""
+
+    corner_joints_deg: tuple[tuple[float, ...], ...]
+    world_y_offset_mm: float
+    max_velocity_percent: int
+    controller_acceleration_percent: int
+    entry_joints_deg: tuple[float, ...] = ()
+
+    def __post_init__(self) -> None:
+        if len(self.corner_joints_deg) != 4:
+            raise ValueError("试管架需要四组示教关节角")
+        entries = (self.entry_joints_deg,) if self.entry_joints_deg else ()
+        for q in (*self.corner_joints_deg, *entries):
+            if len(q) != 7 or any(type(x) not in (float, int) or not isfinite(x) for x in q):
+                raise ValueError("每个示教构型必须提供七个有限关节角（度）")
+        if type(self.world_y_offset_mm) not in (float, int) or not isfinite(self.world_y_offset_mm):
+            raise ValueError("试管架世界 Y 修正量无效")
+        for ratio in (self.max_velocity_percent, self.controller_acceleration_percent):
+            if type(ratio) is not int or not 1 <= ratio <= 100:
+                raise ValueError("试管架速度上限和控制器加速度比例须为 1～100 的整数")
+
+
+@dataclass(frozen=True, slots=True)
+class RackSegment:
+    """Frozen, prechecked joint samples for one Cartesian line."""
+
+    name: str
+    start_deg: tuple[float, ...]
+    end_deg: tuple[float, ...]
+    points_deg: tuple[tuple[float, ...], ...]
+    velocity_percent: int
+    acceleration: float
+    peak_mm: float
+    peak_deg: float
+
+
+@dataclass(frozen=True, slots=True)
+class RackPlan:
+    approach: tuple[RackSegment, ...]
+    lower: RackSegment
+    lift: RackSegment
+
+
 def _rotation_quaternion(rx: float, ry: float, rz: float) -> tuple[float, float, float, float]:
     matrix = euler_xyz_to_matrix(rx, ry, rz)
     trace = matrix[0][0] + matrix[1][1] + matrix[2][2]
@@ -50,7 +95,7 @@ def _rotation_quaternion(rx: float, ry: float, rz: float) -> tuple[float, float,
 
 
 def _normalize_quaternion(
-    quaternion: tuple[float, float, float, float],
+    quaternion: tuple[float, ...],
 ) -> tuple[float, float, float, float]:
     length = sqrt(sum(value * value for value in quaternion))
     normalized = tuple(value / length for value in quaternion)
@@ -63,11 +108,12 @@ def _interpolate_rotation(
     fraction: float,
 ) -> tuple[float, float, float]:
     left = _normalize_quaternion(_rotation_quaternion(*map(float, first[3:6])))
-    right = _normalize_quaternion(_rotation_quaternion(*map(float, second[3:6])))
+    right: tuple[float, ...] = _normalize_quaternion(_rotation_quaternion(*map(float, second[3:6])))
     dot = sum(a * b for a, b in zip(left, right, strict=True))
     if dot < 0:
         right = tuple(-value for value in right)
         dot = -dot
+    result: tuple[float, ...]
     if dot > 0.9995:
         result = _normalize_quaternion(tuple(
             a + fraction * (b - a) for a, b in zip(left, right, strict=True)

@@ -56,12 +56,33 @@ def test_only_output_capable_workflow_nodes_show_export_controls(
 
 
 def test_meniscus_editor_uses_logical_camera_and_offers_measurement_fields(application):
-    dialog = ActionConfigDialog(ActionType.VISION_MENISCUS, allow_node_output=True,
-                                camera_choices_reader=lambda arm: [("head", "头部")] if arm is None else [])
+    dialog = ActionConfigDialog(
+        ActionType.VISION_MENISCUS,
+        allow_node_output=True,
+        camera_choices_reader=lambda arm: [("right", "右臂")] if arm is None else [],
+    )
     camera = dialog.action_form._field_widgets["camera_name"]
-    camera.setCurrentIndex(camera.findData("head"))
-    assert dialog.action_form.parameters()["camera_name"] == "head"
-    assert dialog.output_editor.field.findData("/liquid_height_px") >= 0
+    camera.setCurrentIndex(camera.findData("right"))
+    assert dialog.action_form.parameters() == {
+        "camera_name": "right",
+        "upright": False,
+        "on_not_detected": "unknown",
+    }
+    fallback = dialog.action_form._field_widgets["on_not_detected"]
+    for value in ("refill", "sufficient"):
+        fallback.setCurrentIndex(fallback.findData(value))
+        assert dialog.action_form.parameters()["on_not_detected"] == value
+    for field in (
+        "height_px",
+        "diameter_px",
+        "threshold_px",
+        "refill",
+        "sufficient",
+        "fallback_used",
+        "result",
+        "score",
+    ):
+        assert dialog.output_editor.field.findData("/" + field) >= 0
     dialog.close()
 
 

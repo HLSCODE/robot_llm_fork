@@ -95,7 +95,15 @@ class TaskApi:
             return {"lease": lease.to_dict() if lease is not None else None}
         level = (
             ServerAccessLevel.CONTROL
-            if command in {"task.run", "run.cancel", "execution.pause", "execution.resume", "safety.emergency_stop"}
+            if command
+            in {
+                "task.run",
+                "rack.init",
+                "run.cancel",
+                "execution.pause",
+                "execution.resume",
+                "safety.emergency_stop",
+            }
             else ServerAccessLevel.AUTHENTICATED
         )
         session = self.access.authorize(request.client_id, level)
@@ -111,14 +119,27 @@ class TaskApi:
             except ExecutionStateError as error:
                 raise TaskServiceError("invalid_execution_state", str(error)) from error
             snapshot = self._execution.snapshot()
-            return {"run_id": snapshot.run_id, "status": "pause_requested" if command == "execution.pause" else "resume_requested"}
+            return {
+                "run_id": snapshot.run_id,
+                "status": "pause_requested" if command == "execution.pause" else "resume_requested",
+            }
         if command == "safety.emergency_stop":
             if self._safety is None:
                 raise TaskServiceError("unavailable", "安全停止服务未配置")
             report = self._safety.stop(StopMode.EMERGENCY)
             return {"status": "stop_report", "report": report.to_dict()}
         if command == "task.list":
-            return {"tasks": [name.removesuffix(".workflow.json") for name in self.tasks.list_tasks()]}
+            return {
+                "tasks": [name.removesuffix(".workflow.json") for name in self.tasks.list_tasks()]
+            }
+        if command in {"rack.init", "rack.status"}:
+            return self.tasks.rack_inventory(
+                parameters.get("rack"),
+                TaskRequestContext(principal, request.request_id, request.origin),
+                initialize=command == "rack.init",
+                occupied=parameters.get("occupied"),
+                confirmed=parameters.get("confirmed", False),
+            )
         if command == "task.run":
             return self.tasks.run_task(
                 parameters.get("task", ""),
@@ -127,6 +148,11 @@ class TaskApi:
                     request.request_id,
                     request.origin,
                 ),
+                arguments={
+                    key: parameters[key]
+                    for key in ("hole", "holes", "on_not_detected")
+                    if key in parameters
+                },
             )
         if command in {"run.status", "run.cancel"}:
             run_id = parameters.get("run_id")

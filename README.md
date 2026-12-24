@@ -310,11 +310,13 @@ AI 规划流程：
 相机统一在 `config/config.toml` 的 `[[vision.cameras]]` 目录中声明：
 
 - `provider = "realsense"`：使用 Intel RealSense，`device_id` 填序列号；
-- `provider = "opencv"`：使用本地 USB / 内置摄像头，`device_id` 填设备索引；
+- `provider = "opencv"` 使用本地摄像头。`device_id` 可填数字索引，Linux 上也可填写 `/dev/v4l/by-id/` 下的完整设备路径，避免 USB 编号变化后选错相机。
 - `roles` 用于声明通用图像 `vision_capture`、机器人抓取 `robot_grasp`、`balance`、`relocalization` 等用途；
 - `arms` 用于把相机限制到 `left` 或 `right` 机械臂。
 
 每个相机 profile 同时保存稳定逻辑名、显示名、设备身份和可选标定；旧的逗号分隔设备字段不再读取。完整字段见 `docs/configuration.md`。
+
+[离心管液面检测](docs/workflow-outputs.md#离心管液面检测)从 `models/meniscus/weights/` 加载本地 SAM3，从 `models/meniscus/data/threshold.json` 读取标定值。部署到其他机器时需单独复制 `models/meniscus/`，应用不会联网下载权重。
 
 视觉抓取流程中会用到：
 

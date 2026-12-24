@@ -3,6 +3,8 @@ from __future__ import annotations
 from typing import Protocol
 from pathlib import Path
 
+from ....domain.tube_rack import FourCornerRackGeometry, RackJointCalibration
+from ...runtime.contracts import PreparedRackMotion
 from ...runtime.arm_models import (
     ArmId,
     ArmState,
@@ -18,6 +20,19 @@ from .recording import TianjiTrajectoryRecorder
 
 
 class TianjiDriver(Protocol):
+    def check_rack_feedback(self, arm: str) -> None: ...
+
+    def read_rack_corner(self, arm: str) -> tuple[list[float], tuple[float, ...]]: ...
+
+    def check_rack_calibration(
+        self, geometry: FourCornerRackGeometry, calibration: RackJointCalibration,
+    ) -> None: ...
+
+    def prepare_rack_motion(
+        self, geometry: FourCornerRackGeometry, calibration: RackJointCalibration,
+        index: int, velocity_percent: int,
+    ) -> PreparedRackMotion: ...
+
     def move_to_pose(
         self,
         arm: str,
@@ -199,6 +214,24 @@ class TianjiRobotAdapter:
     def execute_trajectory(self, arm: ArmId, path: str | Path) -> None:
         self.run_trajectory(arm, path, blocking=True)
 
+    def check_rack_feedback(self, arm: ArmId) -> None:
+        self._driver.check_rack_feedback(self._arm_key(arm))
+
+    def read_rack_corner(self, arm: ArmId) -> ArmState:
+        pose, joints = self._driver.read_rack_corner(self._arm_key(arm))
+        return ArmState(arm, CartesianPose.from_iterable(pose), JointVector.from_iterable(joints))
+
+    def check_rack_calibration(
+        self, geometry: FourCornerRackGeometry, calibration: RackJointCalibration,
+    ) -> None:
+        self._driver.check_rack_calibration(geometry, calibration)
+
+    def prepare_rack_motion(
+        self, geometry: FourCornerRackGeometry, calibration: RackJointCalibration,
+        index: int, velocity_percent: int,
+    ) -> PreparedRackMotion:
+        return self._driver.prepare_rack_motion(geometry, calibration, index, velocity_percent)
+
     def move_to_pose(
         self,
         arm: ArmId,
@@ -269,8 +302,6 @@ class TianjiRobotAdapter:
                 code=error_code,
                 detail="device reported an error",
             )
-        from ...runtime.arm_models import JointVector
-
         return ArmState(
             arm=arm,
             pose=pose,

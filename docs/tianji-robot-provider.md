@@ -6,8 +6,11 @@ Tianji 驱动边界内导入。
 
 ## SDK 与平台
 
-当前固定使用 `tj-robot-proj 0.2.0` 的公开入口 `RobotClient`，不再依赖
-`TJArmsApp` 或 SDK 内部的 `native/session`、`SDK_PYTHON` 模块。
+当前固定使用 `tj-robot-proj 0.2.0` 的 `RobotClient`。普通运动继续使用公开接口。
+[试管架七轴运动](tube-racks.md#天机七轴试管架)需要保留已预检的关节点集，公开的
+`movel` 会重新规划。天机驱动因此复用同一客户端的原生会话、互斥锁、按钮监控和
+轨迹状态字段。更换 SDK wheel 时须检查 `rack_motion.py`、`rack_execution.py`
+依赖的模型文件、KeepJA、点集读写和反馈接口。缺少依赖时拒绝执行试管架动作。
 
 项目内置以下平台 wheel：
 

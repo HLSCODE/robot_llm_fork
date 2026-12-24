@@ -2,17 +2,23 @@
 
 import logging
 import platform
+import re
 import threading
 import time
 from collections.abc import Mapping, Sequence
 from typing import Optional, TypedDict
 
+from ..runtime.models import DeviceInitializationError
+
 logger = logging.getLogger(__name__)
 
 
 class _ConfiguredCamera(TypedDict):
-    index: int
+    index: int | str
     name: str
+    mjpeg_resolution: tuple[int, ...]
+    exposure_us: int | None
+    gain: int | None
 
 
 try:
@@ -45,7 +51,7 @@ class OpenCVCameraManager:
         self._encode_fps = max(1, encode_fps or fps)
         self._backend = backend if backend is not None else _default_backend()
 
-        self._captures: list[tuple[int, str, "cv2.VideoCapture"]] = []
+        self._captures: list[tuple[int | str, str, "cv2.VideoCapture"]] = []
         self._failed_cameras: list[dict] = []
         self._running = False
         self._thread: Optional[threading.Thread] = None
@@ -96,28 +102,22 @@ class OpenCVCameraManager:
         for cam in selected_cameras:
             index = cam["index"]
             name = cam["name"]
-            capture = cv2.VideoCapture(index, self._backend)
-            capture.set(cv2.CAP_PROP_FRAME_WIDTH, self._width)
-            capture.set(cv2.CAP_PROP_FRAME_HEIGHT, self._height)
-            capture.set(cv2.CAP_PROP_FPS, self._fps)
-            # 尽量交给驱动做自动白平衡/曝光，避免不同摄像头沿用错误的
-            # 色温导致画面偏蓝。驱动不支持这些属性时 OpenCV 会安全忽略。
-            for prop_name in ("CAP_PROP_AUTO_WB", "CAP_PROP_AUTO_EXPOSURE"):
-                prop = getattr(cv2, prop_name, None)
-                if prop is not None:
-                    capture.set(prop, 1)
-
-            if not capture.isOpened():
+            capture = _open_camera(cam, self._backend)
+            try:
+                if not capture.isOpened():
+                    raise OSError("摄像头无法打开")
+                _configure_stream(capture, cam, self._width, self._height, self._fps)
+                if cam["exposure_us"] is None:
+                    for prop_name in ("CAP_PROP_AUTO_WB", "CAP_PROP_AUTO_EXPOSURE"):
+                        prop = getattr(cv2, prop_name, None)
+                        if prop is not None:
+                            capture.set(prop, 1)
+                ok, _ = capture.read()
+                if not ok:
+                    raise OSError("摄像头无法读取画面")
+            except (OSError, cv2.error) as exc:
                 self._failed_cameras.append(
-                    {"serial": f"webcam:{index}", "name": name, "error": "摄像头无法打开"}
-                )
-                capture.release()
-                continue
-
-            ok, _ = capture.read()
-            if not ok:
-                self._failed_cameras.append(
-                    {"serial": f"webcam:{index}", "name": name, "error": "摄像头无法读取画面"}
+                    {"serial": f"webcam:{index}", "name": name, "error": str(exc)}
                 )
                 capture.release()
                 continue
@@ -188,10 +188,69 @@ def _normalize_camera(config: Mapping[str, object]) -> _ConfiguredCamera:
     raw_index = config.get("index", 0)
     if isinstance(raw_index, bool) or not isinstance(raw_index, (int, float, str)):
         raise TypeError("camera index must be an integer or numeric string")
-    index = int(raw_index)
+    index: int | str
+    if isinstance(raw_index, str) and re.fullmatch(
+        r"/dev/(?:video[0-9]+|v4l/by-(?:id|path)/[^/]+-video-index[0-9]+)", raw_index
+    ):
+        index = raw_index
+    else:
+        try:
+            index = int(raw_index)
+        except ValueError as exc:
+            raise DeviceInitializationError(
+                "OpenCV camera device_id must be a device index or a local V4L2 camera path"
+            ) from exc
     raw_name = config.get("name", "")
     name = str(raw_name) if raw_name else f"webcam-{index}"
-    return {"index": index, "name": name}
+    resolution = config.get("mjpeg_resolution", ())
+    if not isinstance(resolution, tuple):
+        raise TypeError("mjpeg_resolution must be a tuple")
+    exposure_us = config.get("exposure_us")
+    gain = config.get("gain")
+    if exposure_us is not None and not isinstance(exposure_us, int):
+        raise TypeError("exposure_us must be an integer")
+    if gain is not None and not isinstance(gain, int):
+        raise TypeError("gain must be an integer")
+    return {
+        "index": index, "name": name, "mjpeg_resolution": resolution,
+        "exposure_us": exposure_us, "gain": gain,
+    }
+
+
+def _open_camera(camera: _ConfiguredCamera, backend: int) -> "cv2.VideoCapture":
+    device = camera["index"]
+    if isinstance(device, str):
+        # 保留 by-id 路径，USB 重新枚举后仍打开同一台相机。
+        return cv2.VideoCapture(device, cv2.CAP_V4L2)
+    if camera["exposure_us"] is not None or camera["gain"] is not None:
+        backend = cv2.CAP_V4L2
+    return cv2.VideoCapture(device, backend)
+
+
+def _configure_stream(
+    capture: "cv2.VideoCapture",
+    camera: _ConfiguredCamera,
+    width: int,
+    height: int,
+    fps: int,
+) -> None:
+    if camera["mjpeg_resolution"]:
+        width, height = camera["mjpeg_resolution"]
+        capture.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter.fourcc(*"MJPG"))
+    capture.set(cv2.CAP_PROP_FRAME_WIDTH, width)
+    capture.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
+    exposure_us = camera["exposure_us"]
+    if exposure_us is None:
+        capture.set(cv2.CAP_PROP_FPS, fps)
+    else:
+        # V4L2_EXPOSURE_MANUAL = 1。绝对曝光以 100 µs 为单位，长曝光时由设备决定帧率。
+        if not capture.set(cv2.CAP_PROP_AUTO_EXPOSURE, 1):
+            raise OSError("摄像头无法切换到手动曝光")
+        if not capture.set(cv2.CAP_PROP_EXPOSURE, exposure_us // 100):
+            raise OSError(f"摄像头无法设置曝光 {exposure_us} µs")
+    gain = camera["gain"]
+    if gain is not None and not capture.set(cv2.CAP_PROP_GAIN, gain):
+        raise OSError(f"摄像头无法设置增益 {gain}")
 
 
 def probe_opencv_cameras(
@@ -216,17 +275,15 @@ def probe_opencv_cameras(
         succeeded = False
         last_error = "摄像头无法打开"
         for attempt in range(max_attempts):
-            capture = cv2.VideoCapture(index, selected_backend)
+            capture = _open_camera(camera, selected_backend)
             try:
                 read_timeout_property = getattr(cv2, "CAP_PROP_READ_TIMEOUT_MSEC", None)
                 if read_timeout_property is not None:
                     capture.set(read_timeout_property, max(1, int(timeout_seconds * 1000)))
-                capture.set(cv2.CAP_PROP_FRAME_WIDTH, width)
-                capture.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
-                capture.set(cv2.CAP_PROP_FPS, fps)
                 if not capture.isOpened():
                     last_error = "未连接"
                 else:
+                    _configure_stream(capture, camera, width, height, fps)
                     deadline = time.monotonic() + timeout_seconds
                     while time.monotonic() < deadline:
                         ok, frame = capture.read()

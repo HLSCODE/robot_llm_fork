@@ -111,6 +111,8 @@ vision_camera_port = 12345
 # 目标检测和分割模型文件路径。
 yolo_model_path = "models/best.pt"
 sam_model_path = "models/sam2.1_l.pt"
+# 离心管液面检测目录，包含 SAM3 的 weights/ 和标定文件 data/threshold.json。
+meniscus_assets_dir = "models/meniscus"
 # 视觉数据 schema、模型和标定版本，用于结果追溯及兼容性检查。
 vision_schema_version = 1
 vision_model_version = "default-model-v1"
@@ -161,7 +163,7 @@ place_transfer_pose = [0.424, -0.092, -0.439, 3.15, 0.0, 1.618]
 max_attempts = 5
 
 # 集中相机目录。name 是动作/服务使用的稳定逻辑名；label 是 GUI 显示名；
-# provider 当前支持 realsense/opencv，device_id 分别填写序列号或数字设备索引。
+# RealSense 使用序列号。OpenCV 使用数字索引或 Linux V4L2 设备路径。
 # roles 当前支持 vision_capture、robot_grasp、balance、relocalization；arms 用于限制适用机械臂。
 # 只有完成真实手眼标定并填写 camera_matrix 与 4x4 end_effector_to_camera 后，
 # 才能给 profile 增加 relocalization role。
@@ -230,7 +232,13 @@ arms = []
 # name = "webcam0"
 # label = "本地相机"
 # provider = "opencv"
+# Linux 上也可将 device_id 替换为 /dev/v4l/by-id/ 下对应相机的完整路径。
 # device_id = "0"
+# 对使用右臂液面标定的 UVC 相机，单独指定 MJPG 分辨率。其他相机沿用全局分辨率。
+# mjpeg_resolution = [1920, 1200]
+# Linux V4L2 手动曝光和原始增益按实机设置，曝光单位为微秒。
+# exposure_us = 156000
+# gain = 128
 # OpenCV 相机不提供深度帧，因此只能承担 vision_capture 等纯彩色图像用途。
 # roles = ["vision_capture"]
 # arms = []

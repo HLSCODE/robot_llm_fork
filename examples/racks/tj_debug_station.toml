@@ -1,5 +1,7 @@
 # TJ_DebugStation 96/24 孔试管架配置。
-# 复制到当前 Robot Profile 的 racks/stations.toml 后，按现场实测修改 clearance_mm。
+# 本例仅包含四角几何。按现场实测设置 clearance_mm，请勿覆盖已有标定。
+# 天机真机还需要 [stations.tj_left96.keep_ja] 和 [stations.tj_right24.keep_ja]。
+# 七轴角、世界 Y 修正和速度设置见 docs/tube-racks.md 的「天机七轴试管架」。
 # corner_actions 顺序固定为：A1、首行末孔、末行首孔、末行末孔；对应动作必须是 move_l。
 # 这些动作名与 TJ_DebugStation_96_Centrifuge_24_src_20261222/src/rack_grid.cpp 一致。
 

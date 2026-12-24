@@ -10,6 +10,7 @@ from ..persistence.json_documents import write_json_atomic
 from ..configuration.settings import VisionSettings
 from ..persistence.vision_station_storage import VisionStationStorage
 from ..devices import CameraSource, DepthCameraSource, RobotSystem
+from .meniscus import refill_decision
 from .models import VisionPipelineResult
 
 _IDENTITY_MATRIX = [
@@ -29,26 +30,34 @@ class VisionPipelineFixture:
 
     @staticmethod
     def measure_meniscus(
-        camera: CameraSource, name: str, min_fill_percent: float
+        camera: CameraSource,
+        name: str,
+        upright: bool,
+        settings: VisionSettings,
+        debug_directory: str,
     ) -> VisionPipelineResult:
+        height = threshold = 198.0
+        refill, decision = refill_decision(height, threshold)
         return VisionPipelineResult(
             True,
             1,
-            1,
+            0,
             {
                 "detected": True,
                 "reason": None,
                 "simulated": True,
-                "bbox": [10, 10, 50, 120],
-                "meniscus_y": 55,
-                "tube_top": 5,
-                "tube_bottom": 105,
-                "liquid_height_px": 50,
-                "fill_percent": 50,
-                "volume_ml": 0.75,
-                "confidence": 1.0,
-                "allow_grasp": 50 >= min_fill_percent,
-                "min_fill_percent": min_fill_percent,
+                "height_px": height,
+                "diameter_px": 84.0,
+                "surface_y": 814.0,
+                "tip_y": 1012,
+                "method": "surface_band",
+                "prompt": "yellow stripe",
+                "score": 1.0,
+                "tube_score": 1.0,
+                "reference_height_px": 198.0,
+                "threshold_px": threshold,
+                "refill": refill,
+                "result": decision,
             },
         )
 

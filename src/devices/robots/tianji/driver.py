@@ -2,10 +2,16 @@ from __future__ import annotations
 
 import math
 import logging
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from threading import RLock
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
+
+from ....domain.tube_rack import FourCornerRackGeometry, RackJointCalibration
+from ...runtime.contracts import PreparedRackMotion
+
+if TYPE_CHECKING:
+    from .rack_execution import RackExecutor
 
 logger = logging.getLogger(__name__)
 
@@ -14,6 +20,8 @@ class TianjiSdkRuntime(Protocol):
     """Small project-owned boundary around the public Tianji SDK API."""
 
     def initialize(self) -> None: ...
+
+    def rack_executor(self, arm: str) -> RackExecutor: ...
 
     def move_linear(
         self,
@@ -82,6 +90,7 @@ class TianjiRobotDriver:
 
         self._lock = RLock()
         self._closed = False
+        self._stop_epoch = 0
         self._joint_limits = tuple(tuple(pair) for pair in joint_limits_rad)
         if len(self._joint_limits) != 7 or any(
             len(pair) != 2
@@ -116,6 +125,59 @@ class TianjiRobotDriver:
                 logger.exception("Failed to close Tianji SDK after initialization failure")
             self._closed = True
             raise
+
+    def check_rack_feedback(self, arm: str) -> None:
+        with self._lock:
+            self._require_open()
+            self._runtime.rack_executor(_validate_arm(arm)).check_feedback()
+
+    def read_rack_corner(self, arm: str) -> tuple[list[float], tuple[float, ...]]:
+        with self._lock:
+            self._require_open()
+            return self._runtime.rack_executor(_validate_arm(arm)).read_corner()
+
+    def check_rack_calibration(
+        self, geometry: FourCornerRackGeometry, calibration: RackJointCalibration,
+    ) -> None:
+        with self._lock:
+            self._require_open()
+            arm = {"left": "A", "right": "B"}[geometry.arm]
+            self._runtime.rack_executor(arm).planner.check_calibration(geometry, calibration)
+
+    def prepare_rack_motion(
+        self, geometry: FourCornerRackGeometry, calibration: RackJointCalibration,
+        index: int, velocity_percent: int,
+    ) -> PreparedRackMotion:
+        with self._lock:
+            self._require_open()
+            epoch = self._stop_epoch
+            executor = self._runtime.rack_executor({"left": "A", "right": "B"}[geometry.arm])
+            plan = executor.prepare(geometry, calibration, index, velocity_percent)
+
+        def run(
+            stage: str, velocity_override: int | None,
+            checkpoint: Callable[[], None], stop_requested: Callable[[], bool],
+        ) -> None:
+            if (
+                velocity_override is not None
+                and min(velocity_override, calibration.max_velocity_percent)
+                != plan.lower.velocity_percent
+            ):
+                raise ValueError("同一孔位各阶段须使用预检时的速度比例")
+            steps = {"到孔上方": plan.approach, "下探": (plan.lower,), "抬升": (plan.lift,)}
+
+            def interrupted() -> bool:
+                return epoch != self._stop_epoch or stop_requested()
+
+            for step in steps[stage]:
+                checkpoint()
+                with self._lock:
+                    self._require_open()
+                    if interrupted():
+                        raise RuntimeError("停止或取消后试管架预检轨迹已失效")
+                    executor.execute(step, interrupted, calibration.controller_acceleration_percent)
+
+        return run
 
     def move_to_pose(
         self,
@@ -177,6 +239,7 @@ class TianjiRobotDriver:
     def quick_stop(self, arm: str) -> None:
         # Stops must remain callable while a blocking motion owns the command lock.
         self._require_open()
+        self._stop_epoch += 1
         self._runtime.quick_stop(_validate_arm(arm))
 
     def move_joint_increment(
@@ -219,6 +282,7 @@ class TianjiRobotDriver:
 
     def emergency_stop(self) -> None:
         self._require_open()
+        self._stop_epoch += 1
         self._runtime.emergency_stop()
 
     def set_drag_mode(self, arm: str, *, enabled: bool) -> None:
@@ -336,6 +400,8 @@ class _OfficialTianjiSdkRuntime:
             joints_limit=limits,
         )
         self._arm_type = {"A": Arm.LEFT, "B": Arm.RIGHT}
+        self._bases = {"A": left_base_transform, "B": right_base_transform}
+        self._joint_limits_rad = joint_limits_rad
         self._pose_factory = lambda pose: SE3(
             SO3.from_xyz_euler(pose[3], pose[4], pose[5]),
             pose[:3],
@@ -360,6 +426,15 @@ class _OfficialTianjiSdkRuntime:
 
     def initialize(self) -> None:
         self._client.initialize()
+
+    def rack_executor(self, arm: str) -> RackExecutor:
+        from .rack_execution import RackExecutor
+        from .rack_motion import RackPlanner, model_limits
+
+        planner = RackPlanner(
+            self._client._session.kinematics, self._bases[arm], model_limits(self._joint_limits_rad),
+        )
+        return RackExecutor(self._client, self._arm_type[arm], planner)
 
     def move_linear(
         self,

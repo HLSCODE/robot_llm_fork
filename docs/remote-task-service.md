@@ -67,11 +67,15 @@ port = 8766
 | `control.heartbeat` | 无 | 控制权所有者 |
 | `control.release` | 无 | 控制权所有者 |
 | `task.list` | 无 | 已认证 |
-| `task.run` | `task` | 持有控制权 |
+| `task.run` | `task`，可选 `hole`、`holes`、`on_not_detected` | 持有控制权 |
+| `rack.status` | `rack` | 已认证 |
+| `rack.init` | `rack`、`occupied`，覆盖已有库存需 `confirmed=true` | 持有控制权、执行空闲且无未完成预留 |
 | `run.status` | `run_id` | 已认证，且同一操作身份 |
 | `run.cancel` | `run_id` | 持有控制权，且同一操作身份 |
 
 先 authenticate，再 control.acquire，再 task.run。任务名称来自 task.list，只支持当前 Robot Profile 已保存的流程；不接受路径、任意动作参数或上传流程。不隐式连接、回零、初始化设备，不修改编辑器画布，不绕过 Profile、参数、依赖和设备预检。忙时立即拒绝，不排队。
+
+指定试管架和振荡仪孔位、整架库存盘点、液面未检出判断见 [TCP 客户端接入指南](tcp-client-integration.md#31-按坐标取放试管)。运行回执中的 `arguments` 保存本次执行的传入参数。`rack.init` 与库存写入共用同一事务保存独立的去重记录，仿真和真机分库存储。
 
 ```json
 {"version":1,"request_id":"auth-001","command":"authenticate","token":"<环境中配置的密钥>"}
@@ -82,20 +86,20 @@ port = 8766
 受理响应（不代表执行成功）：
 
 ```json
-{"version":1,"request_id":"run-001","ok":true,"run_id":"abc123","status":"accepted","duplicate":false,"steps":5}
+{"version":1,"request_id":"run-001","ok":true,"run_id":"abc123","status":"accepted","duplicate":false,"steps":5,"arguments":{}}
 ```
 
 受理响应先发送；其后在该连接自动推送运行状态变化、当前步骤及最终结果。`run.progress` 的 `result.progress` 包含从 0 开始的 step_index、step_name 和步骤事件。订阅按约 200ms 周期查询回执，可能合并短时间的中间步骤，不是完整事件回放；不阻塞机器人等待网络发送，不推送相机帧或每个采样点。每连接仅保留最近一次 task.run 的自动订阅，其他运行可查询；慢接收/断线不停止机器人。
 
 ```json
-{"version":1,"event":"run.finished","run_id":"abc123","status":"succeeded","execution_request_id":"run-001","task":"移液","created_at":0,"updated_at":0,"result":{"message":""}}
+{"version":1,"event":"run.finished","run_id":"abc123","status":"succeeded","execution_request_id":"run-001","task":"移液","arguments":{},"created_at":0,"updated_at":0,"result":{"message":""}}
 ```
 
 `run.status` 响应的 `request_id` 对应本次查询，`execution_request_id` 才是原始启动请求，不能混用。最终状态包括 `succeeded`、`failed`、`cancelled`、`unknown`；失败的 result 包含可用的 code、message、operation、device_id、error_category、raw_error_code。原始堆栈只写服务端日志，不通过协议输出。`run.cancel` 是协作式任务取消，不是实体急停，需等到最终取消状态，不能把 `cancel_requested` 当作已经停止。
 
 ## 重试、断线和历史
 
-启动请求以“操作身份 + request_id”去重，同一 ID 与同一任务名称返回原运行，不再次执行；同 ID 不同名称返回 `request_conflict`。请保持名称写法一致（包括是否带 `.workflow.json`）。单次连接丢失、发送超时或没有收到受理回包，不代表任务没有启动，禁止改 ID 自动重跑。
+启动请求按操作身份与 `request_id` 去重。重试时保持任务名和全部参数一致会返回原运行。相同 ID 变更任务名、孔位或液面判断策略会返回 `request_conflict`。请保持名称写法一致（包括是否带 `.workflow.json`）。断线或超时时任务可能已经启动，禁止改 ID 自动重跑。
 
 回执存储于 `data/profiles/<profile>/runtime/task-runs.sqlite3`（跟随数据根目录配置），只保存运行元数据与结果，不保存 Key。重启后未完成记录标记 `unknown`，不表示成功、失败或设备已经停稳，不自动恢复/重跑，需要人工核对真实设备。日志仍可按 run_id / request_id 关联。
 

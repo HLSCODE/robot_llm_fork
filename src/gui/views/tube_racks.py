@@ -16,21 +16,13 @@ from PySide6.QtWidgets import (
 )
 
 from ...domain.tube_rack import FourCornerRackGeometry
+from ...domain.holes import row_name as _row_name
 from ...persistence.tube_racks import InventorySnapshot, TubeRacks
 from ..app_dialogs import AppDialog, ask_confirmation, show_warning
 from ..theme import set_theme_role
 from .rack_top_view import RackTopView
 
 ModelIndex = QModelIndex | QPersistentModelIndex
-
-
-def _row_name(row: int) -> str:
-    name = ""
-    while row >= 0:
-        row, remainder = divmod(row, 26)
-        name = chr(ord("A") + remainder) + name
-        row -= 1
-    return name
 
 
 class RackGrid(QAbstractTableModel):

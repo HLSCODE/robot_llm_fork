@@ -4,6 +4,7 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
+from ...domain.tube_rack import FourCornerRackGeometry, RackJointCalibration
 from .arm_models import (
     ArmId,
     ArmState,
@@ -54,6 +55,36 @@ class ArmJointMotion(Protocol):
         self, arm: ArmId, joints: JointVector, options: MotionOptions | None = None,
         *, velocity_percent: int | None = None,
     ) -> None: ...
+
+
+class PreparedRackMotion(Protocol):
+    def __call__(
+        self, stage: str, velocity_override: int | None,
+        checkpoint: Callable[[], None], stop_requested: Callable[[], bool],
+    ) -> None: ...
+
+
+@runtime_checkable
+class RackCalibration(Protocol):
+    """Read and verify rack teaching without submitting motion."""
+
+    def read_rack_corner(self, arm: ArmId) -> ArmState: ...
+
+    def check_rack_calibration(
+        self, geometry: FourCornerRackGeometry, calibration: RackJointCalibration,
+    ) -> None: ...
+
+
+@runtime_checkable
+class RackMotion(Protocol):
+    """Preflight the three stages before submitting any part of the approach."""
+
+    def check_rack_feedback(self, arm: ArmId) -> None: ...
+
+    def prepare_rack_motion(
+        self, geometry: FourCornerRackGeometry, calibration: RackJointCalibration,
+        index: int, velocity_percent: int,
+    ) -> PreparedRackMotion: ...
 
 
 @runtime_checkable

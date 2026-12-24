@@ -1,0 +1,51 @@
+"""Shared A1 labelling for the inventory view and remote station selections."""
+
+import re
+
+
+def row_name(row: int) -> str:
+    name = ""
+    while row >= 0:
+        row, remainder = divmod(row, 26)
+        name = chr(ord("A") + remainder) + name
+        row -= 1
+    return name
+
+
+def normalize_coordinate(value: object) -> str:
+    if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z]{1,2}[1-9][0-9]{0,2}", value):
+        raise ValueError("孔位必须是 A1、A2 这样的行列坐标")
+    return value.upper()
+
+
+def hole_number(coordinate: object, rows: int, columns: int) -> int:
+    """One-based row-major number, independent of the automatic snake order."""
+    coordinate = normalize_coordinate(coordinate)
+    row = 0
+    for i, char in enumerate(coordinate):
+        if char.isdigit():
+            break
+        row = row * 26 + ord(char) - ord("A") + 1
+    column = int(coordinate[i:])
+    if row > rows or column > columns:
+        raise ValueError(f"孔位 {coordinate} 超出工位范围 A1–{row_name(rows - 1)}{columns}")
+    return (row - 1) * columns + column
+
+
+def coordinate_at(index: int, columns: int) -> str:
+    row, col = divmod(index, columns)
+    return f"{row_name(row)}{col + 1}"
+
+
+def occupied_indexes(occupied: object, rows: int, columns: int) -> set[int]:
+    """Convert a complete stock description to zero-based occupied slots."""
+    if occupied == "full":
+        return set(range(rows * columns))
+    if occupied == "empty":
+        return set()
+    if not isinstance(occupied, list):
+        raise ValueError("occupied 必须是 full、empty 或完整的有管孔位坐标数组")
+    indexes = {hole_number(value, rows, columns) - 1 for value in occupied}
+    if len(indexes) != len(occupied):
+        raise ValueError("有管孔位不能重复")
+    return indexes

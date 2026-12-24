@@ -479,6 +479,7 @@ ID 及其数字后缀均不表示机械臂、站号或工具位，实际归属�
 | `webcam_width` / `_height` / `_fps` | `640` / `480` / `30` | OpenCV 相机的彩色流参数。 |
 | `vision_camera_host` / `_port` | `localhost` / `12345` | 独立视觉相机服务使用的地址和端口；不是相机 profile 的设备地址。 |
 | `yolo_model_path` / `sam_model_path` | `models/best.pt` / `models/sam2.1_l.pt` | 检测、分割模型文件位置。 |
+| `meniscus_assets_dir` | `models/meniscus` | [离心管液面检测](workflow-outputs.md#离心管液面检测)的 SAM3 资源目录。相对路径从应用根目录解析，需包含 `weights/` 和 `data/threshold.json`。 |
 | `vision_schema_version` / `_model_version` / `_calibration_version` | `1` / `default-model-v1` / `default-calibration-v1` | 结果、模型和标定的追溯版本。 |
 | `vision_debug_save_dir` | `data/vision/debug` | 视觉调试图片、运行清单根目录；相对路径以项目根目录解析。 |
 | `vision_debug_retention_days` / `_max_runs` | `7` 天 / `100` | 调试产物保留时长和最大运行批次数。 |
@@ -545,7 +546,9 @@ CI 注入的密钥无需写回 `.env`。不要把 `.env`、私钥、TLS 证书�
 - `name`：动作、工位数据和服务使用的稳定逻辑名；
 - `label`：GUI 下拉列表显示名，留空时回退为 `name`；
 - `provider`：当前支持 `realsense` 或 `opencv`；
-- `device_id`：RealSense 序列号，或 OpenCV 数字设备索引（使用字符串书写）；
+- `device_id` 使用字符串。RealSense 填序列号，OpenCV 填数字索引或 Linux V4L2 设备路径。多台 USB 相机建议使用 `/dev/v4l/by-id/` 下的完整路径，设备缺失时不会改用其他索引。
+- OpenCV 相机可用 `mjpeg_resolution = [1920, 1200]` 单独指定 MJPG 流的宽度和高度。探测和取帧都使用该分辨率，省略时沿用全局设置。
+- Linux V4L2 相机可单独设置 `exposure_us` 和 `gain`。例如 `exposure_us = 156000` 表示手动曝光 156 毫秒，按 100 微秒为单位向下取整，帧率交给设备控制。`gain = 128` 使用设备原始增益值。探测和取帧时若驱动拒绝这些设置，该相机会报告失败。
 - `required`：是否为启动必需相机。必需相机检测失败会显示醒目警告；可选相机失败只记录
   离线状态，不阻止应用进入就绪状态；
 - `roles`：可包含 `vision_capture`（通用图像/视觉问答）、`robot_grasp`（带机器人标定的视觉抓取）、`balance`、`relocalization`；相同用途的第一个 profile 是默认相机；

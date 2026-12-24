@@ -39,11 +39,19 @@ class NodeOutputEditor(QWidget):
         if action_type is ActionType.VISION_MENISCUS:
             for label, field in (
                 ("检出可靠液面", "detected"),
-                ("液柱高度（像素）", "liquid_height_px"),
-                ("估算液量（%）", "fill_percent"),
-                ("估算体积（mL）", "volume_ml"),
-                ("液量达标", "allow_grasp"),
-                ("置信度", "confidence"),
+                ("液柱高度（像素）", "height_px"),
+                ("需要补液", "refill"),
+                ("液量充足", "sufficient"),
+                ("使用了未检出时的配置", "fallback_used"),
+                ("补液判断（文字）", "result"),
+                ("换算后阈值（像素）", "threshold_px"),
+                ("管宽（像素）", "diameter_px"),
+                ("液面纵坐标（像素）", "surface_y"),
+                ("管尖纵坐标（像素）", "tip_y"),
+                ("标定高度（像素）", "reference_height_px"),
+                ("液面分割得分", "score"),
+                ("管身分割得分", "tube_score"),
+                ("未检出原因", "reason"),
             ):
                 self.field.addItem(label, "/" + field)
         self.field.addItem("处理帧数", "/frames_processed")

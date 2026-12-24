@@ -7,7 +7,7 @@ from ..transports import (
     TransportError,
     TransportErrorCategory,
 )
-from .arm_models import RobotOperationError
+from .arm_models import ArmFeedbackTimeout, RobotOperationError
 from .models import (
     DeviceContractError,
     DeviceErrorCategory,
@@ -44,6 +44,16 @@ def normalize_device_error(
     fallback_category: DeviceErrorCategory = DeviceErrorCategory.INTERNAL,
 ) -> DeviceOperationError:
     """Convert a concrete failure without exposing its diagnostic detail."""
+
+    if isinstance(error, ArmFeedbackTimeout):
+        return DeviceOperationError(
+            device_id=device_id,
+            operation=operation,
+            category=DeviceErrorCategory.TIMEOUT,
+            user_message="机械臂实时反馈超时。请确认设备停稳，检查控制器和有线网络，恢复后重启应用并核对库存。",
+            diagnostic_message=str(error),
+            raw_error_code="arm_feedback_timeout",
+        )
 
     if isinstance(error, DeviceOperationError):
         return DeviceOperationError(

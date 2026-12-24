@@ -26,7 +26,7 @@ from .models import (
 from .metrics import VisionMetrics, VisionMetricsSnapshot
 
 VisionLog = Callable[[str], None]
-MeniscusPipeline = Callable[[CameraSource, str, float], VisionPipelineResult]
+MeniscusPipeline = Callable[[CameraSource, str, bool, VisionSettings, str], VisionPipelineResult]
 
 
 class CapturePipeline(Protocol):
@@ -149,15 +149,18 @@ class VisionService:
             ),
         )
 
-    def measure_meniscus(self, camera: CameraSource, name: str, min_fill_percent: float) -> VisionResult:
-        if not name.strip() or not 0 <= min_fill_percent <= 100:
-            raise ValueError("需要指定检测相机，且液量判断阈值必须在 0 到 100 之间")
+    def measure_meniscus(self, camera: CameraSource, name: str, upright: bool = False) -> VisionResult:
+        if not name.strip() or not isinstance(upright, bool):
+            raise ValueError("需要指定检测相机和有效的画面方向")
         pipeline = self._meniscus_pipeline
         if pipeline is None:
             from .meniscus.pipeline import measure_meniscus
 
             pipeline = measure_meniscus
-        return self._run(VisionOperation.MENISCUS, lambda _: pipeline(camera, name, min_fill_percent))
+        return self._run(
+            VisionOperation.MENISCUS,
+            lambda directory: pipeline(camera, name, upright, self._settings, directory),
+        )
 
     def _run(
         self,

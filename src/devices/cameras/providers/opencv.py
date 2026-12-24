@@ -7,33 +7,34 @@ from ...runtime.models import DeviceCapability, DeviceInitializationError
 from ..opencv_manager import OpenCVCameraManager, probe_opencv_cameras
 from ..provider import CameraProviderDefinition
 
-def create_opencv_camera(settings: VisionSettings) -> OpenCVCameraManager:
+
+def _cameras(settings: VisionSettings) -> list[dict[str, object]]:
     profiles = settings.camera_profiles_for_provider("opencv")
     if not profiles:
         raise DeviceInitializationError(
             "OpenCV provider requires at least one [[vision.cameras]] profile"
         )
-    try:
-        cameras = [
-            {
-                "index": int(profile.device_id),
-                "name": profile.name,
-            }
-            for profile in profiles
-        ]
-    except ValueError as exc:
-        raise DeviceInitializationError(
-            "OpenCV camera device_id must be an integer device index"
-        ) from exc
-    manager = OpenCVCameraManager(
-        cameras=cameras,
+    return [
+        {
+            "index": profile.device_id.strip(),
+            "name": profile.name,
+            "mjpeg_resolution": profile.mjpeg_resolution,
+            "exposure_us": profile.exposure_us,
+            "gain": profile.gain,
+        }
+        for profile in profiles
+    ]
+
+
+def create_opencv_camera(settings: VisionSettings) -> OpenCVCameraManager:
+    return OpenCVCameraManager(
+        cameras=_cameras(settings),
         fps=settings.webcam_fps,
         width=settings.webcam_width,
         height=settings.webcam_height,
         jpeg_quality=settings.webcam_jpeg_quality,
         encode_fps=settings.camera_encode_fps,
     )
-    return manager
 
 
 def probe_opencv_provider(
@@ -41,9 +42,8 @@ def probe_opencv_provider(
     timeout_seconds: float,
     max_attempts: int,
 ) -> tuple[dict[str, object], ...]:
-    profiles = settings.camera_profiles_for_provider("opencv")
     return probe_opencv_cameras(
-        tuple({"index": profile.device_id, "name": profile.name} for profile in profiles),
+        _cameras(settings),
         width=settings.webcam_width,
         height=settings.webcam_height,
         fps=settings.webcam_fps,

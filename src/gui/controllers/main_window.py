@@ -22,7 +22,7 @@ from PySide6.QtWidgets import (
 )
 
 from ..bridges.execution import ExecutionBridge
-from ..app_dialogs import ask_integer, ask_text, choose_item
+from ..app_dialogs import ask_confirmation, ask_integer, ask_text, choose_item
 from ..application_lifecycle import (
     begin_gui_shutdown,
     install_gui_application_lifecycle,
@@ -1231,6 +1231,14 @@ class MainWindow(RoundedMainWindow):
             self._notifications.warning("请先选择要修改的动作")
             return
 
+        rack = None
+        if (self.settings.robot.provider == "tianji" and not self._services.simulation
+                and action.type is ActionType.MOVE and action.parameters.get("模式") == "move_l"):
+            try:
+                rack = self._services.racks.teaching_station(action.name)
+            except (ValueError, OSError) as error:
+                self._notifications.warning(f"读取试管架配置失败，{error}")
+                return
         action_data = {
             "id": action.id,
             "name": action.name,
@@ -1244,7 +1252,10 @@ class MainWindow(RoundedMainWindow):
             existing_names=self._collect_action_names(),
             robot_provider=self.settings.robot.provider,
             joints_reader=self._read_current_arm_joints_for_form,
-            pose_reader=self._read_current_arm_pose_for_form,
+            pose_reader=(
+                self._services.robot_query.read_rack_corner if rack
+                else self._read_current_arm_pose_for_form
+            ),
             localization_reader=self._services.external_localization.latest,
             station_choices_reader=self._services.vision.list_station_choices,
             camera_choices_reader=self._camera_choices,
@@ -1258,7 +1269,7 @@ class MainWindow(RoundedMainWindow):
 
         updated_action = dialog.get_action_definition()
         try:
-            self._services.composition.update_action(
+            saved = self._services.composition.update_action(
                 action.id,
                 updated_action,
                 origin="gui",
@@ -1267,6 +1278,55 @@ class MainWindow(RoundedMainWindow):
             self._notifications.warning("未找到目标动作")
             return
         self.action_library_view.reveal_action(updated_action.id)
+        if rack:
+            self._save_rack_corner(rack, saved, dialog.action_form.captured_corner_joints)
+
+    def _save_rack_corner(
+        self, rack: str, action: ActionDefinition, joints: tuple[float, ...] | None,
+    ) -> None:
+        racks = self._services.racks
+        params = action.parameters
+        if (params.get("模式") != "move_l" or params.get("目标") != "机械臂"
+                or (params.get("补偿") or {}).get("mode", "none") != "none"):
+            joints = None
+        try:
+            update = racks.stage_corner(rack, action, joints)
+            if joints is None:
+                self._notifications.warning(
+                    "动作已保存，未同步七轴标定。请在无补偿的直线动作中读取当前位姿，直接保存。"
+                )
+                return
+            logger.info(
+                "试管架示教 %s %s 参考系 %s 位姿 (m/rad) %s 同帧七轴角 (°) %s",
+                rack, action.name, params.get("user_frame") or "世界", params["点位"], joints,
+            )
+            if update is None:
+                self._notifications.info(
+                    f"{rack} 已暂存 {racks.teaching_count(rack)}/4 个角点的七轴角。"
+                    "请在本次应用会话内读取并保存其余角点。"
+                )
+                return
+            if self._services.execution.snapshot().active:
+                raise RuntimeError("任务执行中，无法更新标定")
+            self._services.robot_query.check_rack_calibration(update.geometry, update.calibration)
+            if not ask_confirmation(
+                self, "同步四角七轴标定？",
+                f"工位 {rack} 的四角位姿与同帧七轴角均通过正解核对。\n"
+                "确认后会备份 stations.toml，替换本架四组关节角，将世界 Y 修正量设为 0 mm。"
+                "不会移动机械臂、修改前置位或清除库存预留。\n"
+                "四角动作已保存。同步后请核对实物和路径净空。",
+            ):
+                self._notifications.warning("已保留原七轴标定，四角动作已保存，请勿直接执行取放。")
+                return
+            if self._services.execution.snapshot().active:
+                raise RuntimeError("任务执行中，无法更新标定")
+            backup = racks.confirm_teaching(update)
+            self._notifications.info(
+                f"{rack} 已同步七轴标定。原配置备份在 {backup}。请按实物重新盘点库存。"
+            )
+        except Exception as error:
+            logger.exception("试管架 %s 七轴标定未更新", rack)
+            self._notifications.warning(f"动作已保存，七轴标定未更新。{error}")
 
     def load_actions(self) -> None:
         record_stage("action_list.refresh.begin")

@@ -660,6 +660,9 @@ class CameraProfile:
     camera_matrix_resolution: tuple[float, ...] = ()
     distortion_coefficients: tuple[float, ...] = ()
     end_effector_to_camera: tuple[tuple[float, ...], ...] = ()
+    mjpeg_resolution: tuple[int, ...] = ()
+    exposure_us: int | None = None
+    gain: int | None = None
 
     def __post_init__(self) -> None:
         if not self.name.strip():
@@ -668,6 +671,21 @@ class CameraProfile:
             raise ValueError(f"camera profile '{self.name}' provider must not be empty")
         if not self.device_id.strip():
             raise ValueError(f"camera profile '{self.name}' device_id must not be empty")
+        if self.mjpeg_resolution and (
+            self.provider.strip().lower() != "opencv"
+            or len(self.mjpeg_resolution) != 2
+            or any(value <= 0 for value in self.mjpeg_resolution)
+        ):
+            raise ValueError("mjpeg_resolution requires an OpenCV camera and positive width, height")
+        if self.exposure_us is not None or self.gain is not None:
+            if self.provider.strip().lower() != "opencv":
+                raise ValueError("exposure_us and gain require an OpenCV V4L2 camera")
+            if self.exposure_us is not None and (
+                type(self.exposure_us) is not int or self.exposure_us < 100
+            ):
+                raise ValueError("exposure_us must be an integer of at least 100 µs")
+            if self.gain is not None and (type(self.gain) is not int or self.gain < 0):
+                raise ValueError("gain must be a non-negative integer")
 
         known_roles = {role.value for role in CameraRole}
         unknown_roles = set(self.roles) - known_roles
@@ -790,6 +808,7 @@ class VisionSettings:
     vision_camera_port: int = 12345
     yolo_model_path: str = "models/best.pt"
     sam_model_path: str = "models/sam2.1_l.pt"
+    meniscus_assets_dir: str = "models/meniscus"
     vision_schema_version: int = 1
     vision_model_version: str = "default-model-v1"
     vision_calibration_version: str = "default-calibration-v1"

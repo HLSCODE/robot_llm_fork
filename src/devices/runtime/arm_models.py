@@ -217,6 +217,10 @@ class TrajectoryRecordingResult:
     files: tuple[TrajectoryArtifact, ...]
 
 
+class ArmFeedbackTimeout(TimeoutError):
+    """The controller did not supply fresh arm feedback within the deadline."""
+
+
 class TrajectoryInterruptedError(RuntimeError):
     """Playback was interrupted rather than completed."""
 

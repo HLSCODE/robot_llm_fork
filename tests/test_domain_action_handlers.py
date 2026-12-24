@@ -349,11 +349,57 @@ class VisionActionHandlerTests(unittest.TestCase):
         runtime = Mock()
         measure = Mock(side_effect=RuntimeError("no frame"))
         handler = MeniscusActionHandler(self.runtime, measure, runtime)
-        result = handler({"camera_name": "wrist"}, self.context)
+        result = handler({"camera_name": "wrist", "on_not_detected": "refill"}, self.context)
         self.assertEqual(ActionResultCode.DEVICE_OPERATION_FAILED, result.code)
         self.assertFalse(result.outputs)
         runtime.activate_for_execution.assert_called_once_with(("wrist",), require_depth=False)
         runtime.defer_idle_shutdown.assert_called_once()
+
+    def test_meniscus_missing_observation_uses_explicit_decision_without_faking_measurement(self):
+        for reason in ("tube_not_found", "meniscus_not_found"):
+            out = {
+                "detected": False,
+                "reason": reason,
+                "height_px": None,
+                "refill": None,
+                "result": None,
+            }
+            measure = Mock(return_value=VisionPipelineResult(True, 1, 1, out))
+            handler = MeniscusActionHandler(self.runtime, measure, Mock())
+            for policy, refill in (("refill", True), ("sufficient", False), ("unknown", None)):
+                result = handler({"camera_name": "wrist", "on_not_detected": policy}, self.context)
+                self.assertTrue(result.successful)
+                self.assertFalse(result.outputs["detected"])
+                self.assertIsNone(result.outputs["height_px"])
+                self.assertIs(result.outputs["refill"], refill)
+                self.assertIs(result.outputs["sufficient"], None if refill is None else not refill)
+                self.assertIs(result.outputs["fallback_used"], refill is not None)
+                self.assertIsNone(result.outputs["result"])
+                self.assertIsNone(out["refill"])
+
+    def test_meniscus_unknown_fallback_value_rejected_before_camera_access(self):
+        runtime = Mock()
+        handler = MeniscusActionHandler(self.runtime, Mock(), runtime)
+        result = handler({"camera_name": "wrist", "on_not_detected": "yes"}, self.context)
+        self.assertEqual(result.code, ActionResultCode.INVALID_PARAMETERS)
+        runtime.activate_for_execution.assert_not_called()
+
+    def test_meniscus_invalid_measurement_cannot_produce_a_decision(self):
+        for height, threshold in ((True, 198), (198, None), ("198", 198)):
+            observation = VisionPipelineResult(
+                True, 1, 1, {"detected": True, "height_px": height, "threshold_px": threshold}
+            )
+            handler = MeniscusActionHandler(self.runtime, Mock(return_value=observation), Mock())
+            result = handler({"camera_name": "wrist"}, self.context)
+            self.assertEqual(result.code, ActionResultCode.INVALID_OUTPUT)
+            self.assertFalse(result.outputs)
+
+    def test_meniscus_requires_a_boolean_orientation_before_camera_activation(self):
+        runtime = Mock()
+        handler = MeniscusActionHandler(self.runtime, Mock(), runtime)
+        result = handler({"camera_name": "wrist", "upright": "false"}, self.context)
+        self.assertEqual(ActionResultCode.INVALID_PARAMETERS, result.code)
+        runtime.activate_for_execution.assert_not_called()
 
     def test_capture_executor_receives_runtime_owned_devices(self):
         received: list[tuple[object, object, dict]] = []

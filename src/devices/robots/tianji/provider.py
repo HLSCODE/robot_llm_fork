@@ -130,9 +130,10 @@ TIANJI_PROVIDER = RobotProviderDefinition(
             DeviceCapability.EMERGENCY_STOP,
             DeviceCapability.MOTION,
             DeviceCapability.ARM_MOTION,
-        DeviceCapability.ARM_STATE,
-        DeviceCapability.TRAJECTORY_RECORDING,
-        DeviceCapability.TRAJECTORY,
+            DeviceCapability.RACK_MOTION,
+            DeviceCapability.ARM_STATE,
+            DeviceCapability.TRAJECTORY_RECORDING,
+            DeviceCapability.TRAJECTORY,
         }
     ),
     create=_create_tianji_robot,

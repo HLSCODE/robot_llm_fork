@@ -18,6 +18,7 @@ class DeviceCapability(str, Enum):
     QUICK_STOP = "quick_stop"
     EMERGENCY_STOP = "emergency_stop"
     ARM_MOTION = "arm_motion"
+    RACK_MOTION = "rack_motion"
     ARM_STATE = "arm_state"
     ARM_TELEMETRY = "arm_telemetry"
     GRIPPER = "gripper"

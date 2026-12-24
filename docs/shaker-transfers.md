@@ -31,9 +31,12 @@ safe_action = "振荡仪安全中转位"
 lift_distance_mm = 20.0
 
 [stations.shaker_1.holes.hole_1]
+coordinate = "A1"
 place_action = "振荡仪孔位1放入点"
 pick_action = "振荡仪孔位1夹取点"
 ```
+
+通过 [TCP 指定孔位](tcp-client-integration.md#31-按坐标取放试管) 时，`hole` 或 `holes` 中的坐标优先匹配 `coordinate`。若省略该字段，可直接用 `A1` 等坐标作为孔 ID，已有的 `hole_1`、`hole_2` 等 ID 分别映射到 A1、A2。多行或不规则布局请给每个孔填唯一的 `coordinate`。例如要把 `hole_2` 绑定到第二行首孔，填写 `coordinate = "B1"`。修改配置后重启服务加载示教点。未配置或重复映射的坐标会在任务启动前被拒绝。
 
 `lift_distance_mm` 是夹取后的固定提拉距离，单位是毫米，沿基坐标系 Z 正方向叠加到 `pick_action` 的 Z 值。当前实现不根据孔位几何自动计算提拉方向；若工位的安全方向不是基坐标系 Z，应重新示教独立的提起点或后续扩展点位模型。
 

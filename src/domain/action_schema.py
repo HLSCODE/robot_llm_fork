@@ -166,6 +166,13 @@ def _variant(
     }
 
 
+MENISCUS_MISSING_POLICIES = {
+    "unknown": "不作判断（返回空值）",
+    "refill": "需要补液",
+    "sufficient": "液量充足（不需要补液）",
+}
+
+
 _ACTION_SCHEMAS: dict[str, ActionTypeSchema] = {
     ActionType.MOVE.value: {
         "label": "移动类",
@@ -885,10 +892,24 @@ _ACTION_SCHEMAS: dict[str, ActionTypeSchema] = {
     },
     ActionType.VISION_MENISCUS.value: {
         "label": "离心管液面检测",
-        "description": "从指定相机读取一帧，估算 1.5 mL 离心管的液面和体积，不移动机械臂。",
+        "description": (
+            "测量液面到管尖的高度。文字结果在低于阈值时为「需要补液」，"
+            "达到或超过阈值时为「不需要补液」，未检出时为空。默认将右臂画面逆时针旋转 90°。"
+        ),
         "fields": {
-            "camera_name": _field("select", "检测相机", options_source="all_cameras", required=True),
-            "min_fill_percent": _field("number", "液量判断阈值", default=10, minimum=0, maximum=100, unit="%"),
+            "camera_name": _field(
+                "select", "检测相机", options_source="all_cameras", required=True
+            ),
+            "upright": _field("boolean", "画面中管尖已朝下", default=False),
+            "on_not_detected": _field(
+                "select",
+                "未检出时的布尔值",
+                options=[
+                    {"value": key, "label": label}
+                    for key, label in MENISCUS_MISSING_POLICIES.items()
+                ],
+                default="unknown",
+            ),
         },
     },
     ActionType.VISION_RELOCALIZE.value: {

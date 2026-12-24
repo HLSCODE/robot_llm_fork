@@ -25,8 +25,10 @@ from ...devices import (
     MotionOptions,
 )
 from ...devices.end_effectors import end_effectors
+from ...devices.end_effectors.providers import Gripper
 from ...devices.runtime.ids import ROBOT_SYSTEM
 from ...domain.action_schema import arm_speed_override
+from ...domain.holes import normalize_coordinate
 from ...domain.models import ActionDefinition, ActionType
 from ..handler_api import (
     ActionCancelledError,
@@ -42,6 +44,8 @@ _ROUTES: dict[str, tuple[str, ...]] = {
     "place": ("safe_in", "place", "release", "safe_out"),
     "pick": ("open", "safe_in", "pick", "grip", "lift", "safe_out"),
 }
+
+
 @dataclass(frozen=True, slots=True)
 class ShakerHole:
     """The two taught poses belonging to one shaker hole."""
@@ -50,12 +54,15 @@ class ShakerHole:
     pick_pose: tuple[float, ...]
     place_mode: MotionMode = MotionMode.LINEAR
     pick_mode: MotionMode = MotionMode.LINEAR
+    coordinate: str = ""
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "place_pose", _parse_pose(self.place_pose, "place_pose"))
         object.__setattr__(self, "pick_pose", _parse_pose(self.pick_pose, "pick_pose"))
         object.__setattr__(self, "place_mode", _parse_motion_mode(self.place_mode))
         object.__setattr__(self, "pick_mode", _parse_motion_mode(self.pick_mode))
+        if self.coordinate != "":
+            object.__setattr__(self, "coordinate", normalize_coordinate(self.coordinate))
 
 
 @dataclass(frozen=True, slots=True)
@@ -95,6 +102,20 @@ class ShakerStation:
             raise ValueError(f"shaker station {station_id} must define at least one hole")
         object.__setattr__(self, "holes", normalized)
         object.__setattr__(self, "label", str(self.label).strip())
+
+    def hole_at(self, coordinate: str) -> str:
+        """Resolve a taught hole by label only. Never infer geometry from its order."""
+        coordinate = normalize_coordinate(coordinate)
+        matches = []
+        for key, hole in self.holes.items():
+            label = hole.coordinate or key
+            if not hole.coordinate and key.startswith("hole_"):
+                label = "A" + key.removeprefix("hole_")
+            if label.isascii() and label.upper() == coordinate:
+                matches.append(key)
+        if len(matches) != 1:
+            raise ValueError(f"振荡仪 {self.station_id} 孔位 {coordinate} 未示教或存在重复映射")
+        return matches[0]
 
     def hole(self, hole_id: str) -> ShakerHole:
         try:
@@ -163,18 +184,24 @@ def _station_from_document(
             pick_pose=pick_pose,
             place_mode=place_mode,
             pick_mode=pick_mode,
+            coordinate=raw_hole.get("coordinate", ""),
         )
+    lift = document.get("lift_distance_mm", 20.0)
+    if not isinstance(lift, (int, float, str)) or isinstance(lift, bool):
+        raise ValueError("shaker lift_distance_mm must be numeric")
     return ShakerStation(
         station_id=station_id,
         label=str(document.get("label", "")),
         arm=arm,
         safe_pose=safe_pose,
         holes=holes,
-        lift_distance_mm=float(document.get("lift_distance_mm", 20.0)),
+        lift_distance_mm=float(lift),
     )
 
 
-def _actions_by_name(actions: Sequence[ActionDefinition | object]):
+def _actions_by_name(
+    actions: Sequence[ActionDefinition | object],
+) -> dict[str, ActionDefinition | object]:
     by_name: dict[str, ActionDefinition | object] = {}
     for action in actions:
         name = getattr(action, "name", None)
@@ -365,7 +392,7 @@ class ShakerHandler:
             ),
         )
 
-    def _resolve_gripper(self, arm: ArmId, parameters: ActionParameters):
+    def _resolve_gripper(self, arm: ArmId, parameters: ActionParameters) -> Gripper:
         routing = end_effectors(self._runtime)
         tool_id = str(parameters.get("tool_id") or "").strip()
         if routing.settings.configured:

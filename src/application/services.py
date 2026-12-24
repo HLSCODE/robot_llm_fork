@@ -27,6 +27,7 @@ from ..devices import (
     TrajectoryRecordingResult,
 )
 from ..devices.runtime.errors import normalize_device_error
+from ..devices.runtime.contracts import RackCalibration
 from ..configuration.settings import ApplicationSettings
 from ..devices.runtime.ids import RELAY_BANK, ROBOT_SYSTEM
 from ..execution import (
@@ -38,6 +39,7 @@ from ..execution import (
 from ..domain.execution_plan import ExecutionPlan, iter_execution_steps
 from ..domain.robot_profile import normalize_robot_profile_id
 from ..domain.models import SequenceEntry
+from ..domain.tube_rack import FourCornerRackGeometry, RackJointCalibration
 from ..llm import LLMRegistry
 from ..persistence.trajectory_storage import TrajectoryStorage
 from .camera_access import CameraAccessService
@@ -380,6 +382,25 @@ class RobotQueryService:
         if reader is None or not isinstance(reader, ArmStateReader):
             return None
         return reader.try_read_arm_state(_arm_id(arm))
+
+    def _rack_reader(self) -> RackCalibration:
+        reader = self._runtime.get_if_ready(ROBOT_SYSTEM)
+        if not isinstance(reader, RackCalibration):
+            raise RuntimeError("请先初始化支持试管架七轴示教的机械臂")
+        return reader
+
+    def read_rack_corner(self, arm: str) -> ArmState:
+        side = _arm_id(arm)
+        state = self._rack_reader().read_rack_corner(side)
+        if (state.arm != side or state.device_error_code or state.joints is None
+                or len(state.joints.positions_deg) != 7):
+            raise ValueError("未能获取对应机械臂的完整七轴示教数据")
+        return state
+
+    def check_rack_calibration(
+        self, geometry: FourCornerRackGeometry, calibration: RackJointCalibration,
+    ) -> None:
+        self._rack_reader().check_rack_calibration(geometry, calibration)
 
 
 class TrajectoryTeachingService:

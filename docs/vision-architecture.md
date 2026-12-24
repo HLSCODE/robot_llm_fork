@@ -8,7 +8,7 @@
 
 ```text
 ActionEngine
-    -> VisionCapture/RelocalizationActionHandler
+    -> VisionCaptureActionHandler / VisionRelocalizationActionHandler / MeniscusActionHandler
         -> VisionService
             -> production pipeline | simulation fixture
             -> VisionArtifactStore
@@ -19,7 +19,7 @@ ActionEngine
   `ActionEngine`；视觉重定位和后续位姿补偿共享同一状态源。
 - handler 只获取运行时拥有的机械臂/相机能力，调用 `VisionService`，再把
   `VisionResult` 映射为稳定的 action result。
-- 生产模式延迟加载真实抓取与重定位 pipeline；simulation 模式注入
+- 生产模式延迟加载抓取、重定位与液面检测管线。simulation 模式注入
   `VisionPipelineFixture`，不加载模型、不访问真实相机。
 - 不保留旧的可注入 bool executor 或第二套视觉执行入口。
 
@@ -27,7 +27,7 @@ ActionEngine
 
 `VisionResult` 明确包含：
 
-- `VisionOperation`：capture 或 relocalization；
+- `VisionOperation` 包括 capture、relocalization 和 meniscus。
 - `VisionResultCode`：succeeded 或 rejected；
 - 用户/执行层可消费的 message；
 - pipeline 提供的 `frames_processed`、`inference_count` 和服务测得的处理时长 metadata。
@@ -42,7 +42,7 @@ ActionEngine
 `VisionService` 是指标的唯一所有者，按服务生命周期线程安全累计：
 
 - 成功、业务拒绝和内部失败操作数；
-- capture/relocalization 调用数；
+- capture、relocalization 和 meniscus 调用数。液面检测按 SAM3 文本提示的分割次数记录推理次数。
 - 实际处理帧数、推理次数；
 - 总/最大/平均操作耗时和观测处理 FPS；
 - 当前 model version 与 calibration version。
@@ -73,7 +73,7 @@ pipeline 抛出的异常不会被 VisionService 吞掉：产物会以失败 mani
 
 ## 5. 调试产物生命周期
 
-所有抓取和重定位产物统一位于 `VISION_DEBUG_SAVE_DIR`：
+抓取、重定位和[液面检测](workflow-outputs.md#离心管液面检测)产物统一存入 `VISION_DEBUG_SAVE_DIR`。
 
 1. 每次操作创建独立的隐藏 staging 目录；
 2. pipeline 只向本次目录写入图片或诊断文件；

@@ -40,8 +40,10 @@ class TaskRunJournal:
             db.execute(
                 "CREATE TABLE IF NOT EXISTS runs (principal TEXT, request_id TEXT, "
                 "task TEXT, run_id TEXT UNIQUE, status TEXT, created REAL, updated REAL, "
-                "result TEXT, PRIMARY KEY(principal, request_id))"
+                "result TEXT, arguments TEXT NOT NULL DEFAULT '{}', PRIMARY KEY(principal, request_id))"
             )
+            if "arguments" not in {row["name"] for row in db.execute("PRAGMA table_info(runs)")}:
+                db.execute("ALTER TABLE runs ADD COLUMN arguments TEXT NOT NULL DEFAULT '{}'")
             db.execute(
                 "UPDATE runs SET status='unknown' WHERE status IN "
                 "('accepted','running','paused','cancelling')"
@@ -69,9 +71,18 @@ class TaskRunJournal:
                 "created_at": row["created"],
                 "updated_at": row["updated"],
                 "result": json.loads(row["result"]),
+                "arguments": json.loads(row["arguments"]),
             }
 
-    def reserve(self, principal: str, request_id: str, task: str, run_id: str) -> None:
+    def reserve(
+        self,
+        principal: str,
+        request_id: str,
+        task: str,
+        run_id: str,
+        *,
+        arguments: dict[str, Any] | None = None,
+    ) -> None:
         with self._lock:
             self._initialize()
             now = time.time()
@@ -84,8 +95,19 @@ class TaskRunJournal:
                 if db.execute("SELECT COUNT(*) FROM runs").fetchone()[0] >= self._max_records:
                     raise OverflowError("运行记录已满，请归档过期记录后重试")
                 db.execute(
-                    "INSERT INTO runs VALUES (?,?,?,?,?,?,?,?)",
-                    (principal, request_id, task, run_id, "accepted", now, now, "{}"),
+                    "INSERT INTO runs (principal,request_id,task,run_id,status,created,updated,result,arguments) "
+                    "VALUES (?,?,?,?,?,?,?,?,?)",
+                    (
+                        principal,
+                        request_id,
+                        task,
+                        run_id,
+                        "accepted",
+                        now,
+                        now,
+                        "{}",
+                        json.dumps(arguments or {}, ensure_ascii=False),
+                    ),
                 )
 
     def update(

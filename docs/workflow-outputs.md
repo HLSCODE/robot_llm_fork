@@ -6,11 +6,28 @@
 
 ### 离心管液面检测
 
-在「基础动作 → 视觉类」新建「离心管液面检测」，选择逻辑相机，可调整液量判断阈值（默认 10%）。先让一支竖直的 1.5 mL EP 管在画面中央清晰成像，建议背光。动作只取一帧，不移动机械臂、不执行夹取。算法来自 ep-tube-meniscus 的本地 OpenCV 路径，不需要另起 HTTP 服务或下载权重。
+在「基础动作 → 视觉类」新建「离心管液面检测」，选择右臂逻辑相机。画面应包含一支带棉签的完整离心管，棉签旁能看到浅黄色横带。默认将画面逆时针旋转 90°。如果原图中管尖已经朝下，勾选「画面中管尖已朝下」（`upright=true`）。动作只读取一帧并返回判断，不会启动补液或移动机械臂。
 
-节点导出“全部结果”时，先检查 `detected`。检出后，`liquid_height_px` 是液面到管底的像素高度（不是毫米）；`bbox` 是原图上的管体裁剪框 [x1,y1,x2,y2]，`meniscus_y`、`tube_top`、`tube_bottom` 是相对此框的纵坐标。`fill_percent` 是算法估算的整百分比，`volume_ml` 按标称 1.5 mL 换算，不是标定体积。`confidence` 是判断分数，`allow_grasp` 仅表示估算液量达到阈值，不是运动指令。
+硬件模式需要安装 `vision` 或 `full` 依赖，并在 `[vision].meniscus_assets_dir` 指定的目录（默认 `models/meniscus/`）部署完整的 `weights/` 和 `data/threshold.json`。权重目录应包含 `model.safetensors`、SAM3 配置、处理器和分词器文件。模型首次使用时从本地加载并复用。动作每次读取标定文件，不会自动修改基准。更换管型时用配套工具重新标定，保持画面宽高比与标定时一致。随附的右臂相机使用 `mjpeg_resolution = [1920, 1200]`。
 
-正常取帧但未检出可靠液面时，动作完成，`detected=false`、`allow_grasp=false`、测量值为 `null`，`reason` 为 `tube_not_found` 或 `meniscus_not_found`。取帧超时或设备故障则为动作失败。仿真模式返回标有 `simulated=true` 的固定测试值，不代表实测。
+需要「需要补液」「不需要补液」或空值时，勾选「将结果作为流程输出」，选择「补液判断（文字）」对应的 `/result`，设置输出名称并保存流程。需要完整测量信息时选择「全部结果」。单独导出高度、是否需要补液、液量是否充足时，分别选择 `/height_px`、`/refill`、`/sufficient`。
+
+| 字段 | 含义 |
+| --- | --- |
+| `height_px`、`diameter_px` | 液面横带中心到管尖的高度、当前管宽，单位为像素。 |
+| `surface_y`、`tip_y` | 转正后整张图中的液面和管尖纵坐标。 |
+| `reference_height_px`、`threshold_px` | 标定高度和换算后的阈值。阈值等于标定高度乘以当前管宽，再除以标定管宽。 |
+| `result` | 高度达到或超过阈值返回「不需要补液」，低于阈值返回「需要补液」。未检出时固定为 `null`。 |
+| `refill` | 低于阈值返回 `true`，达到或超过阈值返回 `false`，未检出时默认为 `null`。 |
+| `sufficient` | 液量是否充足。有判断时与 `refill` 互为相反值，无法判断时为 `null`。 |
+| `fallback_used` | 仅在未检出且按配置返回补液判断时为 `true`。 |
+| `method`、`prompt`、`score`、`tube_score` | 检测方法、液面分割提示词、液面和管身分割得分。 |
+
+随附标定图的管宽为 84 px，管尖纵坐标为 1012，液面纵坐标为 814。测得高度与换算后阈值均为 198 px，判断为「不需要补液」。仿真模式使用这组固定值并标记 `simulated=true`。
+
+正常取帧但未找到完整管身或可靠液面时，动作返回 `detected=false`，`reason` 为 `tube_not_found` 或 `meniscus_not_found`。高度、换算后阈值和文字结果均为 `null`。动作的「未检出时的布尔值」默认为「不作判断（返回空值）」。显式配置该选项或 TCP [`on_not_detected`](tcp-client-integration.md#33-液面检测结果) 只影响 `refill`、`sufficient` 和 `fallback_used`。
+
+真机每次取到彩色图都会在旋转和推理前保存原图。每次检测有独立目录，默认路径为 `data/vision/debug/meniscus/<run-id>/frame.png`。未检出、标定文件无效、模型加载或推理失败时也会保留原图。取帧失败时没有图片可保存。成功检出后，同一目录还会生成液面掩膜 `frame_mask.png`、LabelMe 标注 `frame.json` 和对照图 `comparison.png`。保存目录和清理策略由 `[vision]` 的 `vision_debug_save_dir`、`vision_debug_retention_days` 和 `vision_debug_max_runs` 控制。
 
 现有视觉动作可输出处理帧数 `frames_processed`、推理次数 `inference_count`、处理耗时 `duration_seconds`；以后视觉管线显式提供的其他输出也可沿同一链路返回。图片、本地绝对路径、SDK 对象和内部 `metadata` 不会自动导出。
 
@@ -35,10 +52,10 @@
   "kind": "action",
   "node_id": "measure-level",
   "item_uuid": "measure-level-item",
-  "definition": {"id":"vision-1","name":"测量","type":"VISION_MENISCUS","parameters":{"camera_name":"monitor1"},"robot_profile_id":"example-profile"},
+  "definition": {"id":"vision-1","name":"测量","type":"VISION_MENISCUS","parameters":{"camera_name":"monitor2","upright":false},"robot_profile_id":"example-profile"},
   "output": {
     "name": "tube_liquid_level",
-    "field": "/liquid_height_px",
+    "field": "/height_px",
     "mode": "single",
     "required": true
   }
@@ -81,7 +98,7 @@ TCP 指令仍为 `task.run`，最终响应增加 `result.outputs` 与 `result.ou
   "status": "succeeded",
   "result": {
     "outputs": {
-      "tube_liquid_level": 94
+      "tube_liquid_level": 198.0
     },
     "outputs_complete": true,
     "message": ""
@@ -108,4 +125,4 @@ WebSocket 的 `execution_finished` 顶层增加 `outputs` / `outputs_complete`�
 
 实际 source 还包含 step_id、loop_id、parallel_id 等身份字段；时间为采集到动作结果时的服务端 Unix 秒，不是相机硬件时间戳。可选字段缺失的轮次不会伪造为 0 或 null，可通过来源轮次区分；`last` / `single` 则直接返回所选值。
 
-流程失败或取消时，已有导出值会保留，但 `outputs_complete=false`；客户端必须先检查 status 和完整性标志。完整性表示本次执行范围内必需输出齐全，**不证明算法判断正确**。无液面应由算法显式返回 `detected=false`、`height=null`，相机或算法异常应按动作失败返回，不能混为高度 0。按指定节点开始执行时，仅汇总本次实际执行范围的输出。
+流程失败或取消时，已有导出值会保留，但 `outputs_complete=false`；客户端必须先检查 status 和完整性标志。完整性表示本次执行范围内必需输出齐全，**不证明算法判断正确**。无液面应由算法显式返回 `detected=false`、`height_px=null`，相机或算法异常应按动作失败返回，不能混为高度 0。按指定节点开始执行时，仅汇总本次实际执行范围的输出。

@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 import logging
 import re
+import sqlite3
 from threading import RLock
 from typing import TYPE_CHECKING, Any, Protocol
 from uuid import uuid4
@@ -12,6 +14,9 @@ from uuid import uuid4
 from ..execution import ExecutionEvent, ExecutionEventType
 from ..execution.models import ExecutionAlreadyRunningError, ExecutionStateError
 from ..devices import ResourceBusyError
+from ..domain.holes import coordinate_at, occupied_indexes
+from ..persistence.tube_racks import InventoryRequestError, TubeRacks
+from .task_inputs import bind_task_arguments, normalize_arguments
 
 if TYPE_CHECKING:
     from .composition import CompositionService
@@ -19,6 +24,7 @@ if TYPE_CHECKING:
     from .workflow_compiler import WorkflowCompiler
     from .workflow_preflight import WorkflowPreflightService
     from ..execution.manager import ExecutionHandle, ExecutionListener
+    from ..execution.handlers.shaker import ShakerStation
 
 logger = logging.getLogger(__name__)
 _ID = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
@@ -28,7 +34,15 @@ _ACTIVE = {"accepted", "running", "paused", "cancelling"}
 class TaskRunJournalPort(Protocol):
     def find_request(self, principal: str, request_id: str) -> dict[str, Any] | None: ...
     def find_run(self, principal: str, run_id: str) -> dict[str, Any] | None: ...
-    def reserve(self, principal: str, request_id: str, task: str, run_id: str) -> None: ...
+    def reserve(
+        self,
+        principal: str,
+        request_id: str,
+        task: str,
+        run_id: str,
+        *,
+        arguments: dict[str, Any] | None = None,
+    ) -> None: ...
     def update(
         self,
         principal: str,
@@ -69,6 +83,10 @@ class SavedTaskService:
         journal: TaskRunJournalPort,
         *,
         allowlist: tuple[str, ...] = (),
+        racks: TubeRacks | None = None,
+        shakers: Mapping[str, ShakerStation] | None = None,
+        inventory_history_limit: int = 10000,
+        inventory_retention_seconds: float = 604800,
     ) -> None:
         self._composition = composition
         self._compiler = compiler
@@ -78,6 +96,10 @@ class SavedTaskService:
         self._lock = RLock()
         self._handles: dict[str, ExecutionHandle] = {}
         self._allowlist = {name.removesuffix(".workflow.json") for name in allowlist}
+        self._racks = racks
+        self._shakers = shakers or {}
+        self._inventory_history_limit = inventory_history_limit
+        self._inventory_retention_seconds = inventory_retention_seconds
 
     def list_tasks(self) -> tuple[str, ...]:
         return tuple(
@@ -87,8 +109,82 @@ class SavedTaskService:
             if self._composition.load_workflow(name).allow_remote
         )
 
+    def rack_inventory(
+        self,
+        rack: object,
+        context: TaskRequestContext,
+        *,
+        initialize: bool,
+        occupied: object = None,
+        confirmed: object = False,
+    ) -> dict[str, Any]:
+        if self._racks is None:
+            raise TaskServiceError("unavailable", "未配置试管架服务")
+        if not context.principal or not _ID.fullmatch(context.request_id):
+            raise TaskServiceError("invalid_request", "需要身份和有效 request_id")
+        if not isinstance(rack, str) or not rack.strip() or not isinstance(confirmed, bool):
+            raise TaskServiceError("invalid_request", "需要试管架工位 ID，confirmed 必须为布尔值")
+        with self._lock:
+            if initialize and self._execution.snapshot().active:
+                raise TaskServiceError("busy", "执行期间不能修改试管架库存")
+            try:
+                geometry = self._racks.geometry(rack)
+                rows, cols = geometry.rows, geometry.columns
+                info = {
+                    "rack": rack,
+                    "rows": rows,
+                    "columns": cols,
+                    "simulation": self._racks.simulation,
+                }
+                if not initialize:
+                    snapshot = self._racks.checked_snapshot(rack, geometry)
+                    if snapshot is None:
+                        return {**info, "initialized": False}
+                    labels = [
+                        coordinate_at(i, cols)
+                        for i, slot in enumerate(snapshot.slots)
+                        if slot == "1"
+                    ]
+                    return {
+                        **info,
+                        "initialized": True,
+                        "occupied_count": len(labels),
+                        "occupied": labels,
+                        "pending": coordinate_at(snapshot.pending, cols)
+                        if snapshot.pending is not None
+                        else None,
+                    }
+                indexes = occupied_indexes(occupied, rows, cols)
+                duplicate = self._racks.initialize_requested(
+                    rack,
+                    geometry,
+                    indexes,
+                    principal=context.principal,
+                    request_id=context.request_id,
+                    confirmed=confirmed,
+                    retention_seconds=self._inventory_retention_seconds,
+                    max_records=self._inventory_history_limit,
+                )
+                return {
+                    **info,
+                    "initialized": True,
+                    "occupied_count": len(indexes),
+                    "duplicate": duplicate,
+                }
+            except InventoryRequestError as exc:
+                raise TaskServiceError(exc.code, str(exc)) from exc
+            except (ValueError, TypeError) as exc:
+                raise TaskServiceError("invalid_request", str(exc)) from exc
+            except (OSError, sqlite3.Error) as exc:
+                raise TaskServiceError("not_ready", "无法读取试管架配置或处理库存") from exc
+
     def run_task(
-        self, task: str, context: TaskRequestContext, *, listener: ExecutionListener | None = None
+        self,
+        task: str,
+        context: TaskRequestContext,
+        *,
+        listener: ExecutionListener | None = None,
+        arguments: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         if not context.principal or not _ID.fullmatch(context.request_id):
             raise TaskServiceError("invalid_request", "需要身份和有效 request_id")
@@ -101,11 +197,17 @@ class SavedTaskService:
             raise TaskServiceError("invalid_task", "task 必须是已保存任务的名称，不能是路径")
         if self._allowlist and task.removesuffix(".workflow.json") not in self._allowlist:
             raise TaskServiceError("task_forbidden", "该任务不在远程执行白名单中")
+        try:
+            inputs = normalize_arguments(arguments)
+        except ValueError as error:
+            raise TaskServiceError("invalid_request", str(error)) from error
         with self._lock:
             previous = self._journal.find_request(context.principal, context.request_id)
             if previous is not None:
-                if previous["task"] != task:
-                    raise TaskServiceError("request_conflict", "同一 request_id 不能执行不同任务")
+                if previous["task"] != task or previous.get("arguments", {}) != inputs:
+                    raise TaskServiceError(
+                        "request_conflict", "同一 request_id 不能执行不同任务或使用不同参数"
+                    )
                 return {**previous, "duplicate": True}
             try:
                 document = self._composition.load_workflow(task)
@@ -119,6 +221,14 @@ class SavedTaskService:
                 workflow = self._compiler.compile(document)
             except (ValueError, TypeError) as error:
                 raise TaskServiceError("invalid_workflow", str(error)) from error
+            try:
+                bind_task_arguments(workflow.plan, inputs, self._racks, self._shakers)
+            except InventoryRequestError as error:
+                raise TaskServiceError(error.code, str(error)) from error
+            except (ValueError, TypeError) as error:
+                raise TaskServiceError("invalid_request", str(error)) from error
+            except (OSError, sqlite3.Error) as error:
+                raise TaskServiceError("not_ready", "无法读取工位标定或库存") from error
             readiness = self._preflight.check(workflow)
             if not readiness.ready:
                 code = (
@@ -129,7 +239,9 @@ class SavedTaskService:
                 raise TaskServiceError(code, "; ".join(i.message for i in readiness.issues))
             provisional = uuid4().hex
             try:
-                self._journal.reserve(context.principal, context.request_id, task, provisional)
+                self._journal.reserve(
+                    context.principal, context.request_id, task, provisional, arguments=inputs
+                )
             except OverflowError as error:
                 raise TaskServiceError("history_full", str(error)) from error
 
@@ -168,6 +280,7 @@ class SavedTaskService:
                 "status": "accepted",
                 "duplicate": False,
                 "steps": len(workflow.steps),
+                "arguments": inputs,
             }
 
     def _record_event(self, context: TaskRequestContext, event: ExecutionEvent) -> None:

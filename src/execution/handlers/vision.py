@@ -11,8 +11,10 @@ from ...devices import (
     RobotSystem,
 )
 from ...devices.runtime.ids import CAMERA, ROBOT_SYSTEM
-from ...vision.models import VisionResult
+from ...domain.action_schema import MENISCUS_MISSING_POLICIES
 from ...domain.outputs import OutputDataError
+from ...vision.meniscus import refill_decision
+from ...vision.models import VisionResult
 from ..handler_api import (
     ActionCancelledError,
     ActionExecutionContext,
@@ -58,7 +60,7 @@ class MeniscusActionHandler:
     def __init__(
         self,
         devices: DeviceRuntime,
-        measure: Callable[[CameraSource, str, float], VisionResult],
+        measure: Callable[[CameraSource, str, bool], VisionResult],
         runtime: CameraRuntimeControl | None,
     ) -> None:
         self._devices = devices
@@ -70,17 +72,18 @@ class MeniscusActionHandler:
     ) -> ActionHandlerResult:
         operation = "vision.meniscus"
         name = parameters.get("camera_name")
-        threshold = parameters.get("min_fill_percent", 10)
-        if (
-            not isinstance(name, str)
-            or not name.strip()
-            or isinstance(threshold, bool)
-            or not isinstance(threshold, (int, float))
-            or not 0 <= threshold <= 100
-        ):
+        upright = parameters.get("upright", False)
+        policy = parameters.get("on_not_detected", "unknown")
+        if not isinstance(policy, str) or policy not in MENISCUS_MISSING_POLICIES:
             return context.failure(
                 ActionResultCode.INVALID_PARAMETERS,
-                "请指定检测相机及有效的液量阈值（0–100%）",
+                "未检出时的补液判定配置无效",
+                operation=operation,
+            )
+        if not isinstance(name, str) or not name.strip() or not isinstance(upright, bool):
+            return context.failure(
+                ActionResultCode.INVALID_PARAMETERS,
+                "请指定检测相机，并用布尔值表示画面中管尖是否已朝下",
                 operation=operation,
             )
         try:
@@ -100,9 +103,7 @@ class MeniscusActionHandler:
                 error=exc,
             )
         try:
-            result = context.invoke(
-                operation, lambda: self._measure(camera, name.strip(), threshold)
-            )
+            result = context.invoke(operation, lambda: self._measure(camera, name.strip(), upright))
             if not result.successful:
                 return context.failure(
                     ActionResultCode.OPERATION_REJECTED,
@@ -110,20 +111,43 @@ class MeniscusActionHandler:
                     operation=operation,
                     device_id=CAMERA,
                 )
-            out = result.outputs
+            out = dict(result.outputs)
+            out["fallback_used"] = False
             if out.get("detected"):
+                height, threshold = out.get("height_px"), out.get("threshold_px")
+                if (
+                    not isinstance(height, (int, float))
+                    or isinstance(height, bool)
+                    or not isinstance(threshold, (int, float))
+                    or isinstance(threshold, bool)
+                ):
+                    raise OutputDataError("液面检测缺少有效的液柱高度或阈值")
+                out["refill"], out["result"] = refill_decision(height, threshold)
                 prefix = "仿真液面检测" if out.get("simulated") else "液面检测"
                 context.log(
-                    f"{prefix}（{name}）：液柱 {out['liquid_height_px']} px，"
-                    f"估算 {out['fill_percent']}% / {out['volume_ml']} mL",
+                    f"{prefix}（{name}）：液柱 {height} px，阈值 {threshold} px，{out['result']}",
                     "info",
                 )
             else:
+                out["result"] = None
+                out["refill"] = None
                 reason = "未检出离心管" if out.get("reason") == "tube_not_found" else "没有可靠液面"
-                context.log(f"液面检测（{name}）：{reason}，无有效测量值", "warning")
-            return context.success(
-                operation=operation, device_id=CAMERA, outputs=dict(result.outputs)
-            )
+                if (
+                    out.get("detected") is False
+                    and out.get("reason") in ("tube_not_found", "meniscus_not_found")
+                    and policy != "unknown"
+                ):
+                    out["refill"] = policy == "refill"
+                    out["fallback_used"] = True
+                    context.log(
+                        f"液面检测（{name}）{reason}，文字结果为空，按配置返回 refill={out['refill']}",
+                        "warning",
+                    )
+                else:
+                    context.log(f"液面检测（{name}）{reason}，无有效测量值", "warning")
+            refill = out.get("refill")
+            out["sufficient"] = not refill if isinstance(refill, bool) else None
+            return context.success(operation=operation, device_id=CAMERA, outputs=out)
         except (ActionCancelledError, ActionTimeoutError):
             raise
         except OutputDataError as exc:

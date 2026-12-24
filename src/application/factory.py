@@ -248,6 +248,10 @@ def create_application_services(
             retention_seconds=settings.server.task_history_retention_seconds,
         ),
         allowlist=settings.server.task_allowlist,
+        racks=racks,
+        shakers=shaker_stations,
+        inventory_history_limit=settings.server.task_history_max_records,
+        inventory_retention_seconds=settings.server.task_history_retention_seconds,
     )
     data_collection = DataCollectionService(
         camera_access=camera_access,

@@ -17,12 +17,14 @@ lift_distance_mm = 20.0
 
 [stations.shaker_1.holes.hole_1]
 label = "孔位 1"
+coordinate = "A1"
 place_action = "振荡仪孔位1放入点"
 pick_action = "振荡仪孔位1夹取点"
 
 [stations.shaker_1.holes.hole_2]
 label = "孔位 2"
+coordinate = "A2"
 place_action = "振荡仪孔位2放入点"
 pick_action = "振荡仪孔位2夹取点"
 
-# 继续按 holes.<hole_id> 增加其他孔位即可；孔位不要求规则排列。
+# 继续按 holes.<hole_id> 增加其他孔位。coordinate 是 TCP 取放时使用的唯一孔位标签。
