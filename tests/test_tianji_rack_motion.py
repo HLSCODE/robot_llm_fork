@@ -336,6 +336,7 @@ def teaching_device(monkeypatch, tmp_path):
     sdk = pytest.importorskip("tj_robot_proj")
     control, session, _ = fake_session("B")
     client = control.client
+    client.movel.return_value = 0
     client.closed = False
     client.connected = True
     data = client.get_arm_data.return_value
@@ -421,7 +422,7 @@ def test_tianji_exit_requires_two_fresh_normal_stopped_frames_for_both_arms(teac
 
 @pytest.fixture
 def feedback_clock(monkeypatch):
-    from src.devices.robots.tianji import rack_execution
+    from src.devices.robots.tianji import feedback, rack_execution
 
     clock = Mock()
     clock.monotonic.return_value = 0.0
@@ -431,6 +432,7 @@ def feedback_clock(monkeypatch):
 
     clock.sleep.side_effect = advance
     monkeypatch.setattr(rack_execution, "time", clock)
+    monkeypatch.setattr(feedback, "time", clock)
     return clock
 
 

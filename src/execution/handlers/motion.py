@@ -23,6 +23,7 @@ from ...devices import (
     MotionMode,
     RobotOperationError,
 )
+from ...devices.runtime.errors import arm_motion_timeout
 from ...devices.runtime.ids import BODY_AXIS, MOBILE_BASE, ROBOT_SYSTEM
 from ..handler_api import (
     ActionCancelledError,
@@ -214,12 +215,14 @@ class RobotMoveActionHandler:
                 )
             except (ActionCancelledError, ActionTimeoutError):
                 raise
-            except RobotOperationError as exc:
-                last_error = exc
-                context.log("机械臂拒绝执行移动命令，已停止重试", "warn")
-                break
             except Exception as exc:
                 last_error = exc
+                if arm_motion_timeout(exc) is not None:
+                    # Motion may still be in progress. Never resend it.
+                    break
+                if isinstance(exc, RobotOperationError):
+                    context.log("机械臂拒绝执行移动命令，已停止重试", "warn")
+                    break
                 context.log(
                     "机械臂移动失败 "
                     f"(第{attempt}/{self._options.arm_move_max_attempts}次)",

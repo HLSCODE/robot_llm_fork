@@ -221,6 +221,10 @@ class ArmFeedbackTimeout(TimeoutError):
     """The controller did not supply fresh arm feedback within the deadline."""
 
 
+class ArmStandstillTimeout(TimeoutError):
+    """Fresh arm feedback did not confirm standstill within the deadline."""
+
+
 class TrajectoryInterruptedError(RuntimeError):
     """Playback was interrupted rather than completed."""
 

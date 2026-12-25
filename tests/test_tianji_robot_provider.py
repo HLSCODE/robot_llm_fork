@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import unittest
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from threading import Event, Thread
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -66,6 +66,7 @@ class _FakeSdkRuntime:
         *,
         velocity_percent: int,
         blocking: bool,
+        stop_requested: Callable[[], bool] | None = None,
     ) -> None:
         self.moves.append((arm, tuple(pose), velocity_percent, blocking))
 
@@ -130,6 +131,7 @@ class _FailingMoveRuntime(_FakeSdkRuntime):
         *,
         velocity_percent: int,
         blocking: bool,
+        stop_requested: Callable[[], bool] | None = None,
     ) -> None:
         del arm, pose, velocity_percent, blocking
         raise _NativeSdkFailure
@@ -217,8 +219,10 @@ class TianjiProviderTests(unittest.TestCase):
 
         settings = TianjiRobotSettings()
         client = MagicMock()
+        client.movel.return_value = 0
         with (
             TemporaryDirectory() as directory,
+            patch("src.devices.robots.tianji.driver.wait_for_standstill"),
             patch(
                 "tj_robot_proj.RobotClient",
                 return_value=client,
@@ -466,7 +470,8 @@ class TianjiDriverTests(unittest.TestCase):
 
         class BlockingRuntime(_FakeSdkRuntime):
             def move_linear(
-                self, arm: str, pose: Sequence[float], *, velocity_percent: int, blocking: bool
+                self, arm: str, pose: Sequence[float], *, velocity_percent: int, blocking: bool,
+                stop_requested: Callable[[], bool] | None = None,
             ) -> None:
                 entered.set()
                 release.wait(3)

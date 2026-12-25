@@ -11,6 +11,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 import json
+import logging
 import math
 from pathlib import Path
 import tomllib
@@ -37,6 +38,9 @@ from ..handler_api import (
     ActionResultCode,
     ActionTimeoutError,
 )
+
+
+logger = logging.getLogger(__name__)
 
 
 _ROUTES: dict[str, tuple[str, ...]] = {
@@ -262,6 +266,14 @@ class CentrifugeHandler:
                 device_id=ROBOT_SYSTEM,
             )
         except Exception as exc:
+            if self.current is not None:
+                logger.warning(
+                    "离心机阶段执行失败 action=%r arm=%s route=%s stage=%s",
+                    context.action_name,
+                    self.current.arm.value,
+                    self.current.route,
+                    self.current.next_stage,
+                )
             return context.failure(
                 ActionResultCode.DEVICE_OPERATION_FAILED,
                 f"离心机流程执行失败: {exc}",

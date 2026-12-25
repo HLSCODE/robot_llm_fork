@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Protocol
 
 from ....domain.tube_rack import FourCornerRackGeometry, RackJointCalibration
 from ...runtime.contracts import PreparedRackMotion
+from .feedback import describe_feedback, wait_for_standstill
 
 if TYPE_CHECKING:
     from .rack_execution import RackExecutor
@@ -33,6 +34,7 @@ class TianjiSdkRuntime(Protocol):
         velocity_percent: int,
         blocking: bool,
         tolerance: float | None = None,
+        stop_requested: Callable[[], bool] | None = None,
     ) -> None: ...
 
     def read_state(self, arm: str) -> dict[str, object]: ...
@@ -218,19 +220,24 @@ class TianjiRobotDriver:
             or not math.isfinite(cartesian_tolerance) or cartesian_tolerance <= 0
         ):
             raise ValueError("Cartesian tolerance requires linear motion and a positive finite value")
+        epoch = self._stop_epoch
         with self._lock:
             self._require_open()
-            move = self._runtime.move_linear if linear else self._runtime.move_joint_pose
-            tolerance_options = (
-                {"tolerance": cartesian_tolerance} if cartesian_tolerance is not None else {}
-            )
-            move(
-                sdk_arm,
-                target,
-                velocity_percent=velocity_percent,
-                blocking=blocking,
-                **tolerance_options,
-            )
+            if linear:
+                if epoch != self._stop_epoch:
+                    raise RuntimeError("停止后已取消排队的 MoveL 指令")
+                tolerance_options = (
+                    {"tolerance": cartesian_tolerance} if cartesian_tolerance is not None else {}
+                )
+                self._runtime.move_linear(
+                    sdk_arm, target, velocity_percent=velocity_percent, blocking=blocking,
+                    stop_requested=lambda: epoch != self._stop_epoch,
+                    **tolerance_options,
+                )
+            else:
+                self._runtime.move_joint_pose(
+                    sdk_arm, target, velocity_percent=velocity_percent, blocking=blocking,
+                )
         return True
 
     def move_to_joints(
@@ -469,14 +476,36 @@ class _OfficialTianjiSdkRuntime:
         velocity_percent: int,
         blocking: bool,
         tolerance: float | None = None,
+        stop_requested: Callable[[], bool] | None = None,
     ) -> None:
-        self._client.movel(
-            self._arm_type[arm],
-            self._pose_factory(pose),
-            vel=velocity_percent,
-            is_block=blocking,
-            tolerance=self._movel_tolerance if tolerance is None else min(self._movel_tolerance, tolerance),
-        )
+        index = {"A": 0, "B": 1}[arm]
+        label = ("左臂", "右臂")[index]
+        try:
+            result = self._client.movel(
+                self._arm_type[arm],
+                self._pose_factory(pose),
+                vel=velocity_percent,
+                is_block=blocking,
+                tolerance=self._movel_tolerance if tolerance is None else min(self._movel_tolerance, tolerance),
+            )
+        except Exception:
+            if blocking:
+                logger.warning(
+                    "天机%s MoveL 异常后反馈，速度 %d%%，%s",
+                    label, velocity_percent, describe_feedback(self._client, index),
+                )
+            raise
+        if type(result) is not int or result not in (0, 1):
+            raise RuntimeError(f"天机{label} MoveL 返回值无效（{result!r}）")
+        if result == 1:
+            raise RuntimeError(f"天机{label} MoveL 被末端按钮中断")
+        if blocking:
+            # SDK 0.2 returns on pose tolerance, possibly during deceleration.
+            # Keep the driver's command lock until this arm has actually settled.
+            sample = wait_for_standstill(
+                self._client._session, index, " MoveL", stop_requested=stop_requested,
+            )
+            logger.info("天机%s MoveL 已停稳，速度 %d%%，%s", label, velocity_percent, sample.status)
 
     def read_state(self, arm: str) -> dict[str, object]:
         if not self._client.connected or self._client.closed:

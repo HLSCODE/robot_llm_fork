@@ -10,15 +10,13 @@ from typing import Any
 
 from ....domain.pose import matrix_to_pose
 from ....domain.tube_rack import FourCornerRackGeometry, RackJointCalibration, RackPlan, RackSegment
-from ...runtime.arm_models import ArmFeedbackTimeout
-from .feedback import ArmSample, read_samples_locked
+from ...runtime.arm_models import ArmFeedbackTimeout, ArmStandstillTimeout
+from .feedback import (
+    FEEDBACK_TIMEOUT, POLL_INTERVAL, ArmSample, read_samples_locked, wait_for_standstill,
+)
 from .rack_motion import JOINT_TOL, MAX_ANGLE_DEG, MAX_SIDE_MM, Line, RackPlanner, same_pose
 
 logger = logging.getLogger(__name__)
-FEEDBACK_TIMEOUT = 1.0
-POLL_INTERVAL = 0.01
-START_SETTLE_TIMEOUT = 2.0
-START_SETTLED_FRAMES = 3
 PLAYBACK_HZ = 50
 
 
@@ -81,35 +79,15 @@ class RackExecutor:
         self, index: int, stop_requested: Callable[[], bool] | None,
     ) -> ArmSample:
         """Allow a preceding move to settle only before fixing the plan's start."""
-        last_update = time.monotonic()
-        deadline = last_update + START_SETTLE_TIMEOUT
-        previous: int | None = None
-        settled = 0
-        while True:
-            sample = self._read()
-            if stop_requested is not None and stop_requested():
-                raise RuntimeError("停止或取消后试管架预检已中止")
-            now = time.monotonic()
-            if previous is not None and now - last_update >= FEEDBACK_TIMEOUT:
-                raise self._feedback_timeout("起点", previous)
-            if now >= deadline:
-                label = ("左臂", "右臂")[self.index]
-                message = (
-                    f"试管架起点未停稳（天机{label}，第 {index + 1} 孔，"
-                    f"等待 {START_SETTLE_TIMEOUT:g} 秒超时，"
-                    f"截止前连续停稳 {settled}/{START_SETTLED_FRAMES} 帧，"
-                    f"最后帧号 {sample.frame}，m_TrajState={sample.trajectory_state}，"
-                    f"low_speed_flag={sample.low_speed_flag}）"
-                )
-                logger.warning("%s", message)
-                raise ValueError(message)
-            if sample.frame != previous:
-                last_update = now
-                previous = sample.frame
-                settled = settled + 1 if sample.stopped else 0
-                if settled >= START_SETTLED_FRAMES:
-                    return sample
-            time.sleep(min(POLL_INTERVAL, deadline - now))
+        try:
+            return wait_for_standstill(
+                self.session, self.index, f"第 {index + 1} 孔试管架起点",
+                stop_requested=stop_requested,
+            )
+        except ArmStandstillTimeout as exc:
+            # Rack preflight rejects an unsettled start before planning.
+            logger.warning("%s", exc)
+            raise ValueError(str(exc)) from exc
 
     def read_corner(self) -> tuple[list[float], tuple[float, ...]]:
         """Return the world end pose and measured degrees from the same fresh frame."""

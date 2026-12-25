@@ -6,11 +6,12 @@ Tianji 驱动边界内导入。
 
 ## SDK 与平台
 
-当前固定使用 `tj-robot-proj 0.2.0` 的 `RobotClient`。普通运动继续使用公开接口。
+当前固定使用 `tj-robot-proj 0.2.0` 的 `RobotClient`。普通运动通过公开接口下发。
+阻塞式 `move_l` 在 SDK 返回后，另从同一会话的原生缓冲区读取所选臂的停稳反馈。
 [试管架七轴运动](tube-racks.md#天机七轴试管架)需要保留已预检的关节点集，公开的
 `movel` 会重新规划。天机驱动因此复用同一客户端的原生会话、互斥锁、按钮监控和
-轨迹状态字段。更换 SDK wheel 时须检查 `rack_motion.py`、`rack_execution.py`
-依赖的模型文件、KeepJA、点集读写和反馈接口。缺少依赖时拒绝执行试管架动作。
+轨迹状态字段。更换 SDK wheel 时须检查 `feedback.py`、`rack_motion.py` 和
+`rack_execution.py` 依赖的反馈接口、模型文件、KeepJA 和点集读写。
 
 项目内置以下平台 wheel：
 
@@ -114,6 +115,23 @@ subscription_interval_seconds = 0.01
 已有 `move_joints` 仍保持七关节语义。RealMan 的表单及执行路径保持不变，
 Robot Profile 隔离也继续生效，不能跨机型复用动作。
 
+### 阻塞式直线运动的停稳确认
+
+SDK 的 `movel` 以位姿误差进入容差范围作为到位条件，此时机械臂可能还在减速。
+左右臂的阻塞式 `move_l` 收到 SDK 成功返回值 `0` 后，驱动继续持有命令锁，
+每隔约 10 毫秒读取所选臂的反馈。连续 3 个不同帧都显示轨迹空闲
+（`m_TrajState=0`）且处于低速（`low_speed_flag=1`）后才返回成功。
+重复帧不计数，新帧显示运动时重新计数。非阻塞指令和 `movel_step` 不增加等待。
+
+停稳确认从 SDK 返回时开始计时，最多等待 2 秒。反馈持续更新但未确认停稳时，
+错误码为 `arm_standstill_timeout`。连续 1 秒未收到新帧时，错误码为
+`arm_feedback_timeout`。控制器报警、模式异常、末端按钮中断或驱动收到停止请求时，
+本次运动无法通过停稳确认。上述失败均终止当前动作，不自动重发运动指令。
+
+排查离心机动作时，可按同一 `run_id` 查找失败的动作名、臂、路线和阶段。
+SDK 抛出异常时，驱动尝试记录一帧控制器状态。该帧采自异常发生后，
+只能辅助诊断，不能证明指令被拒瞬间的控制器状态。
+
 ### 录制与回放
 
 GUI 录制通过 `TrajectoryRecordingDevice.trajectory_recorder` 获取厂商适配器。
@@ -172,7 +190,7 @@ adapter.save_recording(output_directory)  # 停止采集并保存多个文件
 - 暂无公开的错误状态、反馈时间戳、轨迹句柄及取消/完成查询；不能将位置接近终点等同于
   控制器确认运动完成。
 
-临时源码目录不加入运行依赖，也不通过 SDK 私有成员绕过上述限制。同版本 wheel 更新后，
+临时源码目录不加入运行依赖。原生反馈检查不会中断仍在阻塞的 SDK 调用。同版本 wheel 更新后，
 应提交 `uv.lock` 中的新哈希及 `transitions` 依赖，再运行 `uv sync --frozen --extra hardware`。
 
 ## 验收

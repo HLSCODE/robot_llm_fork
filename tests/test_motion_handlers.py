@@ -17,6 +17,7 @@ from src.devices import (
     MotionMode,
     RobotOperationError,
 )
+from src.devices.runtime.arm_models import ArmFeedbackTimeout, ArmStandstillTimeout
 from src.devices.runtime.ids import BODY_AXIS, MOBILE_BASE, ROBOT_SYSTEM
 from src.execution import (
     ActionCancelledError,
@@ -39,7 +40,7 @@ class _RecordingArmMotion:
         self,
         failures_before_success: int = 0,
         *,
-        rejection: RobotOperationError | None = None,
+        rejection: Exception | None = None,
     ) -> None:
         self.failures_before_success = failures_before_success
         self.rejection = rejection
@@ -311,6 +312,39 @@ class RobotMoveActionHandlerTests(unittest.TestCase):
         invalid = handler({**parameters, "velocity_percent": True}, context)
         self.assertEqual(ActionResultCode.INVALID_PARAMETERS, invalid.code)
         self.assertEqual([8, None], robot.speeds)
+
+    def test_arm_timeouts_are_not_retried_or_reported_as_rejections(self):
+        for timeout_type, code, reason in (
+            (ArmFeedbackTimeout, "arm_feedback_timeout", "反馈超时"),
+            (ArmStandstillTimeout, "arm_standstill_timeout", "停稳"),
+        ):
+            for wrapped in (False, True):
+                with self.subTest(code=code, wrapped=wrapped):
+                    error: Exception = timeout_type("frame=173")
+                    if wrapped:
+                        wrapper = RobotOperationError("move_to_pose", ArmId.RIGHT, detail=str(error))
+                        wrapper.__cause__ = error
+                        error = wrapper
+                    robot = _RecordingArmMotion(rejection=error)
+                    handler = RobotMoveActionHandler(
+                        _runtime_with(ROBOT_SYSTEM, DeviceCapability.ARM_MOTION, robot),
+                        ExecutionContext(), MotionHandlerOptions(arm_move_retry_delay_seconds=0),
+                        VisionSettings(), lambda **_kwargs: None,
+                    )
+                    context, logs = _action_context()
+                    with self.assertLogs("src.execution.handler_api", level="WARNING") as captured:
+                        result = handler({"臂": "右", "模式": "move_l", "点位": [0] * 6}, context)
+
+                    self.assertEqual(1, len(robot.calls))
+                    self.assertEqual(ActionResultCode.DEVICE_OPERATION_FAILED, result.code)
+                    self.assertEqual("timeout", result.error_category)
+                    self.assertEqual(code, result.raw_error_code)
+                    self.assertIn(reason, result.message)
+                    self.assertIn("未自动重发", result.message)
+                    self.assertNotIn("库存", result.message)
+                    self.assertNotIn("frame=173", result.message)
+                    self.assertIn("frame=173", captured.output[0])
+                    self.assertFalse(any("拒绝" in message for message, _ in logs))
 
     def test_explicit_robot_rejection_is_not_retried(self):
         rejection = RobotOperationError(

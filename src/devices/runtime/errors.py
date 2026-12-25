@@ -7,7 +7,7 @@ from ..transports import (
     TransportError,
     TransportErrorCategory,
 )
-from .arm_models import ArmFeedbackTimeout, RobotOperationError
+from .arm_models import ArmFeedbackTimeout, ArmStandstillTimeout, RobotOperationError
 from .models import (
     DeviceContractError,
     DeviceErrorCategory,
@@ -36,6 +36,12 @@ _TRANSPORT_CATEGORIES = {
 }
 
 
+def arm_motion_timeout(error: Exception) -> ArmFeedbackTimeout | ArmStandstillTimeout | None:
+    """Recognize arm feedback timeouts even when wrapped by an adapter."""
+    cause = error.__cause__ if isinstance(error, RobotOperationError) else error
+    return cause if isinstance(cause, (ArmFeedbackTimeout, ArmStandstillTimeout)) else None
+
+
 def normalize_device_error(
     error: Exception,
     *,
@@ -45,14 +51,24 @@ def normalize_device_error(
 ) -> DeviceOperationError:
     """Convert a concrete failure without exposing its diagnostic detail."""
 
-    if isinstance(error, ArmFeedbackTimeout):
+    timeout = arm_motion_timeout(error)
+    if timeout is not None:
+        if isinstance(timeout, ArmStandstillTimeout):
+            code = "arm_standstill_timeout"
+            message = "未能在规定时间内确认机械臂停稳，未自动重发指令。请检查控制器状态并确认运动已结束。"
+        else:
+            code = "arm_feedback_timeout"
+            if operation == "rack.feedback":
+                message = "机械臂实时反馈超时。请确认设备停稳，检查控制器和有线网络，恢复后重启应用并核对库存。"
+            else:
+                message = "机械臂实时反馈超时，未自动重发指令。请确认设备停稳，检查控制器和有线网络。"
         return DeviceOperationError(
             device_id=device_id,
             operation=operation,
             category=DeviceErrorCategory.TIMEOUT,
-            user_message="机械臂实时反馈超时。请确认设备停稳，检查控制器和有线网络，恢复后重启应用并核对库存。",
+            user_message=message,
             diagnostic_message=str(error),
-            raw_error_code="arm_feedback_timeout",
+            raw_error_code=code,
         )
 
     if isinstance(error, DeviceOperationError):

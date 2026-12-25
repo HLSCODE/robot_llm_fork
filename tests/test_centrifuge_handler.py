@@ -15,11 +15,18 @@ from src.devices import (
     DeviceRegistration,
     DeviceRuntime,
     MotionMode,
+    RobotOperationError,
 )
 from src.devices.runtime.ids import ROBOT_SYSTEM
 from src.domain.action_schema import validate_action_parameters
 from src.domain.models import ActionDefinition, ActionType, SequenceItem
-from src.execution import ActionExecutionContext, ExecutionControl, ExecutionEventType, ExecutionState
+from src.execution import (
+    ActionExecutionContext,
+    ActionResultCode,
+    ExecutionControl,
+    ExecutionEventType,
+    ExecutionState,
+)
 from src.execution.handlers.centrifuge import CentrifugeHandler, CentrifugePoints
 from src.persistence.storage import JsonCompositionRepository
 
@@ -120,6 +127,34 @@ def test_centrifuge_place_requires_order_and_releases_gripper():
     assert len(robot.moves) == 5
     assert robot.gripper == [("open", ArmId.LEFT)]
     assert handler.current is None
+
+
+def test_rejected_motion_logs_exact_transfer_stage_without_changing_result(caplog):
+    class RejectSecondMove(_Robot):
+        def move_to_pose(self, arm, pose, mode, options=None, *, velocity_percent=None):
+            super().move_to_pose(arm, pose, mode, options)
+            if len(self.moves) == 2:
+                raise RobotOperationError("move_to_pose", arm, detail="Controller rejected linear trajectory")
+
+    robot = RejectSecondMove()
+    handler = CentrifugeHandler(_runtime(robot), _points())
+    context = _context()
+    route = {"route": "centrifuge_pick", "arm": "right"}
+    for stage in ("open", "centrifuge_via"):
+        assert handler({**route, "stage": stage}, context).successful
+
+    context.action_name = "离心机-取-离心机提取位"
+    result = handler({**route, "stage": "centrifuge_lift"}, context)
+    assert result.code is ActionResultCode.OPERATION_REJECTED
+    assert result.operation == "centrifuge.transfer"
+    assert "Controller rejected" not in result.message
+    assert len(robot.moves) == 2
+    assert caplog.text.count("Controller rejected linear trajectory") == 1
+    assert any(
+        context.action_name in message and "arm=right" in message
+        and "route=centrifuge_pick" in message and "stage=centrifuge_lift" in message
+        for message in caplog.messages
+    )
 
 
 def test_wrong_stage_and_missing_point_are_rejected_without_motion():
