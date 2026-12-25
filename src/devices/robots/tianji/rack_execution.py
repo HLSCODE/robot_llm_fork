@@ -4,28 +4,22 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
 import logging
 import time
 from typing import Any
 
-import numpy as np
-
 from ....domain.pose import matrix_to_pose
 from ....domain.tube_rack import FourCornerRackGeometry, RackJointCalibration, RackPlan, RackSegment
 from ...runtime.arm_models import ArmFeedbackTimeout
+from .feedback import ArmSample, read_samples_locked
 from .rack_motion import JOINT_TOL, MAX_ANGLE_DEG, MAX_SIDE_MM, Line, RackPlanner, same_pose
 
 logger = logging.getLogger(__name__)
 FEEDBACK_TIMEOUT = 1.0
+POLL_INTERVAL = 0.01
+START_SETTLE_TIMEOUT = 2.0
+START_SETTLED_FRAMES = 3
 PLAYBACK_HZ = 50
-
-
-@dataclass(frozen=True)
-class _Sample:
-    frame: int
-    joints: tuple[float, ...]
-    stopped: bool
 
 
 class RackExecutor:
@@ -42,23 +36,10 @@ class RackExecutor:
         self.index = {"A": 0, "B": 1}[arm.value]
         self.planner = planner
 
-    def _read_locked(self) -> _Sample:
-        # NativeSession.read_state_buffer refreshes _dcss under the session lock.
-        # The SDK's converted dictionary omits the controller's trajectory state.
-        if not self.session.connected or not self.session.initialised:
-            raise RuntimeError("天机控制器未连接或尚未初始化")
-        raw = self.session.read_state_buffer()
-        state = raw["states"][self.index]
-        out = raw["outputs"][self.index]
-        if state["cur_state"] != 1 or state["err_code"] or out["tip_di"][0]:
-            raise RuntimeError("天机机械臂未处于正常位置模式、发生报警或末端按钮已按下")
-        q = tuple(out["fb_joint_pos"])
-        if len(q) != 7 or not np.isfinite(q).all():
-            raise RuntimeError("天机七轴反馈无效")
-        idle = self.session._dcss.m_Out[self.index].m_TrajState == 0
-        return _Sample(out["frame_serial"], q, idle and out["low_speed_flag"][0] == 1)
+    def _read_locked(self) -> ArmSample:
+        return read_samples_locked(self.session, self.index)[0]
 
-    def _read(self) -> _Sample:
+    def _read(self) -> ArmSample:
         with self.session._lock:
             return self._read_locked()
 
@@ -69,13 +50,13 @@ class RackExecutor:
         )
 
     @contextmanager
-    def _next_locked(self, previous: int, phase: str) -> Iterator[_Sample]:
+    def _next_locked(self, previous: int, phase: str) -> Iterator[ArmSample]:
         # OnGetBuf can keep returning the last valid snapshot after a link loss.
         # Release the SDK mutex between polls, then keep it through the caller's
         # final start check and dispatch so another command cannot intervene.
         deadline = time.monotonic() + FEEDBACK_TIMEOUT
         while True:
-            time.sleep(0.01)
+            time.sleep(POLL_INTERVAL)
             with self.session._lock:
                 now = self._read_locked()
                 if time.monotonic() >= deadline:
@@ -89,16 +70,54 @@ class RackExecutor:
         with self._next_locked(self._read().frame, "预留前"):
             return
 
-    def _stationary(self, phase: str = "起点") -> _Sample:
+    def _stationary(self, phase: str = "起点") -> ArmSample:
         first = self._read()
         with self._next_locked(first.frame, phase) as now:
             if not first.stopped or not now.stopped:
                 raise ValueError(f"试管架{phase}未停稳")
             return now
 
+    def _wait_for_start(
+        self, index: int, stop_requested: Callable[[], bool] | None,
+    ) -> ArmSample:
+        """Allow a preceding move to settle only before fixing the plan's start."""
+        last_update = time.monotonic()
+        deadline = last_update + START_SETTLE_TIMEOUT
+        previous: int | None = None
+        settled = 0
+        while True:
+            sample = self._read()
+            if stop_requested is not None and stop_requested():
+                raise RuntimeError("停止或取消后试管架预检已中止")
+            now = time.monotonic()
+            if previous is not None and now - last_update >= FEEDBACK_TIMEOUT:
+                raise self._feedback_timeout("起点", previous)
+            if now >= deadline:
+                label = ("左臂", "右臂")[self.index]
+                message = (
+                    f"试管架起点未停稳（天机{label}，第 {index + 1} 孔，"
+                    f"等待 {START_SETTLE_TIMEOUT:g} 秒超时，"
+                    f"截止前连续停稳 {settled}/{START_SETTLED_FRAMES} 帧，"
+                    f"最后帧号 {sample.frame}，m_TrajState={sample.trajectory_state}，"
+                    f"low_speed_flag={sample.low_speed_flag}）"
+                )
+                logger.warning("%s", message)
+                raise ValueError(message)
+            if sample.frame != previous:
+                last_update = now
+                previous = sample.frame
+                settled = settled + 1 if sample.stopped else 0
+                if settled >= START_SETTLED_FRAMES:
+                    return sample
+            time.sleep(min(POLL_INTERVAL, deadline - now))
+
     def read_corner(self) -> tuple[list[float], tuple[float, ...]]:
         """Return the world end pose and measured degrees from the same fresh frame."""
-        joints = self._stationary("四角示教").joints
+        try:
+            joints = self._stationary("四角示教").joints
+        except (RuntimeError, ValueError, TimeoutError) as exc:
+            logger.warning("试管架四角示教读取失败，%s", exc)
+            raise
         world = self.planner.fk(joints)
         world[:3, 3] /= 1000
         return matrix_to_pose(world.tolist()), joints
@@ -109,8 +128,10 @@ class RackExecutor:
         calibration: RackJointCalibration,
         index: int,
         speed: int,
+        *,
+        stop_requested: Callable[[], bool] | None = None,
     ) -> RackPlan:
-        start = self._stationary()
+        start = self._wait_for_start(index, stop_requested)
         plan = self.planner.plan(geometry, calibration, index, start.joints, speed)
         for step in (*plan.approach, plan.lower, plan.lift):
             logger.info(
@@ -130,7 +151,7 @@ class RackExecutor:
         return plan
 
     @staticmethod
-    def _check_start(sample: _Sample, step: RackSegment) -> None:
+    def _check_start(sample: ArmSample, step: RackSegment) -> None:
         if not sample.stopped or any(
             max(abs(a - b), abs(a - c)) > JOINT_TOL
             for a, b, c in zip(sample.joints, step.start_deg, step.points_deg[0], strict=True)
@@ -226,5 +247,5 @@ class RackExecutor:
                     check_stop()
                     logger.info("KeepJA %s 已停稳，实测关节角 %s", step.name, sample.joints)
                     return
-            time.sleep(0.01)
+            time.sleep(POLL_INTERVAL)
         raise RuntimeError(f"{step.name} 超时，未确认七轴到位并停稳")

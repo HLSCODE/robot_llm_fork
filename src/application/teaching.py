@@ -14,7 +14,7 @@ from ..devices.runtime.arm_models import (
     ArmId, ArmState, CartesianPose, JointVector, MotionMode, MotionOptions,
 )
 from ..devices.runtime.contracts import (
-    ArmJointMotion, ArmMotion, ArmStateReader, StoppableDevice,
+    ArmJointMotion, ArmMotion, ArmStateReader, StandstillCheck, StoppableDevice,
 )
 from ..devices.runtime.ids import ROBOT_SYSTEM
 from ..devices.runtime.models import StopMode
@@ -223,8 +223,17 @@ class TeachingService:
     def request_stop(self) -> None:
         self._cancelled.set()
 
-    def close(self) -> None:
-        """Stop and release; never release an outstanding blocking SDK call.
+    def _confirmed_idle(self, device: StoppableDevice) -> bool:
+        if not self._idle.is_set() or not isinstance(device, StandstillCheck):
+            return False
+        try:
+            return device.confirm_standstill() is True
+        except Exception:
+            logger.warning("退出示教时无法确认机械臂停稳，将请求快速停止", exc_info=True)
+            return False
+
+    def close(self, *, allow_idle_exit: bool = False) -> None:
+        """Only a normal UI exit may release a verified stationary robot directly.
 
         Rechecking after a stop covers a command crossing the dispatch boundary
         concurrently with cancellation. This is not a hardware safety watchdog.
@@ -237,20 +246,22 @@ class TeachingService:
                     return
                 device = self._device
             assert isinstance(device, StoppableDevice)
-            deadline = time.monotonic() + 3.0
-            while True:
-                device.stop(StopMode.QUICK)
-                if self._idle.is_set():
-                    break
-                if time.monotonic() >= deadline:
-                    raise TimeoutError("停止后运动调用仍未返回，保留控制权；请检查设备并重试停止")
-                self._idle.wait(0.1)
+            idle_exit = allow_idle_exit and self._confirmed_idle(device)
+            if not idle_exit:
+                deadline = time.monotonic() + 3.0
+                while True:
+                    device.stop(StopMode.QUICK)
+                    if self._idle.is_set():
+                        break
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("停止后运动调用仍未返回，保留控制权；请检查设备并重试停止")
+                    self._idle.wait(0.1)
             with self._lock:
                 assert self._lease is not None
                 self._lease.release()
                 self._lease = None
                 self._device = None
-                logger.info("Teaching session stopped: arm=%s", self._arm.value)
+                logger.info("Teaching session stopped: arm=%s quick_stop=%s", self._arm.value, not idle_exit)
 
     def _require_enabled(self) -> None:
         if not self.enabled:

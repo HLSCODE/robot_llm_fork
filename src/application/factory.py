@@ -149,21 +149,14 @@ def create_application_services(
     )
     frames = UserFrames.for_profile(data_paths.profile_root, simulation)
     racks = TubeRacks(data_paths.profile_root / "racks", composition.list_actions, simulation=simulation, frames=frames)
-    centrifuge_points = {}
     centrifuge_file = data_paths.profile_root / "centrifuge" / "points.toml"
-    for arm in ("left", "right"):
+
+    def load_centrifuge_points(arm: str) -> CentrifugePoints:
         try:
-            centrifuge_points[arm] = CentrifugePoints.from_file(
-                centrifuge_file,
-                composition.list_actions(),
-                arm=arm,
-            )
+            return CentrifugePoints.from_file(centrifuge_file, composition.list_actions(), arm=arm)
         except (OSError, TypeError, ValueError) as exc:
-            # Point files are optional profile data.  A missing or stale file
-            # must not prevent the application from starting; the action will
-            # report the exact missing point when a centrifuge stage runs.
-            logger.warning("Unable to load centrifuge points for %s: %s", arm, exc)
-            centrifuge_points[arm] = CentrifugePoints({})
+            raise ValueError(f"离心机点位加载失败 ({arm}): {exc}") from exc
+
     shaker_stations = {}
     shaker_load_error = ""
     shaker_file = data_paths.profile_root / "shakers" / "stations.toml"
@@ -193,7 +186,7 @@ def create_application_services(
         user_frames=frames,
         rack_velocity=settings.robot.move_velocity,
         robot_profile_id=robot_profile_id,
-        centrifuge_points=centrifuge_points,
+        centrifuge_points=load_centrifuge_points,
         shaker_stations=shaker_stations,
         shaker_inventory=shaker_inventory,
     )

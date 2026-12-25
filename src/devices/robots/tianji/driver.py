@@ -21,6 +21,8 @@ class TianjiSdkRuntime(Protocol):
 
     def initialize(self) -> None: ...
 
+    def confirm_standstill(self) -> bool: ...
+
     def rack_executor(self, arm: str) -> RackExecutor: ...
 
     def move_linear(
@@ -126,6 +128,17 @@ class TianjiRobotDriver:
             self._closed = True
             raise
 
+    def confirm_standstill(self) -> bool:
+        # SDK 0.2 quick_stop sends OnEMG_A/B, even when already stationary.
+        # Never wait behind a pending motion to decide whether to issue it.
+        if not self._lock.acquire(blocking=False):
+            return False
+        try:
+            self._require_open()
+            return self._runtime.confirm_standstill()
+        finally:
+            self._lock.release()
+
     def check_rack_feedback(self, arm: str) -> None:
         with self._lock:
             self._require_open()
@@ -147,12 +160,19 @@ class TianjiRobotDriver:
     def prepare_rack_motion(
         self, geometry: FourCornerRackGeometry, calibration: RackJointCalibration,
         index: int, velocity_percent: int,
+        *, stop_requested: Callable[[], bool] | None = None,
     ) -> PreparedRackMotion:
         with self._lock:
             self._require_open()
             epoch = self._stop_epoch
             executor = self._runtime.rack_executor({"left": "A", "right": "B"}[geometry.arm])
-            plan = executor.prepare(geometry, calibration, index, velocity_percent)
+
+            def preflight_interrupted() -> bool:
+                return epoch != self._stop_epoch or (stop_requested is not None and stop_requested())
+
+            plan = executor.prepare(
+                geometry, calibration, index, velocity_percent, stop_requested=preflight_interrupted,
+            )
 
         def run(
             stage: str, velocity_override: int | None,
@@ -426,6 +446,11 @@ class _OfficialTianjiSdkRuntime:
 
     def initialize(self) -> None:
         self._client.initialize()
+
+    def confirm_standstill(self) -> bool:
+        from .feedback import confirm_standstill
+
+        return confirm_standstill(self._client._session)
 
     def rack_executor(self, arm: str) -> RackExecutor:
         from .rack_execution import RackExecutor

@@ -120,23 +120,28 @@ class RackHandler:
                     robot = self.runtime.require(ROBOT_SYSTEM, ArmMotion)
                     override = arm_speed_override(parameters)
                     options = self.motion.with_velocity_override(override)
-                    if selected.calibration is not None and not self.racks.simulation:
+                    calibration = selected.calibration
+                    if calibration is not None and not self.racks.simulation:
                         if not isinstance(robot, RackMotion) or (
                             selected.rack_robot is not None and robot is not selected.rack_robot
                         ):
                             raise ValueError("机械臂已变更，无法执行已预检的轨迹")
-                        if self.racks.station(name) != (selected.geometry, selected.calibration):
+                        if self.racks.station(name) != (selected.geometry, calibration):
                             raise ValueError("预留后试管架标定已变更，停止执行并保留预留")
+
+                        def stop_requested() -> bool:
+                            return context.stop_requested
+
                         if stage == "到孔上方":
-                            context.checkpoint()
                             selected.rack_robot = robot
-                            selected.motion = robot.prepare_rack_motion(
-                                selected.geometry,
-                                selected.calibration,
-                                selected.index,
-                                options.velocity_percent,
+                            selected.motion = context.invoke(
+                                "rack.prepare",
+                                lambda: robot.prepare_rack_motion(
+                                    selected.geometry, calibration, selected.index,
+                                    options.velocity_percent, stop_requested=stop_requested,
+                                ),
                             )
-                            speed = min(options.velocity_percent, selected.calibration.max_velocity_percent)
+                            speed = min(options.velocity_percent, calibration.max_velocity_percent)
                             context.log(
                                 f"{name} 第 {selected.index + 1} 孔接近、下探、抬升预检通过，速度 {speed}%",
                                 "info",
@@ -146,9 +151,7 @@ class RackHandler:
                         run = selected.motion
                         context.invoke(
                             "rack.keep_ja",
-                            lambda: run(
-                                stage, override, context.checkpoint, lambda: context.stop_requested,
-                            ),
+                            lambda: run(stage, override, context.checkpoint, stop_requested),
                         )
                     else:
                         if isinstance(robot, RackMotion):

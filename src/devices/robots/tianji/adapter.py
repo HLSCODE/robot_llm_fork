@@ -1,7 +1,8 @@
 from __future__ import annotations
 
-from typing import Protocol
+from collections.abc import Callable
 from pathlib import Path
+from typing import Protocol
 
 from ....domain.tube_rack import FourCornerRackGeometry, RackJointCalibration
 from ...runtime.contracts import PreparedRackMotion
@@ -20,6 +21,8 @@ from .recording import TianjiTrajectoryRecorder
 
 
 class TianjiDriver(Protocol):
+    def confirm_standstill(self) -> bool: ...
+
     def check_rack_feedback(self, arm: str) -> None: ...
 
     def read_rack_corner(self, arm: str) -> tuple[list[float], tuple[float, ...]]: ...
@@ -31,6 +34,7 @@ class TianjiDriver(Protocol):
     def prepare_rack_motion(
         self, geometry: FourCornerRackGeometry, calibration: RackJointCalibration,
         index: int, velocity_percent: int,
+        *, stop_requested: Callable[[], bool] | None = None,
     ) -> PreparedRackMotion: ...
 
     def move_to_pose(
@@ -93,6 +97,9 @@ class TianjiRobotAdapter:
     @property
     def supported_stop_modes(self) -> frozenset[StopMode]:
         return frozenset({StopMode.QUICK, StopMode.EMERGENCY})
+
+    def confirm_standstill(self) -> bool:
+        return self._driver.confirm_standstill()
 
     def stop(self, mode: StopMode) -> None:
         if mode not in self.supported_stop_modes:
@@ -229,8 +236,11 @@ class TianjiRobotAdapter:
     def prepare_rack_motion(
         self, geometry: FourCornerRackGeometry, calibration: RackJointCalibration,
         index: int, velocity_percent: int,
+        *, stop_requested: Callable[[], bool] | None = None,
     ) -> PreparedRackMotion:
-        return self._driver.prepare_rack_motion(geometry, calibration, index, velocity_percent)
+        return self._driver.prepare_rack_motion(
+            geometry, calibration, index, velocity_percent, stop_requested=stop_requested,
+        )
 
     def move_to_pose(
         self,

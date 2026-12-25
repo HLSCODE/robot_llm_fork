@@ -1,7 +1,13 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from types import SimpleNamespace
 
+import pytest
+
+from src.application import create_application_services
+from src.configuration.data_paths import ApplicationDataPaths
+from src.configuration.settings import ApplicationSettings
 from src.devices import (
     ArmId,
     CartesianPose,
@@ -12,9 +18,10 @@ from src.devices import (
 )
 from src.devices.runtime.ids import ROBOT_SYSTEM
 from src.domain.action_schema import validate_action_parameters
-from src.domain.models import ActionType
-from src.execution import ActionExecutionContext, ExecutionControl
+from src.domain.models import ActionDefinition, ActionType, SequenceItem
+from src.execution import ActionExecutionContext, ExecutionControl, ExecutionEventType, ExecutionState
 from src.execution.handlers.centrifuge import CentrifugeHandler, CentrifugePoints
+from src.persistence.storage import JsonCompositionRepository
 
 
 class _Robot:
@@ -73,6 +80,7 @@ def _points() -> CentrifugePoints:
             "centrifuge_via_exit": pose,
             "centrifuge_lift": pose,
             "centrifuge_pick": pose,
+            "centrifuge_lift_exit": pose,
         }
     )
 
@@ -145,3 +153,97 @@ def test_points_can_be_loaded_from_taught_actions():
         arm="left",
     )
     assert points.pose("centrifuge_via") == (0.1, 0.2, 0.3, 0.0, 0.0, 0.0)
+
+
+@pytest.fixture
+def pick_station(tmp_path):
+    defaults = ApplicationSettings.defaults()
+    settings = replace(defaults, data=replace(defaults.data, robot_data_dir=str(tmp_path)))
+    profile = settings.robot_profile_id()
+    paths = ApplicationDataPaths.from_settings(settings.data, profile)
+    points = paths.profile_root / "centrifuge" / "points.toml"
+    points.parent.mkdir(parents=True)
+    points.write_text(
+        '[right.points]\ncentrifuge_via = "via"\ncentrifuge_lift = "lift"\n'
+        'centrifuge_pick = "pick"\ncentrifuge_lift_exit = "lift"\ncentrifuge_via_exit = "via"\n',
+        encoding="utf-8",
+    )
+    JsonCompositionRepository(
+        actions_directory=paths.actions_directory, robot_profile_id=profile,
+    ).save_actions([
+        ActionDefinition(
+            name, name, ActionType.MOVE,
+            {"臂": "右", "模式": "move_l", "点位": [0.3, 0, z, 0, 0, 0]}, profile,
+        )
+        for name, z in (("via", 0.6), ("lift", 0.5), ("pick", 0.4))
+    ])
+    app = create_application_services(settings, simulation=True)
+    try:
+        yield app, points
+    finally:
+        app.devices.shutdown_all()
+
+
+def _pick_entries():
+    return [
+        SequenceItem.from_definition(ActionDefinition(
+            stage, stage, ActionType.CENTRIFUGE_TRANSFER,
+            {"route": "centrifuge_pick", "arm": "right", "stage": stage},
+        ))
+        for stage in (
+            "open", "centrifuge_via", "centrifuge_lift", "centrifuge_pick",
+            "grip", "centrifuge_lift_exit", "centrifuge_via_exit",
+        )
+    ]
+
+
+def test_pick_refreshes_taught_points_at_each_open_and_keeps_them_until_exit(pick_station):
+    app, _ = pick_station
+    heights = []
+
+    def teach_via(z):
+        action = app.composition.get_action("via")
+        action.parameters["点位"][2] = z
+        app.composition.update_action("via", action, origin="test")
+
+    def observe(event):
+        if event.event_type is ExecutionEventType.STEP_COMPLETED:
+            stage = event.item.definition.parameters["stage"]
+            if stage == "open" and not heights:
+                teach_via(0.7)
+            if stage.startswith("centrifuge_"):
+                heights.append(app.robot_query.read_state("right").pose.z_m)
+
+    teach_via(0.65)
+    result = app.execution.start_entries(
+        _pick_entries() + _pick_entries(), origin="test", listener=observe,
+    ).wait(5)
+    assert result.state is ExecutionState.SUCCEEDED, result.error
+    assert heights == [0.65, 0.5, 0.4, 0.5, 0.65, 0.7, 0.5, 0.4, 0.5, 0.7]
+
+
+def test_invalid_remapping_does_not_reuse_old_points_and_recovers_without_restart(pick_station):
+    app, points = pick_station
+    original = points.read_text(encoding="utf-8")
+    points.write_text(original.replace('"pick"', '"missing"'), encoding="utf-8")
+    failed = app.execution.start_entries(_pick_entries(), origin="test").wait(5)
+    assert failed.state is ExecutionState.FAILED
+    assert "missing" in failed.error
+    assert app.robot_query.read_state("right").pose.z_m == 0
+
+    points.write_text(original, encoding="utf-8")
+    recovered = app.execution.start_entries(_pick_entries(), origin="test").wait(5)
+    assert recovered.state is ExecutionState.SUCCEEDED, recovered.error
+    assert app.robot_query.read_state("right").pose.z_m == 0.6
+
+
+def test_incomplete_pick_is_rejected_before_opening_gripper():
+    robot = _Robot()
+    poses = dict(_points().poses)
+    del poses["centrifuge_lift_exit"]
+    handler = CentrifugeHandler(_runtime(robot), CentrifugePoints(poses))
+    result = handler(_pick_entries()[0].definition.parameters, _context())
+    assert not result.successful
+    assert "centrifuge_lift_exit" in result.message
+    assert robot.gripper == []
+    assert robot.moves == []

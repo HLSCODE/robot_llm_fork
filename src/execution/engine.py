@@ -77,6 +77,7 @@ from .handlers import (
     WaitActionHandler,
     CentrifugeHandler,
     CentrifugePoints,
+    CentrifugePointSource,
     ShakerHandler,
     ShakerStation,
     create_manipulation_handler,
@@ -116,7 +117,7 @@ class ActionEngine:
         tube_racks: TubeRacks | None = None,
         user_frames: UserFrames | None = None,
         rack_velocity: int = 10,
-        centrifuge_points: CentrifugePoints | Mapping[str, CentrifugePoints] | None = None,
+        centrifuge_points: CentrifugePointSource | None = None,
         shaker_stations: Mapping[str, ShakerStation] | ShakerStation | None = None,
         shaker_inventory: ShakerInventory | None = None,
     ) -> None:

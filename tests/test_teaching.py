@@ -127,10 +127,14 @@ def test_cancelled_pending_step_never_moves():
     assert robot.states[ArmId.LEFT].pose.x_m == 0
 
 
-def test_stop_keeps_lease_until_blocking_command_returns():
+@pytest.mark.parametrize("allow_idle_exit", [False, True])
+def test_stop_keeps_lease_until_blocking_command_returns(allow_idle_exit):
     entered, released = Event(), Event()
 
     class BlockingRobot(SimulatedRobotSystem):
+        def confirm_standstill(self):
+            pytest.fail("A pending command must be stopped immediately")
+
         def move_to_pose(self, arm, pose, mode, options=None):
             assert mode is MotionMode.LINEAR
             assert options.blocking and options.velocity_percent == 5
@@ -148,8 +152,24 @@ def test_stop_keeps_lease_until_blocking_command_returns():
     with ThreadPoolExecutor(max_workers=1) as executor:
         result = executor.submit(service.step, joint=False, axis=0, amount=1, speed=5)
         assert entered.wait(2)
-        service.close()
+        service.close(allow_idle_exit=allow_idle_exit)
         result.result(timeout=2)
+    assert resources.owner_of(ROBOT_SYSTEM) is None
+
+
+@pytest.mark.parametrize("feedback", [False, None, TimeoutError("stale")])
+def test_unconfirmed_idle_exit_still_quick_stops(feedback):
+    class Robot(SimulatedRobotSystem):
+        def confirm_standstill(self):
+            if isinstance(feedback, Exception):
+                raise feedback
+            return feedback
+
+    robot = Robot()
+    service, resources = service_for(robot)
+    service.begin(ArmId.RIGHT)
+    service.close(allow_idle_exit=True)
+    assert robot.last_stop_mode is StopMode.QUICK
     assert resources.owner_of(ROBOT_SYSTEM) is None
 
 

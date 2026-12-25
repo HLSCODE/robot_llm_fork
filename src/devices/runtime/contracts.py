@@ -35,6 +35,13 @@ class StoppableDevice(Protocol):
 
 
 @runtime_checkable
+class StandstillCheck(Protocol):
+    """Confirm all arms are stationary from fresh controller feedback."""
+
+    def confirm_standstill(self) -> bool: ...
+
+
+@runtime_checkable
 class ArmMotion(Protocol):
     def move_to_pose(
         self,
@@ -84,6 +91,7 @@ class RackMotion(Protocol):
     def prepare_rack_motion(
         self, geometry: FourCornerRackGeometry, calibration: RackJointCalibration,
         index: int, velocity_percent: int,
+        *, stop_requested: Callable[[], bool] | None = None,
     ) -> PreparedRackMotion: ...
 
 

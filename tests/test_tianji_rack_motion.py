@@ -1,7 +1,7 @@
 """Offline tests. No controller is connected, and no installation data is required."""
 
 from dataclasses import replace
-from unittest.mock import Mock
+from unittest.mock import ANY, Mock
 
 import pytest
 
@@ -221,7 +221,7 @@ def test_rack_handler_reuses_preflight_and_never_falls_back_to_pose_calls():
     runtime.require.assert_not_called()
     for stage in ("到孔上方", "下探", "抬升", "完成"):
         assert step(stage) == "ok"
-    robot.prepare_rack_motion.assert_called_once_with(GEOMETRY, CAL, 8, 5)
+    robot.prepare_rack_motion.assert_called_once_with(GEOMETRY, CAL, 8, 5, stop_requested=ANY)
     run = robot.prepare_rack_motion.return_value
     assert [call.args[0] for call in run.call_args_list] == ["到孔上方", "下探", "抬升"]
     racks.finish.assert_called_once()
@@ -286,7 +286,7 @@ def test_right_direct_hole_uses_high_traverse_before_descent():
     np.testing.assert_allclose([step.end_deg[2] for step in plan.approach], [70, 70, 65])
 
 
-def fake_session():
+def fake_session(arm_key="A"):
     from contextlib import nullcontext
     from threading import Event, Lock
     from src.devices.robots.tianji.rack_execution import RackExecutor
@@ -297,12 +297,12 @@ def fake_session():
     session = client._session
     session.kinematics = kin
     session._lock = Lock()
-    session._dcss.m_Out = [Mock(m_TrajState=0)]
+    session._dcss.m_Out = [Mock(m_TrajState=0), Mock(m_TrajState=0)]
     session.closed = False
     session.connected = session.initialised = True
     cancel = Event()
     client._button_monitor_thread.motion_guard.return_value = nullcontext(cancel)
-    arm = Mock(value="A")
+    arm = Mock(value=arm_key)
     control = RackExecutor(client, arm, planner(kin))
     return control, session, cancel
 
@@ -321,6 +321,104 @@ def sample(frame, q, stopped=True):
     }
 
 
+def dual_sample(frame):
+    left = sample(frame, ENTRY)
+    right = sample(frame, (5.0, 3.0, 25.0, 0.0, 0.0, 0.0, 42.1234))
+    return {key: left[key] + right[key] for key in ("states", "outputs")}
+
+
+@pytest.fixture
+def teaching_device(monkeypatch, tmp_path):
+    from src.devices.robots.tianji.adapter import TianjiRobotAdapter
+    from src.devices.robots.tianji.driver import TianjiRobotDriver
+    from src.devices.runtime.arm_models import MotionOptions
+
+    sdk = pytest.importorskip("tj_robot_proj")
+    control, session, _ = fake_session("B")
+    client = control.client
+    client.closed = False
+    client.connected = True
+    data = client.get_arm_data.return_value
+    data.T_end_ref_world.translation = [0.0] * 3
+    data.T_end_ref_world.rotation.xyz_euler = [0.0] * 3
+    data.joints_pos.pos_deg = ENTRY
+    data.joints_vel.vel_deg_s = [0.0] * 7
+    data.button_pressed = False
+    monkeypatch.setattr(sdk, "RobotClient", lambda config: client)
+    driver = TianjiRobotDriver(
+        "127.0.0.1", subscription_interval_seconds=0.01,
+        left_base_transform=np.eye(4), right_base_transform=np.eye(4),
+        left_tool_transform=np.eye(4), right_tool_transform=np.eye(4),
+        joint_limits_rad=((-3.14, 3.14),) * 7, trajectory_directory=tmp_path,
+    )
+    try:
+        yield TianjiRobotAdapter(driver, default_motion=MotionOptions()), client, session
+    finally:
+        driver.close()
+
+
+def test_teaching_exit_does_not_trigger_emergency_before_right_corner_capture(teaching_device):
+    from src.application.services import RobotQueryService
+    from src.application.teaching import TeachingService
+    from src.devices import ResourceArbiter
+    from src.devices.runtime.arm_models import ArmId
+
+    robot, client, session = teaching_device
+    runtime = Mock()
+    runtime.get_if_ready.return_value = robot
+    teaching = TeachingService(runtime, ResourceArbiter())
+
+    def read():
+        raw = dual_sample(session.read_state_buffer.call_count)
+        # SDK 0.2 quick_stop calls OnEMG_A/B. Emulate a latched emergency.
+        if client.quick_stop.called:
+            raw["states"][1].update(cur_state=100, err_code=13)
+        return raw
+
+    session.read_state_buffer.side_effect = read
+    teaching.begin(ArmId.RIGHT)
+    teaching.step(joint=False, axis=1, amount=-1, speed=5)
+    teaching.close(allow_idle_exit=True)
+    point = RobotQueryService(runtime).read_rack_corner("右")
+    assert point.pose.to_list() == pytest.approx([0.005, 0.003, 0.025, 0, 0, 0])
+    assert point.joints.positions_deg[-1] == 42.1234
+    client.quick_stop.assert_not_called()
+    client.change_to_norm_mode.assert_not_called()
+    assert not session.robot_backend.method_calls
+
+
+@pytest.mark.parametrize("fault", ["stale", "moving", "trajectory", "button", "alarm", "mode"])
+def test_tianji_exit_requires_two_fresh_normal_stopped_frames_for_both_arms(teaching_device, fault):
+    from src.application.teaching import TeachingService
+    from src.devices import ResourceArbiter
+    from src.devices.runtime.arm_models import ArmId
+
+    robot, client, session = teaching_device
+    runtime = Mock()
+    runtime.get_if_ready.return_value = robot
+    teaching = TeachingService(runtime, ResourceArbiter())
+    first, second = dual_sample(17), dual_sample(18)
+    if fault == "stale":
+        second["outputs"][0]["frame_serial"] = 17
+    elif fault == "moving":
+        first["outputs"][1]["low_speed_flag"] = [0]
+    elif fault == "trajectory":
+        session._dcss.m_Out[0].m_TrajState = 3
+    elif fault == "button":
+        second["outputs"][0]["tip_di"] = [1]
+    elif fault == "alarm":
+        second["states"][1]["err_code"] = 2
+    elif fault == "mode":
+        first["states"][0]["cur_state"] = 3
+    session.read_state_buffer.side_effect = lambda: (
+        first if session.read_state_buffer.call_count == 1 else second
+    )
+    teaching.begin(ArmId.RIGHT)
+    teaching.close(allow_idle_exit=True)
+    assert [call.args[0].value for call in client.quick_stop.call_args_list] == ["A", "B"]
+    client.change_to_norm_mode.assert_not_called()
+
+
 @pytest.fixture
 def feedback_clock(monkeypatch):
     from src.devices.robots.tianji import rack_execution
@@ -333,6 +431,7 @@ def feedback_clock(monkeypatch):
 
     clock.sleep.side_effect = advance
     monkeypatch.setattr(rack_execution, "time", clock)
+    return clock
 
 
 def test_stale_arm_feedback_prevents_reservation_without_initializing_or_moving(
@@ -387,6 +486,150 @@ def test_start_requires_a_new_frame_from_the_selected_arm_even_if_the_other_arm_
     session.robot_backend.set_pln_cart.assert_not_called()
 
 
+@pytest.mark.parametrize("arm, key, rows, columns", [
+    ("left", "A", 12, 8),
+    ("right", "B", 6, 4),
+])
+def test_preflight_uses_the_third_consecutive_stopped_frame_after_motion(
+    feedback_clock, arm, key, rows, columns,
+):
+    control, session, _ = fake_session(key)
+    geometry = replace(GEOMETRY, arm=arm, rows=rows, columns=columns)
+    calibration = CAL if arm == "left" else replace(CAL, entry_joints_deg=())
+    selected = 0 if arm == "left" else 1
+    # A repeated frame must not count. Either moving flag breaks the streak.
+    frames = iter([
+        (1, 0, 0), (2, 0, 1), (2, 0, 1), (3, 0, 1), (4, 3, 1),
+        (5, 0, 1), (6, 0, 1), (7, 0, 0), (8, 0, 1), (9, 0, 1), (10, 0, 1),
+    ])
+
+    def read():
+        frame, trajectory, low_speed = next(frames)
+        raw = dual_sample(frame)
+        session._dcss.m_Out[selected].m_TrajState = trajectory
+        raw["outputs"][selected].update(
+            low_speed_flag=[low_speed], fb_joint_pos=[4 + frame / 1000, *ENTRY[1:]],
+        )
+        raw["outputs"][1 - selected]["low_speed_flag"] = [0]
+        return raw
+
+    session.read_state_buffer.side_effect = read
+    plan = control.prepare(geometry, calibration, 0, 5)
+    assert plan.approach[0].start_deg == (4.01, *ENTRY[1:])
+    assert feedback_clock.monotonic() < 0.2
+    assert not session.robot_backend.method_calls
+
+
+@pytest.mark.parametrize("final_trajectory, streak", [(3, 0), (0, 1)])
+def test_preflight_stop_deadline_reports_last_controller_flags_without_planning(
+    feedback_clock, caplog, final_trajectory, streak,
+):
+    control, session, _ = fake_session("B")
+    geometry = replace(GEOMETRY, arm="right", rows=6, columns=4)
+
+    def read():
+        now = feedback_clock.monotonic()
+        # The frame freezes near the overall deadline. Do not start another 1 s wait.
+        session._dcss.m_Out[1].m_TrajState = final_trajectory if now >= 1.6 else 1
+        return dual_sample(12345 if now >= 1.6 else int(now * 1000))
+
+    session.read_state_buffer.side_effect = read
+    with pytest.raises(ValueError, match="试管架起点未停稳") as failure:
+        control.prepare(geometry, CAL, 0, 5)
+    assert feedback_clock.monotonic() == pytest.approx(2, abs=0.01)
+    for detail in (
+        "右臂", "第 1 孔", "2 秒", f"{streak}/3", "12345",
+        f"m_TrajState={final_trajectory}", "low_speed_flag=1",
+    ):
+        assert detail in str(failure.value)
+        assert detail in caplog.text
+    assert not session.kinematics.calls
+    assert not session.robot_backend.method_calls
+
+
+def test_preflight_detects_feedback_loss_while_waiting_for_standstill(feedback_clock):
+    from src.devices.runtime.arm_models import ArmFeedbackTimeout
+
+    control, session, _ = fake_session()
+    session.read_state_buffer.side_effect = lambda: (
+        sample(41, ENTRY, False) if session.read_state_buffer.call_count == 1 else sample(42, ENTRY)
+    )
+    with pytest.raises(ArmFeedbackTimeout, match="42"):
+        control.prepare(GEOMETRY, CAL, 4, 5)
+    assert 1 <= feedback_clock.monotonic() < 1.1
+    assert not session.kinematics.calls
+    assert not session.robot_backend.method_calls
+
+
+def test_preflight_aborts_immediately_on_alarm_while_settling(feedback_clock):
+    control, session, _ = fake_session()
+    alarm = sample(3, ENTRY)
+    alarm["states"][0].update(cur_state=100, err_code=13)
+    session.read_state_buffer.side_effect = [sample(1, ENTRY, False), sample(2, ENTRY), alarm]
+    with pytest.raises(RuntimeError, match="急停"):
+        control.prepare(GEOMETRY, CAL, 4, 5)
+    assert feedback_clock.monotonic() < 0.1
+    assert not session.kinematics.calls
+    assert not session.robot_backend.method_calls
+
+
+def test_cancelling_during_preflight_exits_before_planning_and_keeps_reservation(
+    teaching_device, feedback_clock, tmp_path,
+):
+    from src.execution.control import ExecutionControl
+    from src.execution.handler_api import ActionCancelledError, ActionExecutionContext
+    from src.execution.handlers.rack import RackHandler
+    from src.persistence.tube_racks import TubeRacks
+
+    robot, _, session = teaching_device
+    runtime = Mock()
+    runtime.get_if_ready.return_value = runtime.require.return_value = robot
+    runtime.snapshot.return_value.capabilities = TIANJI_PROVIDER.capabilities
+    racks = TubeRacks(tmp_path, lambda: (), simulation=False)
+    racks.station = Mock(return_value=(GEOMETRY, CAL))
+    racks.initialize("test", GEOMETRY, {8})
+    handler = RackHandler(runtime, racks, 5)
+    context = ActionExecutionContext("rack", ExecutionControl(), 5, Mock())
+    args = {"rack": "test", "direction": "取管", "hole": 9}
+
+    def moving():
+        if feedback_clock.monotonic() >= 0.05:
+            context.control.cancel()
+        return sample(session.read_state_buffer.call_count, ENTRY, False)
+
+    session.read_state_buffer.side_effect = moving
+    try:
+        assert handler({**args, "stage": "预留"}, context).successful
+        with pytest.raises(ActionCancelledError):
+            handler({**args, "stage": "到孔上方"}, context)
+    finally:
+        handler.end_run()
+    assert feedback_clock.monotonic() < 0.1
+    assert not session.kinematics.calls
+    assert not session.robot_backend.method_calls
+    assert racks.status("test") == ("000000001", 8)
+
+
+def test_driver_stop_interrupts_preflight_even_if_feedback_is_frozen(
+    teaching_device, feedback_clock,
+):
+    from src.devices.runtime.models import StopMode
+
+    robot, _, session = teaching_device
+
+    def frozen():
+        if session.read_state_buffer.call_count == 2:
+            robot.stop(StopMode.QUICK)
+        return sample(42, ENTRY, False)
+
+    session.read_state_buffer.side_effect = frozen
+    with pytest.raises(RuntimeError, match="停止|取消"):
+        robot.prepare_rack_motion(GEOMETRY, CAL, 0, 5)
+    assert feedback_clock.monotonic() < 0.1
+    assert not session.kinematics.calls
+    assert not session.robot_backend.method_calls
+
+
 def test_stationary_feedback_accepts_wraparound_without_joint_motion():
     control, session, _ = fake_session()
     session.read_state_buffer.side_effect = [sample(i, ENTRY) for i in (999999, 999999, 0)]
@@ -412,6 +655,29 @@ def test_rack_corner_pairs_world_pose_and_joints_from_one_new_stationary_frame(f
         control.read_corner()
     assert not session.kinematics.calls
     session.robot_backend.set_pln_cart.assert_not_called()
+
+
+@pytest.mark.parametrize(("mode", "error", "button", "reason"), [
+    (100, 13, 0, "急停"),
+    (1, 2, 0, "报警"),
+    (3, 0, 1, "末端按钮"),
+    (0, 0, 0, "位置模式"),
+])
+def test_right_rack_corner_reports_the_specific_controller_blocker(
+    feedback_clock, caplog, mode, error, button, reason,
+):
+    control, session, _ = fake_session("B")
+    blocked = dual_sample(35)
+    blocked["states"][1].update(cur_state=mode, err_code=error)
+    blocked["outputs"][1]["tip_di"] = [button]
+    session.read_state_buffer.side_effect = [dual_sample(34), blocked]
+    with pytest.raises(RuntimeError) as failure:
+        control.read_corner()
+    for detail in ("右臂", reason, f"cur_state={mode}", f"err_code={error}", f"tip_di={button}"):
+        assert detail in str(failure.value)
+        assert detail in caplog.text
+    assert "35" in caplog.text
+    assert not session.robot_backend.method_calls
 
 
 def test_ready_robot_rejects_mismatched_teaching_before_reserving(tmp_path):
@@ -517,6 +783,17 @@ def test_changed_start_or_stop_never_sends():
     with pytest.raises(RuntimeError):
         control.execute(segment, lambda: True, CAL.controller_acceleration_percent)
     session.robot_backend.set_pln_cart.assert_not_called()
+
+
+def test_dispatch_rejects_movement_after_preflight_without_waiting_for_settling(feedback_clock):
+    control, session, _ = fake_session()
+    segment = planner(Kinematics()).plan(GEOMETRY, CAL, 4, ENTRY, 5).lower
+    session.read_state_buffer.side_effect = [
+        sample(frame, segment.start_deg, stopped=frame > 1) for frame in range(1, 6)
+    ]
+    with pytest.raises(ValueError, match="起点未停稳"):
+        control.execute(segment, lambda: False, CAL.controller_acceleration_percent)
+    assert not session.robot_backend.method_calls
 
 
 def test_bad_live_deviation_stops_and_releases_native_handle():

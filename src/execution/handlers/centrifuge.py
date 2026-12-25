@@ -8,8 +8,8 @@ stage, while the actual taught poses stay in profile-local configuration.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, replace
 import json
 import math
 from pathlib import Path
@@ -26,6 +26,7 @@ from ...devices import (
 )
 from ...devices.runtime.ids import ROBOT_SYSTEM
 from ...devices.end_effectors import end_effectors
+from ...devices.end_effectors.providers import Gripper
 from ...domain.action_schema import arm_speed_override
 from ...domain.models import ActionDefinition, ActionType
 from ..handler_api import (
@@ -106,7 +107,7 @@ class CentrifugePoints:
             raise ValueError(f"缺少离心机示教点: {name}") from exc
 
     def mode(self, name: str) -> MotionMode:
-        return self.modes.get(name, MotionMode.LINEAR)
+        return (self.modes or {}).get(name, MotionMode.LINEAR)
 
     @classmethod
     def from_actions(
@@ -176,11 +177,17 @@ class CentrifugePoints:
         return cls.from_actions(actions, mapping, arm=arm)
 
 
+CentrifugePointSource = (
+    CentrifugePoints | Mapping[str, CentrifugePoints] | Callable[[str], CentrifugePoints]
+)
+
+
 @dataclass(frozen=True, slots=True)
 class _TransferState:
     route: str
     arm: ArmId
     next_stage: str
+    points: CentrifugePoints
 
 
 class CentrifugeHandler:
@@ -191,7 +198,7 @@ class CentrifugeHandler:
     def __init__(
         self,
         runtime: DeviceRuntime,
-        points: CentrifugePoints | Mapping[str, CentrifugePoints],
+        points: CentrifugePointSource,
         *,
         velocity_percent: int = 10,
     ) -> None:
@@ -222,7 +229,13 @@ class CentrifugeHandler:
             if self.current is None:
                 if stage != stages[0]:
                     raise ValueError(f"离心机流程必须从 {stages[0]} 开始")
-                self.current = _TransferState(route, arm, stage)
+                # Resolve once before the first device command. Edits during a
+                # transfer must not change its remaining approach or exit path.
+                points = self._points_for_arm(arm)
+                for name in stages:
+                    if name in _POINT_STAGES:
+                        points.pose(name)
+                self.current = _TransferState(route, arm, stage, points)
             elif (
                 self.current.route != route
                 or self.current.arm is not arm
@@ -232,12 +245,12 @@ class CentrifugeHandler:
                     f"离心机阶段顺序错误，下一阶段应为 {self.current.next_stage}"
                 )
 
-            self._execute_stage(arm, stage, parameters, context)
+            self._execute_stage(self.current, parameters, context)
             index = stages.index(stage)
             if index == len(stages) - 1:
                 self.current = None
             else:
-                self.current = _TransferState(route, arm, stages[index + 1])
+                self.current = replace(self.current, next_stage=stages[index + 1])
             return context.success(operation=self._OPERATION, device_id=ROBOT_SYSTEM)
         except (ActionCancelledError, ActionTimeoutError):
             raise
@@ -259,11 +272,11 @@ class CentrifugeHandler:
 
     def _execute_stage(
         self,
-        arm: ArmId,
-        stage: str,
+        state: _TransferState,
         parameters: ActionParameters,
         context: ActionExecutionContext,
     ) -> None:
+        arm, stage = state.arm, state.next_stage
         if stage in {"open", "release", "grip"}:
             gripper = self._resolve_gripper(arm, parameters)
             if stage in {"open", "release"}:
@@ -273,8 +286,7 @@ class CentrifugeHandler:
             context.invoke(f"{self._OPERATION}.{stage}", operation)
             return
 
-        points = self._points_for_arm(arm)
-        pose = CartesianPose.from_iterable(points.pose(stage))
+        pose = CartesianPose.from_iterable(state.points.pose(stage))
         motion = self._runtime.require(ROBOT_SYSTEM, ArmMotion)
         speed = arm_speed_override(parameters)
         options = MotionOptions(
@@ -285,10 +297,10 @@ class CentrifugeHandler:
         )
         context.invoke(
             f"{self._OPERATION}.{stage}",
-            lambda: motion.move_to_pose(arm, pose, points.mode(stage), options),
+            lambda: motion.move_to_pose(arm, pose, state.points.mode(stage), options),
         )
 
-    def _resolve_gripper(self, arm: ArmId, parameters: ActionParameters):
+    def _resolve_gripper(self, arm: ArmId, parameters: ActionParameters) -> Gripper:
         """Prefer the configured end-effector provider, with robot fallback.
 
         The fallback keeps direct RealMan integrated gripper adapters usable,
@@ -312,6 +324,8 @@ class CentrifugeHandler:
         return _IntegratedGripper()
 
     def _points_for_arm(self, arm: ArmId) -> CentrifugePoints:
+        if callable(self._points):
+            return self._points(arm.value)
         if isinstance(self._points, CentrifugePoints):
             return self._points
         points = self._points.get(arm.value)
@@ -341,4 +355,4 @@ def _parse_pose(value: object, name: str) -> tuple[float, ...]:
     return pose
 
 
-__all__ = ["CentrifugeHandler", "CentrifugePoints"]
+__all__ = ["CentrifugeHandler", "CentrifugePoints", "CentrifugePointSource"]

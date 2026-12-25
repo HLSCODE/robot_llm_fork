@@ -14,6 +14,7 @@ from src.application.teaching import TeachingService
 from src.devices import ResourceArbiter
 from src.devices.runtime.arm_models import ArmId
 from src.devices.runtime.fakes import SimulatedRobotSystem
+from src.devices.runtime.models import StopMode
 from src.domain.action_schema import validate_action_parameters
 from src.gui.controllers.teaching import TeachingController
 from src.persistence.user_frames import UserFrames
@@ -155,6 +156,42 @@ def test_session_move_save_and_page_hide(application, tmp_path):
         assert validate_action_parameters(saved[0].type, saved[0].parameters).is_valid
         view.hide()
         wait_for(lambda: not service.active)
+    finally:
+        controller.prepare_shutdown()
+        controller.shutdown()
+        view.close()
+
+
+@pytest.mark.parametrize("exit_via", ["button", "page", "shutdown"])
+def test_normal_exit_after_right_arm_jog_preserves_position_mode(application, tmp_path, exit_via):
+    class StationaryRobot(SimulatedRobotSystem):
+        def confirm_standstill(self):
+            return True
+
+    robot = StationaryRobot()
+    service = TeachingService(SimpleNamespace(get_if_ready=lambda _id: robot), ResourceArbiter())
+    services = SimpleNamespace(
+        user_frames=UserFrames(tmp_path / "frames.sqlite"),
+        manual_control=SimpleNamespace(teaching=service),
+        settings=SimpleNamespace(robot=SimpleNamespace(provider="tianji")),
+    )
+    view = TeachingView()
+    controller = TeachingController(view, services, view)
+    view.show()
+    try:
+        view.arm.setCurrentIndex(view.arm.findData("right"))
+        view.enter_button.click()
+        wait_for(lambda: view.motion_controls.isEnabled())
+        view.axis_rows[0][2].click()
+        wait_for(lambda: robot.states[ArmId.RIGHT].pose.x_m > 0 and controller._command is None)
+        if exit_via == "button":
+            view.stop_button.click()
+        elif exit_via == "page":
+            view.hide()
+        else:
+            controller.prepare_shutdown()
+        wait_for(lambda: not service.active)
+        assert robot.last_stop_mode is (StopMode.QUICK if exit_via == "shutdown" else None)
     finally:
         controller.prepare_shutdown()
         controller.shutdown()

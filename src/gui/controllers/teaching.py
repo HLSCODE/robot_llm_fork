@@ -45,8 +45,8 @@ class TeachingController(QObject):
         self._announced_active = False
         self._saving = False
         view.enter_requested.connect(self.begin)
-        view.stop_requested.connect(self.stop)
-        view.hidden.connect(self.stop)
+        view.stop_requested.connect(self._exit_teaching)
+        view.hidden.connect(self._exit_teaching)
         view.step_requested.connect(self.step)
         view.save_requested.connect(self.save)
         provider = services.settings.robot.provider
@@ -119,12 +119,15 @@ class TeachingController(QObject):
         self.view.status.setText("单步移动中；可点击停止，禁止连续提交")
         self._render_controls()
 
-    def stop(self) -> None:
+    def _exit_teaching(self) -> None:
+        self.stop(allow_idle_exit=self._command is None and self._ready())
+
+    def stop(self, *, allow_idle_exit: bool = False) -> None:
         if not self.teaching.active:
             return
         self.teaching.request_stop()
         if self._stop is None:
-            self._stop = self._stopper.submit(self.teaching.close)
+            self._stop = self._stopper.submit(self.teaching.close, allow_idle_exit=allow_idle_exit)
         self.view.status.setText("正在停止并释放示教控制权…")
         self._render_controls()
 
