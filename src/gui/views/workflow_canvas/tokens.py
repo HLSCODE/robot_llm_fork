@@ -19,6 +19,7 @@ from ....domain.models import ActionType, SequenceItemStatus
 CANVAS_MARGIN = 24.0
 NODE_WIDTH = 232.0
 NODE_HEIGHT = 58.0
+FOLD_TOGGLE_WIDTH = 40.0
 LOOP_HEADER_HEIGHT = 58.0
 LOOP_NODE_WIDTH = 416.0
 LOOP_CHILD_HEIGHT = 58.0
@@ -27,15 +28,24 @@ LOOP_SECTION_GAP = 36.0
 LOOP_FOOTER_WIDTH = 116.0
 LOOP_FOOTER_HEIGHT = 38.0
 MAX_VISIBLE_LOOP_CHILDREN = 5
-PARALLEL_HEADER_HEIGHT = 66.0
+PARALLEL_HEADER_HEIGHT = 42.0
+PARALLEL_HEADER_PADDING = 16.0
+PARALLEL_HEADER_ICON_SIZE = 18.0
+PARALLEL_HEADER_ICON_GAP = 8.0
+PARALLEL_SECTION_GAP = 36.0
 PARALLEL_BRANCH_WIDTH = 220.0
 PARALLEL_BRANCH_GAP = 12.0
 PARALLEL_BRANCH_PADDING = 12.0
-PARALLEL_BRANCH_HEADER_HEIGHT = 38.0
+PARALLEL_BRANCH_TOP = PARALLEL_HEADER_HEIGHT + PARALLEL_SECTION_GAP
+PARALLEL_BRANCH_BAR_HEIGHT = 32.0
+PARALLEL_BRANCH_LABEL_PADDING = 12.0
+PARALLEL_BRANCH_LABEL_MAX_WIDTH = PARALLEL_BRANCH_WIDTH - 2 * PARALLEL_BRANCH_PADDING
 PARALLEL_CHILD_HEIGHT = 58.0
-PARALLEL_CHILD_GAP = 24.0
-PARALLEL_FOOTER_HEIGHT = 38.0
-PARALLEL_SECTION_GAP = 20.0
+PARALLEL_CHILD_GAP = 36.0
+PARALLEL_BRANCH_HEADER_HEIGHT = PARALLEL_BRANCH_BAR_HEIGHT + PARALLEL_CHILD_GAP
+PARALLEL_FOOTER_HEIGHT = 36.0
+PARALLEL_BODY_TOP = PARALLEL_BRANCH_TOP + PARALLEL_BRANCH_HEADER_HEIGHT
+PARALLEL_ROW_HEIGHT = PARALLEL_CHILD_HEIGHT + PARALLEL_CHILD_GAP
 NODE_GAP = 40.0
 INSERT_TARGET_SIZE = 44.0
 MIN_SCALE = 0.45
@@ -109,13 +119,15 @@ def control_flow_colors(
             footer=QColor("#334155" if is_dark else "#e2e8f0"),
             footer_text=QColor("#f8fafc" if is_dark else "#334155"),
         )
+    surface = QColor("#302446" if is_dark else "#f3e8ff")
+    text = QColor("#e9d5ff" if is_dark else "#581c87")
     return ControlFlowColors(
-        header=QColor("#302446" if is_dark else "#f3e8ff"),
-        header_text=QColor("#e9d5ff" if is_dark else "#581c87"),
+        header=surface,
+        header_text=text,
         accent=QColor("#a78bfa" if is_dark else "#7c3aed"),
         path=QColor("#8b5cf6" if is_dark else "#6d28d9"),
-        footer=QColor("#334155" if is_dark else "#e2e8f0"),
-        footer_text=QColor("#f8fafc" if is_dark else "#334155"),
+        footer=surface,
+        footer_text=text,
     )
 
 
@@ -163,4 +175,12 @@ STATUS_COLORS = {
     SequenceItemStatus.RUNNING: QColor("#f59e0b"),
     SequenceItemStatus.SUCCESS: QColor("#16a34a"),
     SequenceItemStatus.FAILED: QColor("#dc2626"),
+}
+
+PARALLEL_BRANCH_STYLES: dict[str, tuple[QColor | None, str]] = {
+    "pending": (None, "等待"),
+    "started": (QColor("#2563eb"), "执行中"),
+    "completed": (STATUS_COLORS[SequenceItemStatus.SUCCESS], "完成"),
+    "failed": (STATUS_COLORS[SequenceItemStatus.FAILED], "失败"),
+    "cancelled": (QColor("#64748b"), "已取消"),
 }

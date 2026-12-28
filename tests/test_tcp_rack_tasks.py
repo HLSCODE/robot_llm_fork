@@ -8,6 +8,7 @@ from pathlib import Path
 import sqlite3
 import subprocess
 import sys
+from threading import Event
 from unittest.mock import patch
 
 import pytest
@@ -18,7 +19,7 @@ from src.configuration.settings import ApplicationSettings
 from src.devices import MotionMode
 from src.devices.runtime.fakes import SimulatedRobotSystem
 from src.domain.holes import AUTO_SHAKER_HOLE, REMOTE_SHAKER_HOLE
-from src.domain.models import ActionDefinition, ActionType
+from src.domain.models import ActionDefinition, ActionType, ParallelBlock, ParallelBranch
 from src.domain.outputs import NodeOutput
 from src.domain.workflow import (
     WorkflowActionNode,
@@ -59,10 +60,11 @@ def rack_steps(station, direction):
 
 
 @pytest.fixture
-def app(tmp_path):
+def app(tmp_path, request):
     defaults = ApplicationSettings.defaults()
     settings = replace(
         defaults,
+        server=replace(defaults.server, max_concurrent_tasks=getattr(request, "param", 1)),
         data=replace(defaults.data, robot_data_dir=str(tmp_path)),
         vision=replace(defaults.vision, vision_debug_save_dir=str(tmp_path / "debug")),
     )
@@ -156,6 +158,64 @@ def controller(app):
 
     send("control.acquire", "lease")
     return send
+
+
+def test_one_remote_run_can_bind_two_parallel_saved_subworkflows(app):
+    block = ParallelBlock("fork", [
+        ParallelBranch("a", [app.workflow_editing.instantiate("pick")], name="左取"),
+        ParallelBranch("b", [app.workflow_editing.instantiate("place")], name="右放"),
+    ])
+    doc = WorkflowDocument.from_entries(
+        workflow_id="dual", name="dual", revision=0, entries=[block],
+        robot_profile_id=app.composition.robot_profile_id, allow_remote=True,
+    )
+    app.composition.save_workflow("dual", doc, origin="test")
+    send = controller(app)
+    send("rack.init", "i1", rack="left", occupied="full", confirmed=True)
+    send("rack.init", "i2", rack="right", occupied="empty", confirmed=True)
+    request = {"task": "dual", "holes": {"left": "L8", "right": "F4"}}
+    accepted = send("task.run", "same", **request)
+    result = app.execution.wait(5)
+    assert result.run_id == accepted["run_id"]
+    assert result.state.value == "succeeded", result.error
+    assert app.racks.status("left") == ("1" * 95 + "0", None)
+    assert app.racks.status("right") == ("0" * 23 + "1", None)
+    assert send("task.run", "same", **request)["duplicate"] is True
+    saved = app.composition.load_workflow("dual").to_entries()[0]
+    assert [branch.name for branch in saved.branches] == ["左取", "右放"]
+    assert all(
+        step.definition.parameters["hole"] == 1
+        for branch in saved.branches for step in branch.items[0].items
+    )
+
+
+@pytest.mark.parametrize("app", [2], indirect=True)
+def test_two_remote_runs_hold_disjoint_rack_reservations_under_one_inventory_guard(app):
+    send = controller(app)
+    send("rack.init", "init-l", rack="left", occupied="full")
+    send("rack.init", "init-r", rack="right", occupied="empty")
+    arrived = {side: Event() for side in ("left", "right")}
+    release = Event()
+
+    def hold(_robot, arm, *args, **kwargs):
+        arrived[arm.value].set()
+        assert release.wait(6)
+
+    with patch.object(SimulatedRobotSystem, "move_to_pose", hold):
+        try:
+            a = send("task.run", "pick-l", task="pick", hole="L8")
+            assert arrived["left"].wait(3)
+            b = send("task.run", "place-r", task="place", hole="F4")
+            assert arrived["right"].wait(3)
+            with pytest.raises(ValueError, match="being used"), app.racks.inventory_lease():
+                pytest.fail("manual reconciliation acquired a running inventory")
+        finally:
+            release.set()
+        assert not app.execution.wait(5).active
+    for result in (a, b):
+        assert send("run.status", "query", run_id=result["run_id"])["status"] == "succeeded"
+    assert app.racks.status("left") == ("1" * 95 + "0", None)
+    assert app.racks.status("right") == ("0" * 23 + "1", None)
 
 
 def test_coordinate_binding_covers_both_stations_without_changing_saved_actions(app):

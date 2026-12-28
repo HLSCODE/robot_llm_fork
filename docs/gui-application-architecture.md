@@ -62,9 +62,11 @@ GuiNotificationCenter: operational message -> history/log/status/modal
   不从文件系统动态查找资源。所有 icon-only 命令都有 Tooltip 和可访问名称。
 - `TaskLibraryView` 只展示 `CompositionService` 的已保存任务投影，并发出打开或作为
   Subworkflow 插入当前文档的意图；`ActionLibraryView` 只展示按类型分类的基础动作并发出增删改、插入和相机测试意图。
-- 基础动作使用 `ActionCategoryTree` 展示六个固定分类和动作数量，首次全部折叠，允许同时展开多个分类。
+- 基础动作使用 `ActionCategoryTree` 展示固定分类和动作数量，首次全部折叠，允许同时展开多个分类。
   顶部标题固定为“基础动作”，提供全部折叠；分类行悬停显示快捷新增按钮。
-  新建类型取决于选中的分类或动作所属分类，没有选中项时先选择分类；鼠标悬停和工具栏焦点不改变目标。
+  左侧新建按钮沿用选中的分类或动作所属分类，没有选中项时先选择分类。
+  画布顶部“修改节点”左侧的“新建基础动作”始终先显示同一份分类菜单，不依赖左侧选中项。
+  新建成功只更新动作库，不自动插入流程，也不展开已收起的侧栏。
   仅选中具体动作时允许编辑、删除。刷新保留展开、选择和滚动状态，新建或修改成功后展开并定位动作。
   分类不参与拖拽，具体动作沿用双击插入、拖入画布和右键操作。
 - `AIAssistantWidget` 是独立资源页，继续复用唯一 LLM/CommandRuntime，不嵌入动作库，
@@ -74,6 +76,9 @@ GuiNotificationCenter: operational message -> history/log/status/modal
   已收敛为面板顶部 icon-only 工具栏：普通编辑命令使用 32 px 命中区，停止任务、
   快速停止和设备急停保持 44 px 命中区与既有语义色，并始终常驻可见。该视图不再
   包含任务组合 Tab 或第二套暂停/停止控件。
+- 主流程、循环体和并行分支的“+”共用 `NodeInsertionMenu`。第一步只选节点类型；
+  第二步按需打开 `ActionPickerDialog` 选择已有动作，或用 `BlockCountDialog` 设置循环次数或并行分支数。
+  确认后按原 `InsertionTarget` 提交一次可撤销的插入。取消或画布插入点已失效时不写入。
 - `DeviceHealthView` 负责设备状态灯，只接收 `DeviceViewState`；`DevicePoseView`
   负责机械臂位姿、外部定位、刷新和复制意图。两者作为独立详情页在状态栏浮层中
   按需显示。

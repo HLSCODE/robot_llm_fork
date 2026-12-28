@@ -92,9 +92,12 @@ class TianjiRobotDriver:
         if subscription_interval_seconds <= 0:
             raise ValueError("Tianji subscription interval must be positive")
 
-        self._lock = RLock()
+        # Blocking SDK calls own one arm. Session-wide operations always
+        # acquire A before B. Stop requests must never wait for a motion lock.
+        self._arm_locks = {"A": RLock(), "B": RLock()}
+        self._stop_lock = RLock()
         self._closed = False
-        self._stop_epoch = 0
+        self._stop_epoch = {"A": 0, "B": 0}
         self._joint_limits = tuple(tuple(pair) for pair in joint_limits_rad)
         if len(self._joint_limits) != 7 or any(
             len(pair) != 2
@@ -133,30 +136,38 @@ class TianjiRobotDriver:
     def confirm_standstill(self) -> bool:
         # SDK 0.2 quick_stop sends OnEMG_A/B, even when already stationary.
         # Never wait behind a pending motion to decide whether to issue it.
-        if not self._lock.acquire(blocking=False):
+        left, right = self._arm_locks["A"], self._arm_locks["B"]
+        if not left.acquire(blocking=False):
             return False
         try:
-            self._require_open()
-            return self._runtime.confirm_standstill()
+            if not right.acquire(blocking=False):
+                return False
+            try:
+                self._require_open()
+                return self._runtime.confirm_standstill()
+            finally:
+                right.release()
         finally:
-            self._lock.release()
+            left.release()
 
     def check_rack_feedback(self, arm: str) -> None:
-        with self._lock:
+        arm = _validate_arm(arm)
+        with self._arm_locks[arm]:
             self._require_open()
-            self._runtime.rack_executor(_validate_arm(arm)).check_feedback()
+            self._runtime.rack_executor(arm).check_feedback()
 
     def read_rack_corner(self, arm: str) -> tuple[list[float], tuple[float, ...]]:
-        with self._lock:
+        arm = _validate_arm(arm)
+        with self._arm_locks[arm]:
             self._require_open()
-            return self._runtime.rack_executor(_validate_arm(arm)).read_corner()
+            return self._runtime.rack_executor(arm).read_corner()
 
     def check_rack_calibration(
         self, geometry: FourCornerRackGeometry, calibration: RackJointCalibration,
     ) -> None:
-        with self._lock:
+        arm = {"left": "A", "right": "B"}[geometry.arm]
+        with self._arm_locks[arm]:
             self._require_open()
-            arm = {"left": "A", "right": "B"}[geometry.arm]
             self._runtime.rack_executor(arm).planner.check_calibration(geometry, calibration)
 
     def prepare_rack_motion(
@@ -164,13 +175,14 @@ class TianjiRobotDriver:
         index: int, velocity_percent: int,
         *, stop_requested: Callable[[], bool] | None = None,
     ) -> PreparedRackMotion:
-        with self._lock:
+        arm = {"left": "A", "right": "B"}[geometry.arm]
+        epoch = self._stop_epoch[arm]
+        with self._arm_locks[arm]:
             self._require_open()
-            epoch = self._stop_epoch
-            executor = self._runtime.rack_executor({"left": "A", "right": "B"}[geometry.arm])
+            executor = self._runtime.rack_executor(arm)
 
             def preflight_interrupted() -> bool:
-                return epoch != self._stop_epoch or (stop_requested is not None and stop_requested())
+                return epoch != self._stop_epoch[arm] or (stop_requested is not None and stop_requested())
 
             plan = executor.prepare(
                 geometry, calibration, index, velocity_percent, stop_requested=preflight_interrupted,
@@ -189,11 +201,11 @@ class TianjiRobotDriver:
             steps = {"到孔上方": plan.approach, "下探": (plan.lower,), "抬升": (plan.lift,)}
 
             def interrupted() -> bool:
-                return epoch != self._stop_epoch or stop_requested()
+                return epoch != self._stop_epoch[arm] or stop_requested()
 
             for step in steps[stage]:
                 checkpoint()
-                with self._lock:
+                with self._arm_locks[arm]:
                     self._require_open()
                     if interrupted():
                         raise RuntimeError("停止或取消后试管架预检轨迹已失效")
@@ -220,18 +232,18 @@ class TianjiRobotDriver:
             or not math.isfinite(cartesian_tolerance) or cartesian_tolerance <= 0
         ):
             raise ValueError("Cartesian tolerance requires linear motion and a positive finite value")
-        epoch = self._stop_epoch
-        with self._lock:
+        epoch = self._stop_epoch[sdk_arm]
+        with self._arm_locks[sdk_arm]:
             self._require_open()
+            if epoch != self._stop_epoch[sdk_arm]:
+                raise RuntimeError("停止后已取消排队的运动指令")
             if linear:
-                if epoch != self._stop_epoch:
-                    raise RuntimeError("停止后已取消排队的 MoveL 指令")
                 tolerance_options = (
                     {"tolerance": cartesian_tolerance} if cartesian_tolerance is not None else {}
                 )
                 self._runtime.move_linear(
                     sdk_arm, target, velocity_percent=velocity_percent, blocking=blocking,
-                    stop_requested=lambda: epoch != self._stop_epoch,
+                    stop_requested=lambda: epoch != self._stop_epoch[sdk_arm],
                     **tolerance_options,
                 )
             else:
@@ -254,10 +266,14 @@ class TianjiRobotDriver:
         for index, (value, limits) in enumerate(zip(target, self._joint_limits, strict=True)):
             if not limits[0] <= math.radians(value) <= limits[1]:
                 raise ValueError(f"Tianji joint {index + 1} target exceeds configured limits")
-        with self._lock:
+        arm = _validate_arm(arm)
+        epoch = self._stop_epoch[arm]
+        with self._arm_locks[arm]:
             self._require_open()
+            if epoch != self._stop_epoch[arm]:
+                raise RuntimeError("停止后已取消排队的关节运动指令")
             self._runtime.move_joints(
-                _validate_arm(arm),
+                arm,
                 target,
                 velocity_percent=velocity_percent,
                 blocking=blocking,
@@ -265,9 +281,11 @@ class TianjiRobotDriver:
 
     def quick_stop(self, arm: str) -> None:
         # Stops must remain callable while a blocking motion owns the command lock.
-        self._require_open()
-        self._stop_epoch += 1
-        self._runtime.quick_stop(_validate_arm(arm))
+        arm = _validate_arm(arm)
+        with self._stop_lock:
+            self._require_open()
+            self._stop_epoch[arm] += 1
+            self._runtime.quick_stop(arm)
 
     def move_joint_increment(
         self,
@@ -278,7 +296,7 @@ class TianjiRobotDriver:
         blocking: bool,
     ) -> None:
         delta = _numeric_values(delta_deg, 7, "joint increment")
-        with self._lock:
+        with self._arm_locks[_validate_arm(arm)]:
             current = _numeric_values(self.read_state(arm)["joints"], 7, "joints")
             self.move_to_joints(
                 arm,
@@ -298,33 +316,37 @@ class TianjiRobotDriver:
         delta = _numeric_values(delta_pose, 6, "pose increment")
         if not 1 <= velocity_percent <= 100:
             raise ValueError("velocity_percent must be in range 1..100")
-        with self._lock:
+        arm = _validate_arm(arm)
+        with self._arm_locks[arm]:
             self._require_open()
             self._runtime.move_linear_step(
-                _validate_arm(arm),
+                arm,
                 delta,
                 velocity_percent=velocity_percent,
                 blocking=blocking,
             )
 
     def emergency_stop(self) -> None:
-        self._require_open()
-        self._stop_epoch += 1
-        self._runtime.emergency_stop()
+        with self._stop_lock:
+            self._require_open()
+            for arm in self._arm_locks:
+                self._stop_epoch[arm] += 1
+            self._runtime.emergency_stop()
 
     def set_drag_mode(self, arm: str, *, enabled: bool) -> None:
-        with self._lock:
+        arm = _validate_arm(arm)
+        with self._arm_locks[arm]:
             self._require_open()
-            self._runtime.set_drag_mode(_validate_arm(arm), enabled=enabled)
+            self._runtime.set_drag_mode(arm, enabled=enabled)
 
     def start_recording(self) -> None:
-        with self._lock:
+        with self._arm_locks["A"], self._arm_locks["B"]:
             self._require_open()
             if not self._runtime.collect_data():
                 raise RuntimeError("Tianji recording not started; already active or rejected")
 
     def save_recording(self, directory: str | Path) -> None:
-        with self._lock:
+        with self._arm_locks["A"], self._arm_locks["B"]:
             self._require_open()
             if not self._runtime.save_recording(str(Path(directory).expanduser().resolve())):
                 raise RuntimeError("Tianji recording was not saved")
@@ -333,16 +355,20 @@ class TianjiRobotDriver:
         target = Path(path).expanduser().resolve()
         if target.suffix.lower() != ".fmv" or not target.is_file():
             raise ValueError("Tianji playback requires an existing .fmv file")
-        with self._lock:
+        arm = _validate_arm(arm)
+        epoch = self._stop_epoch[arm]
+        with self._arm_locks[arm]:
             self._require_open()
-            result = self._runtime.run_trajectory(_validate_arm(arm), str(target), blocking=blocking)
+            if epoch != self._stop_epoch[arm]:
+                raise RuntimeError("停止后已取消排队的轨迹指令")
+            result = self._runtime.run_trajectory(arm, str(target), blocking=blocking)
             if type(result) is not int or result not in (0, 1):
                 raise RuntimeError(f"Tianji SDK returned an unknown playback result: {result!r}")
             return result
 
     def read_state(self, arm: str) -> dict[str, object]:
         sdk_arm = _validate_arm(arm)
-        with self._lock:
+        with self._arm_locks[sdk_arm]:
             self._require_open()
             payload = self._runtime.read_state(sdk_arm)
         return {
@@ -353,7 +379,7 @@ class TianjiRobotDriver:
         }
 
     def close(self) -> None:
-        with self._lock:
+        with self._arm_locks["A"], self._arm_locks["B"], self._stop_lock:
             if self._closed:
                 return
             self._runtime.close()
@@ -524,22 +550,24 @@ class _OfficialTianjiSdkRuntime:
     def move_joint_pose(
         self, arm: str, pose: Sequence[float], *, velocity_percent: int, blocking: bool
     ) -> None:
-        self._client.movej_p(
+        result = self._client.movej_p(
             self._arm_type[arm], self._pose_factory(pose),
             vel=velocity_percent, is_block=blocking,
             tolerance=self._movej_p_tolerance,
         )
+        _check_joint_result(arm, result)
 
     def move_joints(
         self, arm: str, joints: Sequence[float], *, velocity_percent: int, blocking: bool
     ) -> None:
-        self._client.movej(
+        result = self._client.movej(
             self._arm_type[arm],
             joints_deg=joints,
             vel=velocity_percent,
             is_block=blocking,
             tolerance=self._movej_tolerance,
         )
+        _check_joint_result(arm, result)
 
     def move_linear_step(
         self, arm: str, pose: Sequence[float], *, velocity_percent: int, blocking: bool
@@ -580,6 +608,13 @@ class _OfficialTianjiSdkRuntime:
 
     def close(self) -> None:
         self._client.close()
+
+
+def _check_joint_result(arm: str, result: object) -> None:
+    if type(result) is not int or result not in (0, 1):
+        raise RuntimeError(f"天机 {arm} MoveJ 返回值无效（{result!r}）")
+    if result == 1:
+        raise RuntimeError(f"天机 {arm} MoveJ 被末端按钮中断")
 
 
 def _validate_arm(arm: str) -> str:

@@ -6,7 +6,7 @@
 
 - 单进程应用宿主：GUI 为主应用，WebSocket 作为可关闭的附加服务随 GUI 启停。
 - 动作编排：支持动作库管理、拖拽/接口式序列编排、任务保存与加载。
-- 执行控制：支持从头或指定顶层节点执行、暂停、恢复、停止，以及逐步骤状态和日志事件。详见[指定节点执行](docs/workflow-execution-start.md)。
+- 执行控制：支持[并行子流程与双臂执行](docs/workflow-parallel.md)、[指定节点执行](docs/workflow-execution-start.md)、暂停、恢复、停止，以及逐步骤状态和日志事件。
 - AI 规划：可通过自然语言匹配技能，生成可确认执行的动作序列。
 - 视觉能力：支持 RealSense / OpenCV 摄像头、YOLO + SAM 目标检测分割、相机帧订阅。
 - 硬件控制：覆盖 RM 机械臂、底盘移动、Modbus 升降平台、PWM 颈部舵机、快换手、继电器和 ADP 吸液枪。
@@ -178,9 +178,13 @@ uv run robot-llm --disable-websocket
 
 ## 应用宿主
 
-GUI、WebSocket 以及后续 HTTP 服务共用同一套 `ApplicationServices`、
-`ExecutionManager` 和 `DeviceRuntime`。WebSocket 在受管理的后台 asyncio
+GUI、TCP、WebSocket 以及后续 HTTP 服务共用同一套 `ApplicationServices`、
+`ExecutionManager` 和 `DeviceRuntime`。网络服务在受管理的后台 asyncio
 线程中运行，不会在 Qt 主线程执行网络等待。
+
+远程已保存任务默认串行。在 `config/fragments/server.toml` 的 `[server]` 下设置
+`max_concurrent_tasks = 2` 可让两个资源互不冲突的任务独立执行，分别按 `run_id` 控制和取回结果。
+详见[并发调用多个独立任务](docs/tcp-client-integration.md#并发调用多个独立任务)。
 
 动作库、任务库和当前编排序列由共享的 `CompositionService` 管理。GUI 与
 WebSocket 的修改通过 revision 事件互相同步，JSON 文件使用原子替换写入。

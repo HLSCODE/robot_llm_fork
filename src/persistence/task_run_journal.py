@@ -110,6 +110,17 @@ class TaskRunJournal:
                     ),
                 )
 
+    def discard_unstarted(self, principal: str, request_id: str, provisional: str) -> None:
+        """Roll back only this reservation, never a receipt assigned to a worker."""
+        with self._lock:
+            self._initialize()
+            with self._connect() as db:
+                db.execute(
+                    "DELETE FROM runs WHERE principal=? AND request_id=? "
+                    "AND run_id=? AND status='accepted'",
+                    (principal, request_id, provisional),
+                )
+
     def update(
         self,
         principal: str,

@@ -8,6 +8,7 @@ from PySide6.QtCore import QSize, Qt
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QDialog,
+    QDialogButtonBox,
     QHBoxLayout,
     QLabel,
     QListWidget,
@@ -44,7 +45,7 @@ def _create_list_item(
 
 
 class ActionPickerDialog(AppDialog):
-    """Select one action through a stable category/action master-detail view."""
+    """Choose an existing action from the library, grouped by action type."""
 
     def __init__(
         self,
@@ -62,8 +63,8 @@ class ActionPickerDialog(AppDialog):
             if actions
         }
 
-        root_layout = self.content_layout
-        root_layout.addWidget(QLabel("先选择动作类型，再选择要插入的动作"))
+        hint = "先选择动作类型，再选择要插入的动作" if self._actions_by_type else "动作库为空，请先新建基础动作"
+        self.content_layout.addWidget(QLabel(hint))
 
         lists_layout = QHBoxLayout()
         lists_layout.setSpacing(12)
@@ -81,20 +82,20 @@ class ActionPickerDialog(AppDialog):
             )
         lists_layout.addWidget(self.category_list, stretch=1)
         lists_layout.addWidget(self.action_list, stretch=2)
-        root_layout.addLayout(lists_layout, stretch=1)
+        self.content_layout.addLayout(lists_layout, stretch=1)
 
-        self.buttons = create_dialog_button_box(self.content)
+        self.buttons = create_dialog_button_box(self.content, accept_text="插入动作")
         self.buttons.accepted.connect(self._accept_selection)
         self.buttons.rejected.connect(self.reject)
-        root_layout.addWidget(self.buttons)
+        self.content_layout.addWidget(self.buttons)
+        self.action_list.currentRowChanged.connect(self._update_accept_button)
 
         self.category_list.currentItemChanged.connect(
             self._render_current_category
         )
-        self.action_list.itemDoubleClicked.connect(
-            lambda _item: self._accept_selection()
-        )
+        self.action_list.itemDoubleClicked.connect(self._accept_selection)
         self._render_categories()
+        self._update_accept_button()
 
     @property
     def selected_action(self) -> ActionDefinition | None:
@@ -103,6 +104,10 @@ class ActionPickerDialog(AppDialog):
             return None
         action = item.data(Qt.ItemDataRole.UserRole)
         return action if isinstance(action, ActionDefinition) else None
+
+    def _update_accept_button(self) -> None:
+        button = self.buttons.button(QDialogButtonBox.StandardButton.Ok)
+        button.setEnabled(self.selected_action is not None)
 
     @classmethod
     def choose(
@@ -113,9 +118,12 @@ class ActionPickerDialog(AppDialog):
         parent: QWidget | None = None,
     ) -> ActionDefinition | None:
         dialog = cls(actions_by_type, title=title, parent=parent)
-        if dialog.exec() != QDialog.DialogCode.Accepted:
-            return None
-        return dialog.selected_action
+        try:
+            if dialog.exec() != QDialog.DialogCode.Accepted:
+                return None
+            return dialog.selected_action
+        finally:
+            dialog.deleteLater()
 
     def _render_categories(self) -> None:
         for action_type, label in ACTION_TYPE_LABELS.items():
@@ -152,5 +160,5 @@ class ActionPickerDialog(AppDialog):
             self.action_list.setCurrentRow(0)
 
     def _accept_selection(self) -> None:
-        if self.selected_action is not None:
+        if self.buttons.button(QDialogButtonBox.StandardButton.Ok).isEnabled():
             self.accept()

@@ -237,8 +237,8 @@ class WorkflowCompiler:
                 branch.body,
                 f"{path}.branch.{branch.branch_id}",
             )
-            branches.append(ExecutionBranch(branch.branch_id, body))
-            persisted_branches.append(ParallelBranch(branch.branch_id, list(entries)))
+            branches.append(ExecutionBranch(branch.branch_id, body, branch.name))
+            persisted_branches.append(ParallelBranch(branch.branch_id, list(entries), branch.name))
         return (
             ExecutionParallel(
                 node.node_id,

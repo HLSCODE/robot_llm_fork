@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from collections.abc import Mapping
 from contextlib import ExitStack
 import sqlite3
 
@@ -47,10 +48,25 @@ class RackHandler:
         self.racks = racks
         self.current: Reservation | None = None
         self._lease = ExitStack()
+        self._plan_arms: Mapping[str, str] | None = None
+        self._plan_lease = ExitStack()
+
+    def begin_parallel_run(self, arms: Mapping[str, str]) -> None:
+        if not self.racks:
+            raise ValueError("缺少试管架配置")
+        self._plan_lease.enter_context(self.racks.transfer_lease(frozenset(arms)))
+        self._plan_arms = arms
+
+    def branch(self) -> RackHandler:
+        child = RackHandler(self.runtime, self.racks, self.motion.velocity_percent)
+        child._plan_arms = self._plan_arms
+        return child
 
     def end_run(self) -> None:
         self.current = None
         self._lease.close()
+        self._plan_lease.close()
+        self._plan_arms = None
 
     def __call__(
         self, parameters: ActionParameters, context: ActionExecutionContext
@@ -72,6 +88,8 @@ class RackHandler:
                 if self.current is not None:
                     raise ValueError("上一个孔位尚未完成")
                 geometry, calibration = self.racks.station(name)
+                if self._plan_arms is not None and self._plan_arms.get(name) != geometry.arm:
+                    raise ValueError(f"试管架 {name} 机械臂绑定已变更，请重新执行预检")
                 if not self.racks.simulation:
                     # A reservation must not initialize the controller or change servo mode.
                     capabilities = self.runtime.snapshot(ROBOT_SYSTEM).capabilities
@@ -91,7 +109,8 @@ class RackHandler:
                             )
                             if calibration is not None and isinstance(ready, RackCalibration):
                                 ready.check_rack_calibration(geometry, calibration)
-                self._lease.enter_context(self.racks.inventory_lease())
+                if self._plan_arms is None:
+                    self._lease.enter_context(self.racks.inventory_lease())
                 index, token = self.racks.reserve(
                     name,
                     geometry,
@@ -115,7 +134,8 @@ class RackHandler:
                     raise ValueError("孔位步骤不匹配：请从预留开始，依次接近、下探、抬升、完成")
                 if stage == "完成":
                     self.racks.finish(name, selected.index, selected.token, placing)
-                    self.end_run()
+                    self.current = None
+                    self._lease.close()
                 else:
                     robot = self.runtime.require(ROBOT_SYSTEM, ArmMotion)
                     override = arm_speed_override(parameters)

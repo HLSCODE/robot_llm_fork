@@ -30,11 +30,23 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 _ID = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 _ACTIVE = {"accepted", "running", "paused", "cancelling"}
+_RUN_STATES = {
+    ExecutionEventType.ACCEPTED: "accepted",
+    ExecutionEventType.STARTED: "running",
+    ExecutionEventType.PAUSED: "paused",
+    ExecutionEventType.RESUMED: "running",
+    ExecutionEventType.CANCELLING: "cancelling",
+    ExecutionEventType.SUCCEEDED: "succeeded",
+    ExecutionEventType.FAILED: "failed",
+    ExecutionEventType.CANCELLED: "cancelled",
+}
+_PROGRESS_EVENTS = {ExecutionEventType.STEP_STARTED, ExecutionEventType.STEP_COMPLETED}
 
 
 class TaskRunJournalPort(Protocol):
     def find_request(self, principal: str, request_id: str) -> dict[str, Any] | None: ...
     def find_run(self, principal: str, run_id: str) -> dict[str, Any] | None: ...
+    def discard_unstarted(self, principal: str, request_id: str, provisional: str) -> None: ...
     def reserve(
         self,
         principal: str,
@@ -234,7 +246,7 @@ class SavedTaskService:
                 raise TaskServiceError("invalid_request", str(error)) from error
             except (OSError, sqlite3.Error) as error:
                 raise TaskServiceError("not_ready", "无法读取工位标定或库存") from error
-            readiness = self._preflight.check(workflow)
+            readiness = self._preflight.check(workflow, saved_task=True)
             if not readiness.ready:
                 codes = {issue.code.value for issue in readiness.issues}
                 code = "not_ready"
@@ -252,15 +264,21 @@ class SavedTaskService:
                 raise TaskServiceError("history_full", str(error)) from error
 
             def on_event(event: ExecutionEvent) -> None:
-                with self._lock:
-                    self._record_event(context, event)
+                if event.event_type in _RUN_STATES or event.event_type in _PROGRESS_EVENTS:
+                    with self._lock:
+                        self._record_event(context, event)
                 if listener is not None:
                     listener(event)
 
             try:
                 handle = self._execution.start(
-                    workflow.plan, origin=context.origin, listener=on_event
+                    workflow.plan, origin=context.origin, listener=on_event, saved_task=True
                 )
+            except (ExecutionAlreadyRunningError, ResourceBusyError) as error:
+                # A controller/manual lease can win between preflight and admission.
+                # Never spend a retry key on a task that was not admitted.
+                self._journal.discard_unstarted(context.principal, context.request_id, provisional)
+                raise TaskServiceError("busy", str(error)) from error
             except Exception as error:
                 # Keep the receipt: an ambiguous worker-start failure must not replay.
                 self._journal.update(
@@ -269,8 +287,6 @@ class SavedTaskService:
                     "failed",
                     {"code": "submission_failed", "message": str(error)},
                 )
-                if isinstance(error, (ExecutionAlreadyRunningError, ResourceBusyError)):
-                    raise TaskServiceError("busy", str(error)) from error
                 raise
             self._handles[handle.run_id] = handle
             logger.info(
@@ -290,38 +306,24 @@ class SavedTaskService:
             }
 
     def _record_event(self, context: TaskRequestContext, event: ExecutionEvent) -> None:
-        states = {
-            ExecutionEventType.ACCEPTED: "accepted",
-            ExecutionEventType.STARTED: "running",
-            ExecutionEventType.PAUSED: "paused",
-            ExecutionEventType.RESUMED: "running",
-            ExecutionEventType.CANCELLING: "cancelling",
-            ExecutionEventType.SUCCEEDED: "succeeded",
-            ExecutionEventType.FAILED: "failed",
-            ExecutionEventType.CANCELLED: "cancelled",
-        }
-        status = states.get(event.event_type)
-        if status is None:
-            if event.event_type in {
-                ExecutionEventType.STEP_STARTED,
-                ExecutionEventType.STEP_COMPLETED,
-            }:
-                definition = getattr(event.item, "definition", None)
-                self._journal.update(
-                    context.principal,
-                    context.request_id,
-                    "running",
-                    {
-                        "progress": {
-                            "step_index": event.index,
-                            "step_name": getattr(definition, "name", ""),
-                            "event": event.event_type.value,
-                        },
-                    },
-                    run_id=event.run_id,
-                )
-            return
-        result = {**event.data, "message": event.message}
+        status = _RUN_STATES.get(event.event_type, "running")
+        # A step event can be waiting for the journal lock while a control
+        # request has already paused/cancelled this run. Never regress its receipt.
+        if event.event_type is not ExecutionEventType.ACCEPTED and status in _ACTIVE:
+            handle = self._handles.get(event.run_id)
+            if handle is None or handle.snapshot().state.value != status:
+                return
+        if event.event_type in _PROGRESS_EVENTS:
+            definition = getattr(event.item, "definition", None)
+            result = {
+                "progress": {
+                    "step_index": event.index,
+                    "step_name": getattr(definition, "name", ""),
+                    "event": event.event_type.value,
+                },
+            }
+        else:
+            result = {**event.data, "message": event.message}
         self._journal.update(
             context.principal, context.request_id, status, result, run_id=event.run_id
         )
@@ -329,6 +331,8 @@ class SavedTaskService:
             self._handles.pop(event.run_id, None)
 
     def get_run(self, run_id: str, principal: str) -> dict[str, Any]:
+        if not isinstance(run_id, str) or not run_id.strip():
+            raise TaskServiceError("invalid_request", "缺少 run_id")
         with self._lock:
             row = self._journal.find_run(principal, run_id)
             if row is None:
@@ -336,15 +340,24 @@ class SavedTaskService:
             return row
 
     def cancel_run(self, run_id: str, principal: str) -> dict[str, Any]:
+        return self.control_run(run_id, principal, "cancel")
+
+    def control_run(self, run_id: str, principal: str, operation: str) -> dict[str, Any]:
+        """Address a single owned run, never fall back to another worker."""
         with self._lock:
             result = self.get_run(run_id, principal)
             if result["status"] not in _ACTIVE:
-                return result
+                if operation == "cancel":
+                    return result
+                raise TaskServiceError("run_not_active", "该任务已结束")
             handle = self._handles.get(run_id)
             if handle is None:
-                raise TaskServiceError("run_unknown", "运行状态未知，不能向其他任务发送停止指令")
+                raise TaskServiceError("run_unknown", "运行状态未知，不能向其他任务发送控制指令")
+            handler = {"pause": handle.pause, "resume": handle.resume, "cancel": handle.cancel}.get(operation)
+            if handler is None:
+                raise TaskServiceError("invalid_request", "不支持的任务控制指令")
             try:
-                handle.cancel()
+                handler()
             except ExecutionStateError as error:
-                raise TaskServiceError("run_not_active", "该任务已结束或不再是当前运行") from error
-            return {"run_id": run_id, "status": "cancel_requested"}
+                raise TaskServiceError("invalid_execution_state", str(error)) from error
+            return {"run_id": run_id, "status": f"{operation}_requested"}

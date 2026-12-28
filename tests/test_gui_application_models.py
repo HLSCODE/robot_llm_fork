@@ -189,6 +189,17 @@ class DeviceAndExecutionViewModelTests(unittest.TestCase):
         cancelled = view_model.cancel()
         self.assertEqual(ExecutionState.CANCELLING, cancelled.state)
 
+    def test_pause_button_never_chooses_between_multiple_remote_runs(self) -> None:
+        execution = _FakeExecutionService()
+        execution.active_run_ids = ("left", "right")
+        view_model = ExecutionViewModel(execution)
+        for state in (ExecutionState.RUNNING, ExecutionState.PAUSED):
+            execution.state = state
+            view = view_model.toggle_pause()
+            self.assertFalse(view.can_pause or view.can_resume)
+            self.assertTrue(view.can_cancel)
+            self.assertEqual(state, execution.state)
+
 
 class SchemaActionFormTests(unittest.TestCase):
     def test_rack_field_displays_alias_but_roundtrips_id(self):
@@ -925,9 +936,11 @@ class GuiAuxiliaryStartupResultReceiverTests(unittest.TestCase):
 class _FakeExecutionService:
     def __init__(self) -> None:
         self.state = ExecutionState.IDLE
+        self.active_run_ids: tuple[str, ...] = ()
 
     def snapshot(self):
         return SimpleNamespace(
+            active_run_ids=self.active_run_ids,
             state=self.state,
             active=self.state in {
                 ExecutionState.STARTING,

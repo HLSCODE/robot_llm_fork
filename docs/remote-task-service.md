@@ -30,6 +30,7 @@ TCP、WebSocket（未来可加入 HTTP）共享同一 `ApplicationServices`、�
 [server]
 security_enabled = true
 task_allowlist = []
+max_concurrent_tasks = 1  # 允许两个独立任务并发时设为 2
 
 [server.websocket]
 enabled = true
@@ -72,6 +73,8 @@ port = 8766
 | `rack.init` | `rack`、`occupied`，覆盖已有库存需 `confirmed=true` | 持有控制权、执行空闲且无未完成预留 |
 | `run.status` | `run_id` | 已认证，且同一操作身份 |
 | `run.cancel` | `run_id` | 持有控制权，且同一操作身份 |
+| `execution.pause` / `execution.resume` | 可选 `run_id`，多任务时必填 | 持有控制权；指定 ID 时需同一操作身份 |
+| `safety.emergency_stop` | 无 | 持有控制权；全局停止所有任务 |
 
 先 authenticate，再 control.acquire，再 task.run。任务名称来自 task.list，只支持当前 Robot Profile 已保存的流程；不接受路径、任意动作参数或上传流程。不隐式连接、回零、初始化设备，不修改编辑器画布，不绕过 Profile、参数、依赖和设备预检。忙时立即拒绝，不排队。
 
@@ -89,13 +92,30 @@ port = 8766
 {"version":1,"request_id":"run-001","ok":true,"run_id":"abc123","status":"accepted","duplicate":false,"steps":5,"arguments":{}}
 ```
 
-受理响应先发送；其后在该连接自动推送运行状态变化、当前步骤及最终结果。`run.progress` 的 `result.progress` 包含从 0 开始的 step_index、step_name 和步骤事件。订阅按约 200ms 周期查询回执，可能合并短时间的中间步骤，不是完整事件回放；不阻塞机器人等待网络发送，不推送相机帧或每个采样点。每连接仅保留最近一次 task.run 的自动订阅，其他运行可查询；慢接收/断线不停止机器人。
+受理响应先发送；其后在该连接自动推送运行状态变化、当前步骤及最终结果。`run.progress` 的 `result.progress` 包含从 0 开始的 step_index、step_name 和步骤事件。订阅按约 200ms 周期查询回执，可能合并短时间的中间步骤，不是完整事件回放；不阻塞机器人等待网络发送，不推送相机帧或每个采样点。每连接可同时订阅多个不同的 `run_id`，收到终态后结束对应的订阅；慢接收/断线不停止机器人。
 
 ```json
 {"version":1,"event":"run.finished","run_id":"abc123","status":"succeeded","execution_request_id":"run-001","task":"移液","arguments":{},"created_at":0,"updated_at":0,"result":{"message":""}}
 ```
 
 `run.status` 响应的 `request_id` 对应本次查询，`execution_request_id` 才是原始启动请求，不能混用。最终状态包括 `succeeded`、`failed`、`cancelled`、`unknown`；失败的 result 包含可用的 code、message、operation、device_id、error_category、raw_error_code。原始堆栈只写服务端日志，不通过协议输出。`run.cancel` 是协作式任务取消，不是实体急停，需等到最终取消状态，不能把 `cancel_requested` 当作已经停止。
+
+## 独立任务并发
+
+默认 `[server].max_concurrent_tasks = 1`。设为 `2` 后，同一控制连接可在任务 A 未完成时提交任务 B。两个协议共用上限和控制租约，不需要增加连接或改变认证规则。提交、去重和资源申请受保护，执行阶段各任务有独立的控制、进度、输出和回执。服务端检查全流程资源，冲突或超限返回 `busy`，不会转入等待队列。暂停不释放资源。独立任务之间不联动失败；软件急停作用于全部任务，报告中的 `execution.requested_run_ids` 和 `remaining_run_ids` 可用于核对。
+
+TCP 用法和真机条件见[并发调用多个独立任务](tcp-client-integration.md#并发调用多个独立任务)。WebSocket 2.0 示例（认证并取得控制权后，替换运行 ID）：
+
+```json
+{"api_version":"2.0","request_id":"a","action":"execute_task","name":"左臂任务"}
+{"api_version":"2.0","request_id":"b","action":"execute_task","name":"右臂任务"}
+{"api_version":"2.0","request_id":"q","action":"run_status","run_id":"<A的运行ID>"}
+{"api_version":"2.0","request_id":"p","action":"pause","run_id":"<A的运行ID>"}
+{"api_version":"2.0","request_id":"r","action":"resume","run_id":"<A的运行ID>"}
+{"api_version":"2.0","request_id":"s","action":"stop","run_id":"<B的运行ID>"}
+```
+
+WebSocket 的 `stop` 是协作式取消，`emergency_stop` 是全局操作。多个活动任务时，未指定 ID 的 `pause`、`resume`、`stop` 会被拒绝。`run_status` 仅查同一操作身份的运行，不需要获取控制权。
 
 ## 重试、断线和历史
 
@@ -114,6 +134,7 @@ port = 8766
 ```powershell
 uv run --env-file .env python examples/network/tcp-task-client.py
 uv run --env-file .env python examples/network/tcp-task-client.py --task 移液
+uv run --env-file .env python examples/network/tcp-task-client.py --parallel 等待A 等待B
 uv run --env-file .env python examples/network/tcp-task-client.py --run-id abc123
 ```
 

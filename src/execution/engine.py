@@ -2,22 +2,26 @@
 
 from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextvars import ContextVar, copy_context
 import logging
 import sqlite3
 from typing import Any
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from .outputs import OutputCollector
 from ..domain.outputs import OutputDataError
 
-from ..domain.execution_context import ExecutionContext
+from ..domain.execution_context import ExecutionContext, VisionBranch
+from ..domain.parallel_resources import ParallelResourceValidator
 from ..domain.robot_profile import normalize_robot_profile_id
 from ..domain.models import (
+    ActionDefinition,
     ActionType,
     SequenceItem,
     SequenceItemStatus,
 )
 from ..domain.execution_plan import (
     ExecutionAction,
+    ExecutionBranch,
     ExecutionLoop,
     ExecutionNode,
     ExecutionParallel,
@@ -27,7 +31,8 @@ from ..domain.execution_plan import (
     ExecutionSubworkflow,
     iter_execution_steps,
 )
-from ..devices import DeviceNotRegisteredError, DeviceRuntime
+from ..devices import DeviceCapability, DeviceNotRegisteredError, DeviceRuntime
+from ..devices.runtime.ids import ROBOT_SYSTEM
 from ..configuration.settings import (
     CameraRole,
     DeviceSettings,
@@ -84,14 +89,45 @@ from .handlers import (
 )
 from .handlers.vision import CameraRuntimeControl, MeniscusActionHandler
 from .handlers.rack import RackHandler
+from .parallel_transfers import check_parallel_transfers
 from ..persistence.hole_inventory import ShakerInventory
 from ..persistence.tube_racks import TubeRacks
 from ..persistence.user_frames import UserFrames
-from .manager import EngineCallbacks
+from .manager import EngineCallbacks, PreparedTask
 from .models import EngineResult, ParallelResourceConflictError
 from ..vision.service import VisionService
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True, slots=True)
+class _Transfers:
+    rack: RackHandler
+    centrifuge: CentrifugeHandler
+    shaker: ShakerHandler
+
+    def branch(self) -> "_Transfers":
+        return _Transfers(self.rack.branch(), self.centrifuge.branch(), self.shaker.branch())
+
+    def close(self) -> None:
+        self.rack.end_run()
+        self.centrifuge.end_run()
+        self.shaker.end_run()
+
+    def unfinished(self) -> str:
+        if self.rack.current is not None:
+            return "试管架"
+        if self.centrifuge.current is not None:
+            return "离心机"
+        if self.shaker.current is not None:
+            return "振荡仪"
+        return ""
+
+
+@dataclass(frozen=True, slots=True)
+class _RunContext:
+    callbacks: EngineCallbacks
+    outputs: OutputCollector
 
 
 class ActionEngine:
@@ -135,12 +171,16 @@ class ActionEngine:
             inventory=shaker_inventory,
         )
         self._user_frames = user_frames
+        self._transfers = ContextVar(
+            "transfers",
+            default=_Transfers(self._rack_handler, self._centrifuge_handler, self._shaker_handler),
+        )
         self.execution_context = execution_context
         self._vision_service = vision_service
         self._camera_runtime = camera_runtime
         self._robot_profile_id = normalize_robot_profile_id(robot_profile_id)
-        self._callbacks: EngineCallbacks | None = None
-        self._outputs = OutputCollector()
+        # Branch workers inherit their own run's callbacks and output collector via copy_context.
+        self._run_context: ContextVar[_RunContext] = ContextVar("action_engine_run")
         self._default_action_timeout_seconds = execution_settings.execution_action_timeout_seconds
         if self._default_action_timeout_seconds <= 0:
             raise ValueError("EXECUTION_ACTION_TIMEOUT_SECONDS must be positive")
@@ -178,7 +218,7 @@ class ActionEngine:
                 self._device_runtime,
                 self._motion_handler_options,
             ),
-            self._rack_handler,
+            lambda params, context: self._transfers.get().rack(params, context),
         )
         validate_control_policy_routes(
             "move targets",
@@ -267,7 +307,7 @@ class ActionEngine:
         )
         registry.register(
             ActionType.CENTRIFUGE_TRANSFER,
-            self._centrifuge_handler,
+            lambda params, context: self._transfers.get().centrifuge(params, context),
             lambda parameters: self._tool_policy(
                 ActionType.CENTRIFUGE_TRANSFER,
                 parameters,
@@ -276,7 +316,7 @@ class ActionEngine:
         )
         registry.register(
             ActionType.SHAKER_TRANSFER,
-            self._shaker_handler,
+            lambda params, context: self._transfers.get().shaker(params, context),
             lambda parameters: self._tool_policy(
                 ActionType.SHAKER_TRANSFER,
                 parameters,
@@ -305,21 +345,73 @@ class ActionEngine:
             camera_name=str(parameters.get("camera_name", "")),
         ).name
 
+    def prepare_task(self, plan: ExecutionPlan) -> PreparedTask:
+        """Bind physical and logical claims to the very plan the worker will run."""
+        self._require_plan_profile(plan)
+        devices, arms, claims = self._resolve_resources(plan, include_root=True)
+        if arms is not None:
+            arms = {name: arm for name, arm in arms.items() if f"rack:{name}" in claims}
+        shared = frozenset(
+            key for key in devices
+            if key == ROBOT_SYSTEM and key not in claims and claims.intersection({"arm:left", "arm:right"})
+        )
+
+        def execute(
+            bound_plan: ExecutionPlan, control: ExecutionControl, callbacks: EngineCallbacks,
+        ) -> EngineResult:
+            # Never clear another run's localization or reuse its transfer state.
+            with self.execution_context.use_branch(VisionBranch({})):
+                return self._execute_run(bound_plan, control, callbacks, arms)
+
+        return PreparedTask(devices, claims, shared, execute)
+
     def run(
         self,
         plan: ExecutionPlan,
         control: ExecutionControl,
         callbacks: EngineCallbacks,
     ) -> EngineResult:
-        """Execute one structured plan in the manager-owned worker."""
+        """Exclusive entry point, also used by direct engine callers."""
         self._require_plan_profile(plan)
-        self._callbacks = callbacks
         self.execution_context.clear()
-        self._outputs = OutputCollector()
-        identities = {identity.path: identity for identity, _item in iter_execution_steps(plan)}
-        try:
+        arms = None
+        if any(identity.branch_id for identity, _ in iter_execution_steps(plan)):
             try:
-                self._shaker_handler.begin_run(plan)
+                _, arms, _ = self._resolve_resources(plan)
+            except (ValueError, RuntimeError, OSError, sqlite3.Error) as exc:
+                return self._parallel_preflight_failure(exc)
+        return self._execute_run(plan, control, callbacks, arms)
+
+    @staticmethod
+    def _parallel_preflight_failure(error: Exception) -> EngineResult:
+        return EngineResult(
+            success=False,
+            error=f"并行执行预检失败：{error}",
+            error_operation="execution.parallel.preflight",
+            error_code="operation_rejected",
+            outputs_complete=False,
+        )
+
+    def _execute_run(
+        self,
+        plan: ExecutionPlan,
+        control: ExecutionControl,
+        callbacks: EngineCallbacks,
+        arms: Mapping[str, str] | None,
+    ) -> EngineResult:
+        identities = {identity.path: identity for identity, _item in iter_execution_steps(plan)}
+        state = _RunContext(callbacks, OutputCollector())
+        transfers = self._transfers.get().branch()
+        run_token = self._run_context.set(state)
+        transfer_token = self._transfers.set(transfers)
+        try:
+            if arms is not None:
+                try:
+                    transfers.rack.begin_parallel_run(arms)
+                except (ValueError, RuntimeError, OSError, sqlite3.Error) as exc:
+                    return self._parallel_preflight_failure(exc)
+            try:
+                transfers.shaker.begin_run(plan)
             except (ValueError, OSError, sqlite3.Error) as exc:
                 return EngineResult(
                     success=False,
@@ -334,14 +426,14 @@ class ActionEngine:
                 identities,
                 path="root",
             )
-            if result.success and self._rack_handler.current is not None:
+            if result.success and transfers.rack.current is not None:
                 result = EngineResult(
                     success=False,
                     error="试管架孔位未完成，请核对现场库存",
                     error_operation="rack.step",
                     error_code="operation_rejected",
                 )
-            if result.success and self._shaker_handler.current is not None:
+            if result.success and transfers.shaker.current is not None:
                 result = EngineResult(
                     success=False,
                     error="振荡仪取放未完成，请核对现场库存",
@@ -349,13 +441,12 @@ class ActionEngine:
                     error_code="operation_rejected",
                 )
             return replace(
-                result, outputs=self._outputs.snapshot(), outputs_complete=result.success
+                result, outputs=state.outputs.snapshot(), outputs_complete=result.success
             )
         finally:
-            self._rack_handler.end_run()
-            self._centrifuge_handler.end_run()
-            self._shaker_handler.end_run()
-            self._callbacks = None
+            self._transfers.reset(transfer_token)
+            self._run_context.reset(run_token)
+            transfers.close()
 
     def required_resources(
         self,
@@ -363,7 +454,44 @@ class ActionEngine:
     ) -> tuple[str, ...]:
         """Resolve leases and reject conflicting parallel branches."""
         self._require_plan_profile(plan)
-        return self._node_resources(plan.root)
+        return self._resolve_resources(plan)[0]
+
+    def _resolve_resources(
+        self, plan: ExecutionPlan, *, include_root: bool = False,
+    ) -> tuple[tuple[str, ...], Mapping[str, str] | None, frozenset[str]]:
+        physical: dict[str, None] = {}
+        arms: Mapping[str, str] | None = None
+        independent = ROBOT_SYSTEM in self._device_runtime.find_by_capability(
+            DeviceCapability.PARALLEL_ARM_MOTION
+        )
+
+        def resolve(action: ActionDefinition) -> tuple[str, ...]:
+            policy = self._handler_registry.control_policy(action.type, action.parameters)
+            physical.update(dict.fromkeys(policy.device_ids))
+            # Only the logical claim splits. Hardware readiness and stop
+            # targets always address the full controller.
+            if independent:
+                return tuple(key for key in policy.device_ids if key != ROBOT_SYSTEM)
+            return policy.device_ids
+
+        def read_arms() -> Mapping[str, str]:
+            nonlocal arms
+            racks = self._rack_handler.racks
+            arms = racks.station_arms() if racks is not None else {}
+            return arms
+
+        conflicts, claims = ParallelResourceValidator(
+            rack_arms_reader=read_arms,
+            require_rack_arm=True,
+            extra_claims=resolve,
+        ).analyze(plan.root, include_root=include_root)
+        if conflicts:
+            first = conflicts[0]
+            raise ParallelResourceConflictError(
+                first.parallel_id, first.resource_id, first.branch_ids, first.message
+            )
+        check_parallel_transfers(plan)
+        return tuple(physical), arms, claims
 
     def _require_plan_profile(self, plan: ExecutionPlan) -> None:
         for _identity, item in iter_execution_steps(plan):
@@ -444,7 +572,7 @@ class ActionEngine:
             result = self._execute_action(item, control, policy)
             if result.successful:
                 try:
-                    self._outputs.add(item.output, result.outputs, identity)
+                    self._run_context.get().outputs.add(item.output, result.outputs, identity)
                 except ValueError as error:
                     failure = ActionHandlerResult.failed(ActionResultCode.INVALID_OUTPUT, str(error), operation="action.output")
                     item.status = SequenceItemStatus.FAILED
@@ -479,8 +607,39 @@ class ActionEngine:
         *,
         path: str,
     ) -> EngineResult:
-        branch_controls = {branch.branch_id: control.child() for branch in node.branches}
+        # Signal siblings from the failing worker, without waiting for the
+        # coordinator to finish dispatching or publishing branch events.
+        group = control.child()
+        vision = {branch.branch_id: self.execution_context.fork() for branch in node.branches}
+        parent_transfers = self._transfers.get()
         results: dict[str, EngineResult] = {}
+
+        def run_branch(branch: ExecutionBranch) -> EngineResult:
+            transfers = parent_transfers.branch()
+            token = self._transfers.set(transfers)
+            try:
+                with self.execution_context.use_branch(vision[branch.branch_id]):
+                    result = self._execute_sequence(
+                        branch.body, group, identities,
+                        path=f"{path}/branch/{branch.branch_id}",
+                    )
+                    if result.success and (pending := transfers.unfinished()):
+                        result = EngineResult(
+                            success=False,
+                            error=f"并行分支中的{pending}取放未完成，请核对现场",
+                            error_operation="execution.parallel.branch",
+                            error_code="operation_rejected",
+                        )
+                    if not result.success:
+                        group.cancel()
+                    return result
+            except Exception:
+                group.cancel()
+                raise
+            finally:
+                self._transfers.reset(token)
+                transfers.close()
+
         with ThreadPoolExecutor(
             max_workers=len(node.branches),
             thread_name_prefix=f"ExecutionBranch-{node.parallel_id[:8]}",
@@ -488,19 +647,16 @@ class ActionEngine:
             futures = {}
             for branch in node.branches:
                 self._on_parallel_branch(node.parallel_id, branch.branch_id, "started")
-                future = executor.submit(
-                    self._execute_sequence,
-                    branch.body,
-                    branch_controls[branch.branch_id],
-                    identities,
-                    path=f"{path}/branch/{branch.branch_id}",
-                )
+                # A separate context preserves the run's log correlation on
+                # worker threads without sharing branch-local writes.
+                future = executor.submit(copy_context().run, run_branch, branch)
                 futures[future] = branch.branch_id
             for future in as_completed(futures):
                 branch_id = futures[future]
                 try:
                     result = future.result()
                 except Exception as exc:
+                    group.cancel()
                     result = EngineResult(
                         success=False,
                         error=f"并行分支执行异常: {exc}",
@@ -519,10 +675,6 @@ class ActionEngine:
                     state,
                     result.error,
                 )
-                if not result.success and not result.cancelled:
-                    for other_id, branch_control in branch_controls.items():
-                        if other_id != branch_id:
-                            branch_control.cancel()
         if control.cancel_requested:
             return EngineResult(success=False, cancelled=True)
         failures = [
@@ -530,56 +682,16 @@ class ActionEngine:
             for branch in node.branches
             if not results[branch.branch_id].success and not results[branch.branch_id].cancelled
         ]
-        return failures[0] if failures else EngineResult(success=True)
-
-    def _node_resources(
-        self,
-        node: ExecutionSequence | ExecutionNode,
-    ) -> tuple[str, ...]:
-        if isinstance(node, ExecutionAction):
-            return tuple(
-                dict.fromkeys(
-                    self._handler_registry.control_policy(
-                        node.item.definition.type,
-                        node.item.definition.parameters,
-                    ).device_ids
-                )
-            )
-        if isinstance(node, ExecutionSequence):
-            resources: list[str] = []
-            for child in node.children:
-                for resource_id in self._node_resources(child):
-                    if resource_id not in resources:
-                        resources.append(resource_id)
-            return tuple(resources)
-        if isinstance(node, ExecutionLoop):
-            return self._node_resources(node.body)
-        if isinstance(node, ExecutionSubworkflow):
-            return self._node_resources(node.body)
-        branch_resources = [self._node_resources(branch.body) for branch in node.branches]
-        for left_index, left in enumerate(branch_resources):
-            for right_index in range(left_index + 1, len(branch_resources)):
-                overlap = set(left) & set(branch_resources[right_index])
-                if overlap:
-                    raise ParallelResourceConflictError(
-                        node.parallel_id,
-                        sorted(overlap)[0],
-                        (
-                            node.branches[left_index].branch_id,
-                            node.branches[right_index].branch_id,
-                        ),
-                    )
-        merged_resources: list[str] = []
-        for branch in branch_resources:
-            for resource_id in branch:
-                if resource_id not in merged_resources:
-                    merged_resources.append(resource_id)
-        return tuple(merged_resources)
+        if failures:
+            return failures[0]
+        if any(result.cancelled for result in results.values()):
+            return EngineResult(success=False, cancelled=True)
+        for snapshot in vision.values():
+            self.execution_context.merge(snapshot)
+        return EngineResult(success=True)
 
     def _required_callbacks(self) -> EngineCallbacks:
-        if self._callbacks is None:
-            raise RuntimeError("action engine callbacks are unavailable")
-        return self._callbacks
+        return self._run_context.get().callbacks
 
     def _on_step_started(
         self,

@@ -24,6 +24,7 @@ def device(monkeypatch, tmp_path):
     client = Mock(closed=False, connected=True)
     monkeypatch.setattr(sdk, "RobotClient", lambda config: client)
     client.movel.return_value = 0
+    client.movej_p.return_value = 0
     state = client.get_arm_data.return_value
     state.T_end_ref_world.translation = state.T_end_ref_world.rotation.xyz_euler = (0,) * 3
     state.joints_pos.pos_deg = state.joints_vel.vel_deg_s = (0,) * 7
@@ -97,6 +98,15 @@ def test_next_move_waits_for_three_distinct_stopped_frames(device, arm, index):
     ]
     assert session.read_state_buffer.call_count == 14
     assert clock.monotonic() == pytest.approx(0.12)
+
+
+@pytest.mark.parametrize("result", [1, None, -1, True])
+def test_joint_pose_interruption_or_unknown_status_is_not_success(device, result):
+    robot, client, _, _clock = device
+    client.movej_p.return_value = result
+    expected = "中断" if type(result) is int and result == 1 else "返回值无效"
+    with pytest.raises(RobotOperationError, match=expected):
+        robot.move_to_pose(ArmId.RIGHT, POSE, MotionMode.JOINT)
 
 
 def test_replayed_pair_cannot_confirm_standstill_or_extend_feedback_deadline(device):

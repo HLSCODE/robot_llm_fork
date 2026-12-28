@@ -31,8 +31,8 @@ _FIELDS = {
     "rack.init": {"rack", "occupied", "confirmed"},
     "run.status": {"run_id"},
     "run.cancel": {"run_id"},
-    "execution.pause": set(),
-    "execution.resume": set(),
+    "execution.pause": {"run_id"},
+    "execution.resume": {"run_id"},
     "safety.emergency_stop": set(),
 }
 
@@ -65,7 +65,7 @@ class RobotTcpServer:
                 logger.warning("TCP 非本机监听未启用 TLS：host=%s；通信为明文，请仅在受信任网络使用", settings.tcp_host)
         self._server: asyncio.Server | None = None
         self._connections: dict[asyncio.Task[Any], asyncio.StreamWriter] = {}
-        self._watchers: dict[str, asyncio.Task[None]] = {}
+        self._watchers: dict[str, dict[str, asyncio.Task[None]]] = {}
         self._limiter = WebSocketRequestLimiter(
             max_requests_per_second=settings.tcp_max_requests_per_second,
             max_concurrent_requests=settings.tcp_max_connections,
@@ -152,10 +152,11 @@ class RobotTcpServer:
         except (ConnectionError, TimeoutError, ValueError, asyncio.LimitOverrunError):
             logger.info("TCP connection closed: client_id=%s", client_id)
         finally:
-            watcher = self._watchers.pop(client_id, None)
-            if watcher is not None:
+            watchers = tuple(self._watchers.pop(client_id, {}).values())
+            for watcher in watchers:
                 watcher.cancel()
-                await asyncio.gather(watcher, return_exceptions=True)
+            if watchers:
+                await asyncio.gather(*watchers, return_exceptions=True)
             self._api.access.unregister(client_id)
             self._limiter.unregister(client_id)
             self._connections.pop(task, None)
@@ -206,15 +207,8 @@ class RobotTcpServer:
                 writer, {"version": 1, "request_id": request_id, "ok": True, **response}
             )
             if command == "task.run":
-                previous = self._watchers.pop(client_id, None)
-                if previous is not None:
-                    previous.cancel()
-                    await asyncio.gather(previous, return_exceptions=True)
                 principal = self._api.access.session(client_id).principal or client_id
-                self._watchers[client_id] = asyncio.create_task(
-                    self._watch_run(writer, response["run_id"], principal),
-                    name=f"TCPRun-{client_id}",
-                )
+                self._subscribe(client_id, writer, response["run_id"], principal)
         except (TaskServiceError, ServerAccessError) as error:
             await self._send(
                 writer,
@@ -243,6 +237,28 @@ class RobotTcpServer:
         finally:
             if admission.accepted:
                 self._limiter.release(client_id)
+
+    def _subscribe(
+        self, client_id: str, writer: asyncio.StreamWriter, run_id: str, principal: str,
+    ) -> None:
+        # Each run owns its own stream of updates, including the final frame.
+        # Retrying the same request must not replace or duplicate a live stream.
+        watchers = self._watchers.setdefault(client_id, {})
+        if run_id in watchers:
+            return
+
+        def finished(task: asyncio.Task[None]) -> None:
+            watchers.pop(run_id, None)
+            if not watchers:
+                self._watchers.pop(client_id, None)
+            if not task.cancelled() and (error := task.exception()) is not None:
+                logger.error("TCP subscription failed: run_id=%s", run_id, exc_info=error)
+
+        watcher = asyncio.create_task(
+            self._watch_run(writer, run_id, principal), name=f"TCPRun-{client_id}-{run_id}",
+        )
+        watchers[run_id] = watcher
+        watcher.add_done_callback(finished)
 
     async def _watch_run(self, writer: asyncio.StreamWriter, run_id: str, principal: str) -> None:
         previous = ""

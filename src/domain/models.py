@@ -144,10 +144,12 @@ class ParallelFailurePolicy(str, Enum):
 class ParallelBranch:
     branch_id: str
     items: List['SequenceEntry']
+    name: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
         return {
             "branch_id": self.branch_id,
+            **({"name": self.name} if self.name else {}),
             "items": [item.to_dict() for item in self.items],
         }
 
@@ -155,6 +157,7 @@ class ParallelBranch:
     def from_dict(cls, data: Dict[str, Any]) -> 'ParallelBranch':
         return cls(
             branch_id=str(data["branch_id"]),
+            name=str(data.get("name", "")),
             items=[sequence_entry_from_dict(item) for item in data.get("items", [])],
         )
 

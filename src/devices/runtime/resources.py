@@ -29,33 +29,38 @@ class ResourceLease:
 
 
 class ResourceArbiter:
-    """Grant exclusive, non-blocking leases for hardware resources."""
+    """Grant non-blocking leases. All holders must opt in to sharing a device."""
 
     def __init__(self) -> None:
-        self._owners: dict[str, tuple[str, str]] = {}
+        self._owners: dict[str, dict[str, str]] = {}
+        self._shared: set[str] = set()
         self._lock = RLock()
 
     def acquire(
         self,
         owner_id: str,
         resources: tuple[str, ...] | list[str] | set[str],
+        *,
+        shared: frozenset[str] = frozenset(),
     ) -> ResourceLease:
         normalized = tuple(sorted(set(resources)))
         if not owner_id.strip():
             raise ValueError("owner_id must not be empty")
         if not normalized:
             raise ValueError("at least one resource is required")
+        if not shared.issubset(normalized):
+            raise ValueError("shared resources must belong to this lease")
 
         with self._lock:
             for resource_id in normalized:
                 current = self._owners.get(resource_id)
-                if current is not None:
-                    current_owner, _lease_id = current
-                    raise ResourceBusyError(resource_id, current_owner)
+                if current and not (resource_id in shared and resource_id in self._shared):
+                    raise ResourceBusyError(resource_id, next(iter(current.values())))
 
             lease_id = uuid4().hex
             for resource_id in normalized:
-                self._owners[resource_id] = (owner_id, lease_id)
+                self._owners.setdefault(resource_id, {})[lease_id] = owner_id
+            self._shared.update(shared)
 
         return ResourceLease(
             lease_id=lease_id,
@@ -68,17 +73,20 @@ class ResourceArbiter:
         with self._lock:
             for resource_id in lease.resources:
                 current = self._owners.get(resource_id)
-                if current == (lease.owner_id, lease.lease_id):
-                    del self._owners[resource_id]
+                if current and current.get(lease.lease_id) == lease.owner_id:
+                    del current[lease.lease_id]
+                    if not current:
+                        del self._owners[resource_id]
+                        self._shared.discard(resource_id)
 
     def owner_of(self, resource_id: str) -> str | None:
         with self._lock:
             current = self._owners.get(resource_id)
-            return current[0] if current else None
+            return next(iter(current.values())) if current else None
 
     def snapshot(self) -> dict[str, str]:
         with self._lock:
             return {
-                resource_id: owner_id
-                for resource_id, (owner_id, _lease_id) in self._owners.items()
+                resource_id: next(iter(owners.values()))
+                for resource_id, owners in self._owners.items()
             }

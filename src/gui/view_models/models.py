@@ -48,21 +48,26 @@ class ExecutionViewModel:
     def snapshot(self) -> ExecutionViewState:
         snapshot = self._execution.snapshot()
         state = snapshot.state
+        single_target = len(snapshot.active_run_ids) <= 1
         return ExecutionViewState(
             state=state,
             active=snapshot.active,
-            can_pause=state is ExecutionState.RUNNING,
-            can_resume=state is ExecutionState.PAUSED,
+            can_pause=single_target and state is ExecutionState.RUNNING,
+            can_resume=single_target and state is ExecutionState.PAUSED,
             can_cancel=snapshot.active,
             pause_button_text="继续" if state is ExecutionState.PAUSED else "暂停",
         )
 
     def toggle_pause(self) -> ExecutionViewState:
         state = self.snapshot()
-        if state.can_resume:
-            self._execution.resume()
-        elif state.can_pause:
-            self._execution.pause()
+        try:
+            if state.can_resume:
+                self._execution.resume()
+            elif state.can_pause:
+                self._execution.pause()
+        except ExecutionStateError:
+            # Remote admission or completion can change the target since snapshot().
+            pass
         return self.snapshot()
 
     def cancel(self) -> ExecutionViewState:

@@ -2,14 +2,20 @@ from __future__ import annotations
 
 import unittest
 from typing import ClassVar
+from weakref import ref
 
+from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor, QPalette
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QWidget
 
-from src.domain.models import ActionDefinition, ActionType
+from src.application import WorkflowCompiler
+from src.devices import StopMode
+from src.domain.models import ActionDefinition, ActionType, ParallelBlock, SequenceItem
 from src.gui.icons import ACTION_TYPE_ICONS, IconName, themed_icon
 from src.gui.theme import ThemeController, ThemeMode
 from src.gui.toolbars import icon_foreground
+from src.gui.views.action_tree import ACTION_LIBRARY_CATEGORIES
 from src.gui.views.workflow import (
     ActionLibraryView,
     TaskLibraryView,
@@ -116,6 +122,89 @@ class GuiToolbarTests(unittest.TestCase):
         self.assertEqual([True], edited)
         self.assertEqual([True], deleted)
 
+    def test_toolbar_creation_always_offers_the_library_categories(self) -> None:
+        view = WorkflowEditorView()
+        view.resize(480, 540)
+        view.show()
+        self.addCleanup(view.close)
+        QApplication.processEvents()
+        requested: list[ActionType] = []
+        view.create_action_requested.connect(requested.append)
+        button = view.control_panel.create_action_btn
+        menu = view.create_action_menu
+        self.assertEqual(
+            [title for _, title in ACTION_LIBRARY_CATEGORIES],
+            [action.text() for action in menu.actions()],
+        )
+        QTest.mouseClick(button, Qt.MouseButton.LeftButton)
+        self.assertTrue(menu.isVisible())
+        for stop in (view.control_panel.quick_stop_btn, view.control_panel.emergency_stop_btn):
+            stop_rect = stop.rect().translated(stop.mapToGlobal(stop.rect().topLeft()))
+            self.assertFalse(menu.geometry().intersects(stop_rect))
+        QTest.keyClick(menu, Qt.Key.Key_Escape)
+        self.assertFalse(menu.isVisible())
+        self.assertEqual([], requested)
+        for command in menu.actions():
+            QTest.mouseClick(button, Qt.MouseButton.LeftButton)
+            self.assertTrue(menu.isVisible())
+            QTest.mouseClick(menu, Qt.MouseButton.LeftButton, pos=menu.actionGeometry(command).center())
+            self.assertFalse(menu.isVisible())
+        self.assertEqual([category for category, _ in ACTION_LIBRARY_CATEGORIES], requested)
+        self.assertEqual(0, view.sequence_list.entry_count())
+
+    def test_parallel_button_follows_editable_contiguous_selection(self) -> None:
+        view = WorkflowEditorView()
+        view.resize(640, 700)
+        view.show()
+        self.addCleanup(view.close)
+        canvas = view.sequence_list
+        button = view.control_panel.parallel_btn
+        self.assertFalse(button.isEnabled())
+        wait = ActionDefinition("wait", "等待", ActionType.WAIT, {"wait_seconds": 1.0})
+        canvas.render_entries([SequenceItem(str(i), wait) for i in range(9)])
+        QApplication.processEvents()
+        for rows, enabled in (
+            ((0,), False),
+            ((0, 2), False),
+            (tuple(range(8)), True),
+            (tuple(range(9)), False),
+        ):
+            canvas.set_selected_entry_rows(rows)
+            self.assertEqual(enabled, button.isEnabled(), rows)
+            menu = canvas._create_context_menu()
+            assert menu is not None
+            self.assertEqual(enabled, "创建并行" in [action.text() for action in menu.actions()])
+
+        canvas.set_selected_entry_rows((1, 2))
+        self.assertTrue(button.isEnabled())
+        QTest.mouseClick(button, Qt.MouseButton.LeftButton)
+        self.assertFalse(button.isEnabled())
+        block = canvas.get_entries()[1]
+        self.assertIsInstance(block, ParallelBlock)
+        self.assertEqual(["1", "2"], [branch.items[0].uuid for branch in block.branches])
+        view.control_panel.undo_btn.click()
+        self.assertEqual(9, canvas.entry_count())
+        view.control_panel.redo_btn.click()
+        self.assertEqual(8, canvas.entry_count())
+        canvas.set_selected_entry_rows((0, 1))
+        self.assertTrue(button.isEnabled())
+        document = canvas.document(workflow_id="buttons", name="按钮测试", revision=0)
+        canvas.begin_execution(WorkflowCompiler().compile(document))
+        self.assertFalse(button.isEnabled())
+        canvas.finish_execution()
+        self.assertTrue(button.isEnabled())
+
+    def test_editor_forwards_distinct_stop_requests_and_releases_closed_view(self) -> None:
+        view = WorkflowEditorView()
+        modes: list[StopMode] = []
+        view.safety_stop_requested.connect(modes.append)
+        view.control_panel.quick_stop_btn.click()
+        view.control_panel.emergency_stop_btn.click()
+        self.assertEqual([StopMode.QUICK, StopMode.EMERGENCY], modes)
+        view.close()
+        closed = ref(view)
+        del view
+        self.assertIsNone(closed())
 
     def test_workflow_commands_are_above_canvas_and_keep_semantic_actions(self) -> None:
         view = WorkflowEditorView()
@@ -133,14 +222,16 @@ class GuiToolbarTests(unittest.TestCase):
         )
 
         self.assertLess(controls.geometry().top(), view.sequence_list.geometry().top())
-        self.assertEqual(12, controls.edit_command_row.count())
+        self.assertEqual(14, controls.edit_command_row.count())
         self.assertEqual(6, controls.execution_command_row.count())
         for button in (
             controls.save_btn,
+            controls.create_action_btn,
             controls.undo_btn,
             controls.redo_btn,
             controls.fit_btn,
             controls.reset_zoom_btn,
+            controls.parallel_btn,
             controls.clear_btn,
             controls.start_btn,
             controls.pause_btn,
@@ -152,9 +243,20 @@ class GuiToolbarTests(unittest.TestCase):
             self.assertFalse(button.icon().isNull())
 
         self.assertEqual("另存为流程 (Ctrl+S)", controls.save_btn.toolTip())
+        self.assertEqual("新建基础动作", controls.create_action_btn.accessibleName())
+        self.assertEqual("新建基础动作", controls.create_action_btn.toolTip())
+        self.assertEqual(IconName.ACTIONS, controls.create_action_btn.icon_name)
+        create_index = controls.edit_command_row.indexOf(controls.create_action_btn)
+        self.assertEqual(
+            IconName.EDIT, controls.edit_command_row.itemAt(create_index + 1).widget().icon_name,
+        )
         self.assertEqual("清空画布", controls.clear_btn.toolTip())
         self.assertEqual("画布适合内容", controls.fit_btn.toolTip())
         self.assertEqual("恢复 100% 缩放", controls.reset_zoom_btn.toolTip())
+        self.assertEqual("创建并行", controls.parallel_btn.accessibleName())
+        self.assertIn("Shift", controls.parallel_btn.toolTip())
+        index = controls.edit_command_row.indexOf(controls.parallel_btn)
+        self.assertEqual(IconName.LOOP, controls.edit_command_row.itemAt(index - 1).widget().icon_name)
         controls.save_btn.click()
         controls.clear_btn.click()
         self.assertEqual([True], saved)

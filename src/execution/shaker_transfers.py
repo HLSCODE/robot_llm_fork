@@ -97,15 +97,15 @@ def require_shaker_stock(step: ShakerStep, slots: str | None) -> None:
 
 def check_shaker_plan(plan: ExecutionPlan, inventory: ShakerInventory) -> None:
     """Simulate all loops on per-station copies. Never bind @auto on a shared loop node."""
-    expected = None
+    pending: dict[str, ShakerStep | None] = {}
     snapshots: dict[str, str | None] = {}
-    for _, item in iter_execution_steps(plan):
+    for identity, item in iter_execution_steps(plan):
         if item.definition.type is not ActionType.SHAKER_TRANSFER:
             continue
         step = ShakerStep.parse(item.definition.parameters)
-        first = expected is None
-        expected = step.advance(expected)
-        if not first:
+        previous = pending.get(identity.branch_path)
+        pending[identity.branch_path] = step.advance(previous)
+        if previous is not None:
             continue
         name = step.station_id
         layout = inventory.geometry(name)
@@ -127,5 +127,6 @@ def check_shaker_plan(plan: ExecutionPlan, inventory: ShakerInventory) -> None:
         except ValueError as exc:
             raise InventoryRequestError("not_ready", f"振荡仪 {name}：{exc}") from exc
         snapshots[name] = updated_slots(slots, index, step.placing)
-    if expected is not None:
-        raise ValueError(f"振荡仪 {expected.station_id} 取放不完整，缺少 {expected.stage} 阶段")
+    for expected in pending.values():
+        if expected is not None:
+            raise ValueError(f"振荡仪 {expected.station_id} 取放不完整，缺少 {expected.stage} 阶段")

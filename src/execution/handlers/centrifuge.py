@@ -43,7 +43,7 @@ from ..handler_api import (
 logger = logging.getLogger(__name__)
 
 
-_ROUTES: dict[str, tuple[str, ...]] = {
+CENTRIFUGE_ROUTES: dict[str, tuple[str, ...]] = {
     # The source/destination operation is deliberately outside this handler.
     # The placement route starts with a tube already held by the gripper.
     "centrifuge_place": (
@@ -213,6 +213,9 @@ class CentrifugeHandler:
         self._velocity_percent = velocity_percent
         self.current: _TransferState | None = None
 
+    def branch(self) -> CentrifugeHandler:
+        return CentrifugeHandler(self._runtime, self._points, velocity_percent=self._velocity_percent)
+
     def end_run(self) -> None:
         self.current = None
 
@@ -225,7 +228,7 @@ class CentrifugeHandler:
             route = _required_text(parameters, "route")
             stage = _required_text(parameters, "stage")
             arm = ArmId.parse(_required_text(parameters, "arm"))
-            stages = _ROUTES.get(route)
+            stages = CENTRIFUGE_ROUTES.get(route)
             if stages is None:
                 raise ValueError(f"未知离心机流程: {route}")
             if stage not in stages:

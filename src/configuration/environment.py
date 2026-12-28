@@ -12,6 +12,7 @@ from .value_parsing import parse_environment_value
 
 _FIELD_ENV_NAMES: dict[tuple[str, str], str] = {
     ("server", "security_enabled"): "SERVER_SECURITY_ENABLED",
+    ("server", "max_concurrent_tasks"): "SERVER_MAX_CONCURRENT_TASKS",
     ("gui", "theme"): "GUI_THEME",
     ("logging", "level"): "LOG_LEVEL",
     ("logging", "directory"): "LOG_DIRECTORY",
@@ -62,6 +63,7 @@ _FIELD_ENV_NAMES: dict[tuple[str, str], str] = {
     ("robot_tianji", "movel_tolerance"): "TIANJI_MOVEL_TOLERANCE",
     ("robot_tianji", "movel_step_tolerance"): "TIANJI_MOVEL_STEP_TOLERANCE",
     ("robot_tianji", "run_trajectory_tolerance"): "TIANJI_RUN_TRAJECTORY_TOLERANCE",
+    ("robot_tianji", "parallel_arm_motion"): "TIANJI_PARALLEL_ARM_MOTION",
     ("robot_tianji", "subscription_interval_seconds"): (
         "TIANJI_SUBSCRIPTION_INTERVAL_SECONDS"
     ),

@@ -5,11 +5,12 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import Enum
+import sqlite3
 from typing import Any, Protocol
 
 from ..domain.execution_plan import ExecutionPlan
 from ..domain.models import SequenceEntry
-from ..execution import ExecutionSnapshot
+from ..execution import ExecutionAlreadyRunningError, ExecutionSnapshot
 from ..execution.shaker_transfers import check_shaker_plan
 from ..persistence.hole_inventory import InventoryRequestError, ShakerInventory
 from .workflow_compiler import CompiledWorkflow
@@ -17,6 +18,7 @@ from .workflow_compiler import CompiledWorkflow
 
 class ExecutionPreflightPort(Protocol):
     def snapshot(self) -> ExecutionSnapshot: ...
+    def check_saved_task(self, plan: ExecutionPlan) -> tuple[str, ...]: ...
 
     def required_resources(
         self,
@@ -72,8 +74,8 @@ class WorkflowPreflightService:
         self._devices = devices
         self._shaker_inventory = shaker_inventory
 
-    def check(self, workflow: CompiledWorkflow) -> WorkflowPreflightResult:
-        return self.check_plan(workflow.plan)
+    def check(self, workflow: CompiledWorkflow, *, saved_task: bool = False) -> WorkflowPreflightResult:
+        return self.check_plan(workflow.plan, saved_task=saved_task)
 
     def check_entries(
         self,
@@ -82,10 +84,9 @@ class WorkflowPreflightService:
         """Check an ad-hoc sequence, including AI-generated commands."""
         return self.check_plan(ExecutionPlan.from_entries(entries))
 
-    def check_plan(self, plan: ExecutionPlan) -> WorkflowPreflightResult:
+    def check_plan(self, plan: ExecutionPlan, *, saved_task: bool = False) -> WorkflowPreflightResult:
         issues: list[WorkflowPreflightIssue] = []
-        snapshot = self._execution.snapshot()
-        if snapshot.active:
+        if not saved_task and self._execution.snapshot().active:
             issues.append(
                 WorkflowPreflightIssue(
                     WorkflowPreflightIssueCode.EXECUTION_ACTIVE,
@@ -94,8 +95,14 @@ class WorkflowPreflightService:
             )
 
         try:
-            resources = self._execution.required_resources(plan)
-        except (KeyError, TypeError, ValueError, RuntimeError) as exc:
+            resources = (
+                self._execution.check_saved_task(plan)
+                if saved_task else self._execution.required_resources(plan)
+            )
+        except ExecutionAlreadyRunningError as exc:
+            issues.append(WorkflowPreflightIssue(WorkflowPreflightIssueCode.EXECUTION_ACTIVE, str(exc)))
+            resources = ()
+        except (KeyError, TypeError, ValueError, RuntimeError, OSError, sqlite3.Error) as exc:
             issues.append(
                 WorkflowPreflightIssue(
                     WorkflowPreflightIssueCode.POLICY_REJECTED,
@@ -121,7 +128,7 @@ class WorkflowPreflightService:
                     )
                 )
 
-        statuses = self._devices.status()
+        statuses = self._devices.status() if resources else {}
         for resource_id in resources:
             status = statuses.get(resource_id)
             if status is None:

@@ -101,13 +101,19 @@ class ExecutionService:
         *,
         origin: str,
         listener: ExecutionListener | None = None,
+        saved_task: bool = False,
     ) -> ExecutionHandle:
         self._assign_unscoped_profile(plan)
         return self._manager.submit(
             plan,
             origin=origin,
             listener=listener,
+            saved_task=saved_task,
         )
+
+    def check_saved_task(self, plan: ExecutionPlan) -> tuple[str, ...]:
+        self._assign_unscoped_profile(plan)
+        return self._manager.check_saved_task(plan)
 
     def start_entries(
         self,
@@ -141,14 +147,17 @@ class ExecutionService:
     ) -> tuple[str, ...]:
         return self.required_resources(ExecutionPlan.from_entries(entries))
 
-    def pause(self) -> None:
-        self._manager.pause()
+    def pause(self) -> str:
+        return self._manager.pause()
 
-    def resume(self) -> None:
-        self._manager.resume()
+    def resume(self) -> str:
+        return self._manager.resume()
 
     def cancel(self) -> None:
         self._manager.cancel()
+
+    def cancel_one(self) -> None:
+        self._manager.cancel_one()
 
     def snapshot(self) -> ExecutionSnapshot:
         return self._manager.snapshot()

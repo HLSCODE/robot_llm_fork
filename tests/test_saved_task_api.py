@@ -246,15 +246,27 @@ def test_journal_capacity_fails_before_motion(tmp_path, services):
 def test_nested_transport_configuration_and_env_secret(tmp_path, monkeypatch):
     config = tmp_path / "config.toml"
     config.write_text(
-        f"schema_version = {SCHEMA_VERSION}\n[server]\nsecurity_enabled=true\n"
+        f"schema_version = {SCHEMA_VERSION}\n[server]\nsecurity_enabled=true\nmax_concurrent_tasks=2\n"
         "[server.tcp]\nenabled=true\nport=9123\n[server.websocket]\nenabled=false\n",
         encoding="utf-8",
     )
     monkeypatch.setenv("SERVER_AUTH_TOKEN", "test-secret")
+    monkeypatch.delenv("SERVER_MAX_CONCURRENT_TASKS", raising=False)
     settings = load_application_settings(config)
     assert settings.server.tcp_enabled and settings.server.tcp_port == 9123
     assert not settings.server.websocket_enabled
     assert settings.secrets.server_auth_token == "test-secret"
+    assert settings.server.max_concurrent_tasks == 2
+    monkeypatch.setenv("SERVER_MAX_CONCURRENT_TASKS", "3")
+    assert load_application_settings(config).server.max_concurrent_tasks == 3
+
+
+@pytest.mark.parametrize("limit", [0, -1, True, 1.5])
+def test_task_limit_must_be_a_positive_integer(services, limit):
+    settings = replace(services.settings, server=replace(services.settings.server, max_concurrent_tasks=limit))
+    options = StartupOptions(True, True, "127.0.0.1", 8765, "INFO")
+    issues = validate_startup_configuration(settings, options).errors
+    assert any(i.field == "SERVER_MAX_CONCURRENT_TASKS" for i in issues)
 
 
 def test_nested_includes_merge_field_by_field_and_entry_wins(tmp_path):

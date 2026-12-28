@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from dataclasses import dataclass
 from enum import Enum
 
 from ..domain.action_schema import validate_action_parameters
 from ..domain.execution_plan import ExecutionPlan
+from ..domain.parallel_resources import ParallelResourceValidator
+from .workflow_start_dependencies import validate_start_dependencies
 from ..domain.workflow import (
     WorkflowActionNode,
     WorkflowDocument,
@@ -32,6 +35,8 @@ class WorkflowIssueCode(str, Enum):
     INVALID_ACTION = "invalid_action"
     INVALID_LOOP = "invalid_loop"
     INVALID_PARALLEL = "invalid_parallel"
+    RESOURCE_CONFLICT = "resource_conflict"
+    MISSING_DEPENDENCY = "missing_dependency"
     INVALID_SUBWORKFLOW = "invalid_subworkflow"
     EXPANSION_LIMIT = "expansion_limit"
     NESTING_LIMIT = "nesting_limit"
@@ -45,6 +50,33 @@ class WorkflowValidationIssue:
     message: str
     node_id: str = ""
     field: str = ""
+
+
+def empty_container_issues(root: WorkflowSequence) -> Iterator[WorkflowValidationIssue]:
+    """Empty slots are valid in editor drafts, not in saved or executable tasks."""
+    pending = [root]
+    while pending:
+        for node in pending.pop().children:
+            if isinstance(node, WorkflowParallelNode):
+                for number, branch in enumerate(node.branches, 1):
+                    if not branch.body.children:
+                        label = branch.name or f"分支 {number}"
+                        yield WorkflowValidationIssue(
+                            WorkflowIssueCode.INVALID_PARALLEL,
+                            f"并行分支不能为空：{label}，请添加节点",
+                            node_id=node.node_id,
+                            field="branches",
+                        )
+                    pending.append(branch.body)
+            elif isinstance(node, (WorkflowLoopNode, WorkflowSubworkflowNode)):
+                if isinstance(node, WorkflowLoopNode) and not node.body.children:
+                    yield WorkflowValidationIssue(
+                        WorkflowIssueCode.INVALID_LOOP,
+                        "循环块至少需要一个子节点",
+                        node_id=node.node_id,
+                        field="body.children",
+                    )
+                pending.append(node.body)
 
 
 @dataclass(frozen=True, slots=True)
@@ -111,6 +143,7 @@ class WorkflowValidator:
                 WorkflowIssueCode.EMPTY,
                 "工作流至少需要一个动作、循环块、并行块或子流程",
             ))
+        state.issues.extend(empty_container_issues(document.root))
         expanded = self._validate_sequence(document.root, state, depth=0)
         if expanded > self._max_expanded_steps:
             state.issues.append(WorkflowValidationIssue(
@@ -120,9 +153,22 @@ class WorkflowValidator:
             ))
         if not state.issues:
             try:
-                ExecutionPlan.from_entries(document.to_entries())
+                plan = ExecutionPlan.from_entries(document.to_entries())
             except ValueError as error:
                 state.issues.append(WorkflowValidationIssue(WorkflowIssueCode.INVALID_OUTPUT, str(error), field="output"))
+            else:
+                if state.branch_ids:
+                    try:
+                        validate_start_dependencies(plan)
+                    except ValueError as error:
+                        state.issues.append(WorkflowValidationIssue(
+                            WorkflowIssueCode.MISSING_DEPENDENCY, str(error),
+                        ))
+                    for conflict in ParallelResourceValidator().check(plan.root):
+                        state.issues.append(WorkflowValidationIssue(
+                            WorkflowIssueCode.RESOURCE_CONFLICT, conflict.message,
+                            node_id=conflict.parallel_id, field="branches",
+                        ))
         return WorkflowValidationResult(tuple(state.issues), expanded)
 
     def _validate_sequence(
@@ -221,13 +267,6 @@ class WorkflowValidator:
                 node_id=node.node_id,
                 field="repeat_count",
             ))
-        if not node.body.children:
-            state.issues.append(WorkflowValidationIssue(
-                WorkflowIssueCode.INVALID_LOOP,
-                "循环块至少需要一个子节点",
-                node_id=node.node_id,
-                field="body.children",
-            ))
         body_steps = self._validate_sequence(node.body, state, depth=depth)
         return body_steps * max(node.repeat_count, 0)
 
@@ -265,13 +304,6 @@ class WorkflowValidator:
                 node.node_id,
                 state.issues,
             )
-            if not branch.body.children:
-                state.issues.append(WorkflowValidationIssue(
-                    WorkflowIssueCode.INVALID_PARALLEL,
-                    f"并行分支不能为空: {branch.branch_id}",
-                    node_id=node.node_id,
-                    field="branches",
-                ))
             expanded += self._validate_sequence(
                 branch.body,
                 state,

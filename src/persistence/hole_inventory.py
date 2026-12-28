@@ -4,11 +4,12 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections.abc import Iterator, Mapping
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import asdict, dataclass
 import json
 from pathlib import Path
 import sqlite3
+from threading import Lock
 from uuid import uuid4
 
 from ..domain.hole_inventory import InventoryLayout, ShakerLayout, select_hole_index, updated_slots
@@ -58,6 +59,9 @@ class StationInventory[Layout: InventoryLayout](ABC):
         self.directory = directory
         self.simulation = simulation
         self.database = directory / ("simulation.sqlite3" if simulation else "inventory.sqlite3")
+        self._transfer_lock = Lock()
+        self._transfer_stations: set[str] = set()
+        self._transfer_guard = ExitStack()
 
     @abstractmethod
     def geometry(self, name: str) -> Layout: ...
@@ -76,6 +80,25 @@ class StationInventory[Layout: InventoryLayout](ABC):
                     "busy", "station inventory is being used by another operation"
                 ) from exc
             yield
+
+    @contextmanager
+    def transfer_lease(self, stations: frozenset[str]) -> Iterator[None]:
+        """Disjoint stations share one process-local guard against manual/external writes."""
+        if not stations or not all(stations):
+            raise ValueError("取放库存必须指定工位")
+        with self._transfer_lock:
+            if self._transfer_stations.intersection(stations):
+                raise InventoryRequestError("busy", "该工位正在执行取放任务")
+            if not self._transfer_stations:
+                self._transfer_guard.enter_context(self.inventory_lease())
+            self._transfer_stations.update(stations)
+        try:
+            yield
+        finally:
+            with self._transfer_lock:
+                self._transfer_stations.difference_update(stations)
+                if not self._transfer_stations:
+                    self._transfer_guard.close()
 
     @contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:

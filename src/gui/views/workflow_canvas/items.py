@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Set
 
 from PySide6.QtCore import (
     QAbstractAnimation,
@@ -17,7 +17,7 @@ from PySide6.QtCore import (
     QVariantAnimation,
     Signal,
 )
-from PySide6.QtGui import QBrush, QColor, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtGui import QBrush, QColor, QFontMetricsF, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (
     QApplication,
@@ -32,6 +32,7 @@ from PySide6.QtWidgets import (
 from ....domain.models import (
     LoopBlock,
     ParallelBlock,
+    ParallelBranch,
     SequenceEntry,
     SequenceItem,
     SequenceItemStatus,
@@ -43,30 +44,29 @@ from ...drag_preview_style import (
     bounded_drag_preview_scale,
 )
 from ...icons import IconName, action_icon
+from .layout import BranchLayout, CardLayout, LoopLayout, ParallelLayout, WorkflowLayout
+from .placements import InsertionTarget
 from .tokens import (
     ACTION_COLORS,
     ControlFlowKind,
     EXECUTION_PULSE_DURATION_MS,
+    FOLD_TOGGLE_WIDTH,
     INSERT_TARGET_SIZE,
     INSERT_TARGET_HINT_WIDTH,
     INSERT_HOVER_TRANSITION_MS,
     INSERT_TARGET_PULSE_DURATION_MS,
-    LOOP_CHILD_HEIGHT,
-    LOOP_CHILD_GAP,
-    LOOP_FOOTER_HEIGHT,
-    LOOP_FOOTER_WIDTH,
-    LOOP_HEADER_HEIGHT,
     LOOP_NODE_WIDTH,
     LOOP_SECTION_GAP,
-    PARALLEL_BRANCH_GAP,
-    PARALLEL_BRANCH_HEADER_HEIGHT,
-    PARALLEL_BRANCH_PADDING,
-    PARALLEL_BRANCH_WIDTH,
-    PARALLEL_CHILD_GAP,
+    PARALLEL_BRANCH_BAR_HEIGHT,
+    PARALLEL_BRANCH_LABEL_MAX_WIDTH,
+    PARALLEL_BRANCH_LABEL_PADDING,
+    PARALLEL_BRANCH_STYLES,
+    PARALLEL_BRANCH_TOP,
     PARALLEL_CHILD_HEIGHT,
-    PARALLEL_FOOTER_HEIGHT,
     PARALLEL_HEADER_HEIGHT,
-    PARALLEL_SECTION_GAP,
+    PARALLEL_HEADER_ICON_GAP,
+    PARALLEL_HEADER_ICON_SIZE,
+    PARALLEL_HEADER_PADDING,
     NODE_DRAG_THRESHOLD,
     NODE_HEIGHT,
     NODE_WIDTH,
@@ -81,7 +81,7 @@ from .tokens import (
 
 
 _SVG_RENDERERS: dict[tuple[IconName, str], QSvgRenderer] = {}
-_INSERT_ACTION_TOOLTIP = "在此处插入动作"
+_INSERT_ACTION_TOOLTIP = "插入基础动作、循环或并行"
 
 
 def _draw_svg_icon(
@@ -140,6 +140,25 @@ def _card_brush(surface: QColor, accent: QColor, emphasized: bool) -> QBrush:
     return QBrush(highlighted)
 
 
+def _parallel_connector(start: QPointF, end: QPointF) -> QPainterPath:
+    """Join vertical ports with two cubic bends and a shared horizontal rail."""
+    path = QPainterPath(start)
+    if start.x() == end.x():
+        path.lineTo(end)
+        return path
+    mid_y = (start.y() + end.y()) / 2.0
+    bend = min(abs(end.x() - start.x()) / 2.0, end.y() - start.y())
+    if end.x() < start.x():
+        bend = -bend
+    path.cubicTo(
+        QPointF(start.x(), mid_y), QPointF(start.x() + bend / 2, mid_y),
+        QPointF(start.x() + bend, mid_y),
+    )
+    path.lineTo(end.x() - bend, mid_y)
+    path.cubicTo(QPointF(end.x() - bend / 2, mid_y), QPointF(end.x(), mid_y), end)
+    return path
+
+
 class NodeDragPreviewItem(QGraphicsPixmapItem):
     """Non-interactive thumbnail used while a workflow node is dragged."""
 
@@ -154,15 +173,14 @@ class NodeDragPreviewItem(QGraphicsPixmapItem):
 
 class WorkflowNodeItem(QGraphicsObject):
     focused = Signal(str, str, bool)
+    fold_requested = Signal(str)
     edit_requested = Signal(str, str)
     loop_insert_requested = Signal(str, int)
     parallel_insert_requested = Signal(str, str, int)
-    move_requested = Signal(str, float)
     drag_position_changed = Signal(str, float, float)
     drag_ended = Signal(str, bool)
-    loop_child_drag_position_changed = Signal(str, str, float, float)
-    loop_child_drag_ended = Signal(str, str, bool)
     subworkflow_open_requested = Signal(str)
+    parallel_open_requested = Signal(str, str)
 
     def __init__(
         self,
@@ -170,15 +188,26 @@ class WorkflowNodeItem(QGraphicsObject):
         entry: SequenceEntry,
         *,
         editing_enabled: bool = True,
+        collapsed: bool = False,
+        collapsed_children: Set[str] = frozenset(),
         execution_skipped: bool = False,
-        parallel_branch_states: Mapping[str, str] | None = None,
+        parallel_branch_states: Mapping[tuple[str, str], str] | None = None,
+        conflict_hints: Mapping[str, str] | None = None,
     ) -> None:
         super().__init__()
         self.node_id = node_id
         self.entry = entry
         self._editing_enabled = editing_enabled
+        self._collapsed = collapsed and isinstance(entry, (LoopBlock, ParallelBlock))
+        self._fold_hovered: str | None = None
+        self._fold_pressed: str | None = None
         self.execution_skipped = execution_skipped
-        self._parallel_branch_states = dict(parallel_branch_states or {})
+        self._parallel_branch_states = parallel_branch_states or {}
+        self._conflicts = conflict_hints or {}
+        self._collapsed_ids = set(collapsed_children)
+        if self._collapsed:
+            self._collapsed_ids.add(node_id)
+        self._layout_containers()
         self.setFlag(self.GraphicsItemFlag.ItemIsSelectable, True)
         self.setCursor(Qt.CursorShape.OpenHandCursor)
         self.setAcceptedMouseButtons(Qt.MouseButton.LeftButton)
@@ -187,19 +216,19 @@ class WorkflowNodeItem(QGraphicsObject):
         # Never query global mouse coordinates during paint: Qt's high-DPI
         # mapping can dereference a missing QScreen during window transitions.
         self._is_hovered = False
-        self.setToolTip(("本次执行已跳过\n" if execution_skipped else "") + self._tooltip())
-        self._pressed_loop_insert_index: int | None = None
-        self._pressed_parallel_insert: tuple[str, int] | None = None
-        self._press_scene_y: float | None = None
+        self.setToolTip(self._conflicts.get(node_id) or (
+            ("本次执行已跳过\n" if execution_skipped else "") + self._tooltip()
+        ))
+        self._pressed_insert: InsertionTarget | None = None
         self._press_local_position: QPointF | None = None
-        self._drag_origin_y = 0.0
-        self._drag_target_center_y = 0.0
         self._is_dragging = False
         self._drag_preview: NodeDragPreviewItem | None = None
         self._drag_preview_anchor = QPointF()
         self._dragged_item_uuid = node_id
-        self._active_child_uuid = ""
-        self._active_loop_drop_index: int | None = None
+        self._selected_children: frozenset[str] = frozenset()
+        self._selection_count = 0
+        self._defer_single_click = False
+        self._drop_target: InsertionTarget | None = None
         self._drop_pulse_phase = 0.0
         self._drop_pulse_animation = QVariantAnimation(self)
         self._drop_pulse_animation.setDuration(INSERT_TARGET_PULSE_DURATION_MS)
@@ -211,7 +240,7 @@ class WorkflowNodeItem(QGraphicsObject):
         self._drop_pulse_animation.valueChanged.connect(
             self._on_drop_pulse_value_changed
         )
-        self._hovered_insert_target: tuple[str, int] | None = None
+        self._hovered_insert_target: InsertionTarget | None = None
         self._insert_hover_phase = 0.0
         self._insert_hover_animation = QVariantAnimation(self)
         self._insert_hover_animation.setDuration(INSERT_HOVER_TRANSITION_MS)
@@ -234,6 +263,10 @@ class WorkflowNodeItem(QGraphicsObject):
             self._execution_pulse.start()
 
     @property
+    def dragged_item_uuid(self) -> str:
+        return self._dragged_item_uuid
+
+    @property
     def drag_preview(self) -> NodeDragPreviewItem | None:
         return self._drag_preview
 
@@ -246,7 +279,7 @@ class WorkflowNodeItem(QGraphicsObject):
         return self._execution_pulse.state() == QAbstractAnimation.State.Running
 
     @property
-    def hovered_insert_target(self) -> tuple[str, int] | None:
+    def hovered_insert_target(self) -> InsertionTarget | None:
         return self._hovered_insert_target
 
     @property
@@ -260,51 +293,160 @@ class WorkflowNodeItem(QGraphicsObject):
         self.update()
 
     @property
-    def node_height(self) -> float:
-        if isinstance(self.entry, ParallelBlock):
-            max_children = max(
-                (len(branch.items) for branch in self.entry.branches),
-                default=0,
-            )
-            body_height = max(1, max_children) * PARALLEL_CHILD_HEIGHT
-            body_height += max(0, max_children - 1) * PARALLEL_CHILD_GAP
-            return (
-                PARALLEL_HEADER_HEIGHT
-                + PARALLEL_SECTION_GAP
-                + PARALLEL_BRANCH_HEADER_HEIGHT
-                + body_height
-                + PARALLEL_SECTION_GAP
-                + PARALLEL_FOOTER_HEIGHT
-            )
-        if not isinstance(self.entry, LoopBlock):
-            return NODE_HEIGHT
-        visible_children = len(self.entry.items)
-        children_height = visible_children * LOOP_CHILD_HEIGHT
-        children_gaps = max(0, visible_children - 1) * LOOP_CHILD_GAP
-        empty_body_height = 44.0 if visible_children == 0 else 0.0
-        return (
-            LOOP_HEADER_HEIGHT
-            + LOOP_SECTION_GAP
-            + children_height
-            + children_gaps
-            + empty_body_height
-            + LOOP_SECTION_GAP
-            + LOOP_FOOTER_HEIGHT
+    def collapsed(self) -> bool:
+        return self._collapsed
+
+    def _layout_containers(self) -> None:
+        self._layout = WorkflowLayout(
+            self.entry, self._collapsed_ids, lambda block: self._parallel_header_content(block)[0],
         )
+        self._loops = self._layout.loops
+        self._parallels = self._layout.parallels
+
+    @property
+    def _lanes(self) -> tuple[BranchLayout, ...]:
+        root = self._parallels.get(self.node_id)
+        return root.lanes if root is not None else ()
+
+    def visible_path(self, uid: str) -> tuple[str, ...] | None:
+        card = self._layout.cards.get(uid)
+        return card.path if card is not None else None
+
+    def cards_intersecting(self, rect: QRectF) -> list[CardLayout]:
+        """Only the visible header of a container represents that container."""
+        return [card for card in self._layout.cards.values() if card.header.intersects(rect)]
+
+    def handles_press_at(self, point: QPointF) -> bool:
+        return (
+            self.context_item_uuid_at(point) is not None
+            or self._branch_label_at(point) is not None
+            or self._insert_target_at(point) is not None
+        )
+
+    def contains_parallel_at(self, position: QPointF) -> bool:
+        return any(block.bounds.contains(position) for block in self._parallels.values())
+
+    def foldable_entry(self, node_id: str) -> LoopBlock | ParallelBlock | None:
+        card = self._layout.cards.get(node_id)
+        if card is not None and isinstance(card.entry, (LoopBlock, ParallelBlock)):
+            return card.entry
+        return None
+
+    def fold_label_for(self, node_id: str) -> str:
+        return "展开" if node_id in self._collapsed_ids else "折叠"
+
+    def set_collapsed(self, collapsed: bool, node_id: str | None = None) -> None:
+        target = node_id or self.node_id
+        if self.foldable_entry(target) is None:
+            return
+        self.prepareGeometryChange()
+        if collapsed:
+            self._collapsed_ids.add(target)
+        else:
+            self._collapsed_ids.discard(target)
+        self._collapsed = self.node_id in self._collapsed_ids
+        self._layout_containers()
+        self._set_hovered_insert_target(None)
+        if self._fold_hovered:
+            self.setToolTip(self.tooltip_at(self.fold_toggle_rect(target).center()))
+        self.update()
+
+    @property
+    def node_height(self) -> float:
+        return self._layout.bounds.height()
+
+    @property
+    def expanded_height(self) -> float:
+        return self._layout.expanded_height
 
     @property
     def node_width(self) -> float:
-        if isinstance(self.entry, ParallelBlock):
-            branch_count = max(2, len(self.entry.branches))
-            return (
-                2 * PARALLEL_BRANCH_PADDING
-                + branch_count * PARALLEL_BRANCH_WIDTH
-                + (branch_count - 1) * PARALLEL_BRANCH_GAP
-            )
-        return LOOP_NODE_WIDTH if isinstance(self.entry, LoopBlock) else NODE_WIDTH
+        return self._layout.bounds.width()
 
     def boundingRect(self) -> QRectF:  # noqa: N802
-        return QRectF(0.0, 0.0, self.node_width, self.node_height)
+        return QRectF(self._layout.bounds)
+
+    def _parallel_header_content(self, parallel: ParallelBlock) -> tuple[float, str]:
+        label = f"并行 · {len(parallel.branches)} 个分支"
+        if parallel.uuid in self._conflicts:
+            label += " · 资源冲突"
+        elif self.execution_skipped:
+            label += " · 已跳过"
+        text_width = QFontMetricsF(canvas_font(emphasis=True)).horizontalAdvance(label)
+        width = (
+            PARALLEL_HEADER_PADDING + PARALLEL_HEADER_ICON_SIZE
+            + PARALLEL_HEADER_ICON_GAP + text_width + FOLD_TOGGLE_WIDTH
+        )
+        return width, label
+
+    def navigation_rect(self) -> QRectF:
+        """Only reveal the title when navigating back to a tall loop or fork."""
+        return self.mapRectToScene(self._header_rect())
+
+    def _header_rect(self) -> QRectF:
+        return self._layout.cards[self.entry.uuid].header
+
+    def fold_toggle_rect(self, node_id: str | None = None) -> QRectF:
+        target = node_id or self.node_id
+        if self.foldable_entry(target) is None:
+            return QRectF()
+        rect = QRectF(self._layout.cards[target].header)
+        rect.setLeft(rect.right() - FOLD_TOGGLE_WIDTH)
+        return rect
+
+    def _fold_at(self, point: QPointF) -> str | None:
+        for uid, card in self._layout.cards.items():
+            if card.header.contains(point) and self.fold_toggle_rect(uid).contains(point):
+                return uid
+        return None
+
+    def _parallel_branch_label(
+        self, index: int, branch: ParallelBranch, layout: ParallelLayout | None = None,
+    ) -> tuple[QRectF, str, QColor | None]:
+        """Fit the branch name around the full status, independently of the drop lane."""
+        layout = layout or self._parallels[self.entry.uuid]
+        state = self._parallel_branch_states.get((layout.entry.uuid, branch.branch_id), "pending")
+        state_color, status = PARALLEL_BRANCH_STYLES.get(state, PARALLEL_BRANCH_STYLES["pending"])
+        metrics = QFontMetricsF(canvas_font(emphasis=True, secondary=True))
+        suffix = f" · {status}"
+        padding = 2 * PARALLEL_BRANCH_LABEL_PADDING
+        available = PARALLEL_BRANCH_LABEL_MAX_WIDTH - padding - metrics.horizontalAdvance(suffix)
+        name = branch.name or f"分支 {index + 1}"
+        label = metrics.elidedText(name, Qt.TextElideMode.ElideRight, available) + suffix
+        width = min(PARALLEL_BRANCH_LABEL_MAX_WIDTH, metrics.horizontalAdvance(label) + padding)
+        left = layout.lanes[index].center_x - width / 2
+        rect = QRectF(left, layout.branch_top, width, PARALLEL_BRANCH_BAR_HEIGHT)
+        return rect, label, state_color
+
+    def _branch_label_at(self, point: QPointF) -> tuple[ParallelLayout, int] | None:
+        for layout in self._parallels.values():
+            if not layout.branch_top <= point.y() < layout.branch_top + PARALLEL_BRANCH_BAR_HEIGHT:
+                continue
+            index = layout.branch_at(point.x())
+            if index is not None:
+                rect, _, _ = self._parallel_branch_label(index, layout.entry.branches[index], layout)
+                if rect.contains(point):
+                    return layout, index
+        return None
+
+    def shape(self) -> QPainterPath:
+        if self._collapsed:
+            path = QPainterPath()
+            path.addRoundedRect(self.boundingRect(), NODE_RADIUS, NODE_RADIUS)
+            return path
+        if not isinstance(self.entry, ParallelBlock):
+            return super().shape()
+        # The blank canvas beside the header must not grab a drag or selection.
+        header = self._header_rect()
+        path = QPainterPath()
+        path.addRoundedRect(header, NODE_RADIUS, NODE_RADIUS)
+        for index, branch in enumerate(self.entry.branches):
+            rect, _, _ = self._parallel_branch_label(index, branch)
+            path.addRoundedRect(rect, NODE_RADIUS, NODE_RADIUS)
+        body = self.boundingRect()
+        body.setTop(PARALLEL_BRANCH_TOP + PARALLEL_BRANCH_BAR_HEIGHT)
+        path.addRect(body)
+        return path
 
     def paint(
         self,
@@ -314,14 +456,37 @@ class WorkflowNodeItem(QGraphicsObject):
     ) -> None:
         del option, widget
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        self._paint_node(painter)
+        if self.node_id in self._conflicts:
+            rect = self._header_rect()
+            self._outline_conflict(painter, rect)
+        if self.isSelected():
+            # A resource conflict already uses the outer red border. Draw the
+            # selection just inside it rather than hiding either indication.
+            painter.save()
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(QPen(canvas_colors().accent, 2.0))
+            for uid in self._selected_children or (self.entry.uuid,):
+                header = self._layout.cards[uid].header
+                inset = 4 if uid in self._conflicts else 1
+                painter.drawRoundedRect(
+                    header.adjusted(inset, inset, -inset, -inset),
+                    NODE_RADIUS - inset, NODE_RADIUS - inset,
+                )
+            painter.restore()
+
+    @staticmethod
+    def _outline_conflict(painter: QPainter, rect: QRectF) -> None:
+        painter.save()
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(QPen(STATUS_COLORS[SequenceItemStatus.FAILED], 2.5))
+        painter.drawRoundedRect(rect.adjusted(1, 1, -1, -1), NODE_RADIUS, NODE_RADIUS)
+        painter.restore()
+
+    def _paint_node(self, painter: QPainter) -> None:
         colors = canvas_colors(QApplication.palette())
         if isinstance(self.entry, LoopBlock):
-            self._paint_loop(
-                painter,
-                colors.text,
-                colors.secondary_text,
-                colors.accent,
-            )
+            self._paint_loop(painter, self._loops[self.entry.uuid])
             return
         if isinstance(self.entry, SubworkflowBlock):
             self._paint_subworkflow(
@@ -332,12 +497,7 @@ class WorkflowNodeItem(QGraphicsObject):
             )
             return
         if isinstance(self.entry, ParallelBlock):
-            self._paint_parallel(
-                painter,
-                colors.text,
-                colors.secondary_text,
-                colors.accent,
-            )
+            self._paint_parallel(painter, self._parallels[self.entry.uuid])
             return
         is_emphasized = self.isSelected() or self._is_hovered
         self._paint_action(
@@ -349,108 +509,104 @@ class WorkflowNodeItem(QGraphicsObject):
         )
 
     def mousePressEvent(self, event: QGraphicsSceneMouseEvent) -> None:  # noqa: N802
-        loop_insert_index = self._loop_insertion_index_at(event.pos())
-        if loop_insert_index is not None:
-            self._pressed_loop_insert_index = loop_insert_index
+        self._fold_pressed = self._fold_at(event.pos())
+        if self._fold_pressed is not None:
             event.accept()
             return
-        parallel_insert = self._parallel_insertion_at(event.pos())
-        if parallel_insert is not None:
-            self._pressed_parallel_insert = parallel_insert
+        self._pressed_insert = self._insert_target_at(event.pos())
+        if self._pressed_insert is not None:
             event.accept()
             return
-        item_uuid = self._item_uuid_at(event.pos())
+        item_uuid = self.context_item_uuid_at(event.pos())
+        if item_uuid is None:
+            # Neither a loop return path nor a join is a draggable parent card.
+            if (scene := self.scene()) is not None:
+                scene.clearSelection()
+            event.accept()
+            return
         self._dragged_item_uuid = item_uuid
-        self.set_active_child_uuid(item_uuid if item_uuid != self.node_id else "")
         additive = bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
-        self.focused.emit(self.node_id, item_uuid, additive)
+        # Pressing one of several selected cards may start a group drag.
+        self._defer_single_click = (
+            not additive and self._selection_count > 1 and self._card_selected(item_uuid)
+        )
+        if not self._defer_single_click:
+            self.focused.emit(self.node_id, item_uuid, additive)
         if self._editing_enabled and not additive:
-            self._press_scene_y = event.scenePos().y()
             self._press_local_position = QPointF(event.pos())
-            self._drag_origin_y = self.scenePos().y()
         event.accept()
 
     def mouseMoveEvent(self, event: QGraphicsSceneMouseEvent) -> None:  # noqa: N802
         if (
-            self._press_scene_y is None
+            self._press_local_position is None
             or not self._editing_enabled
             or not event.buttons() & Qt.MouseButton.LeftButton
             or event.modifiers() & Qt.KeyboardModifier.ShiftModifier
         ):
             event.accept()
             return
-        delta_y = event.scenePos().y() - self._press_scene_y
-        if not self._is_dragging and abs(delta_y) < NODE_DRAG_THRESHOLD:
+        offset = event.pos() - self._press_local_position
+        if not self._is_dragging and offset.manhattanLength() < NODE_DRAG_THRESHOLD:
             event.accept()
             return
         if not self._is_dragging:
-            self._begin_drag_preview(event.scenePos())
-        self._drag_target_center_y = self._drag_origin_y + delta_y + self.node_height / 2.0
-        self._position_drag_preview(event.scenePos())
-        if self._dragged_item_uuid == self.node_id:
-            self.drag_position_changed.emit(
-                self.node_id,
-                event.scenePos().x(),
-                event.scenePos().y(),
-            )
-        else:
-            self.loop_child_drag_position_changed.emit(
-                self.node_id,
-                self._dragged_item_uuid,
-                event.scenePos().x(),
-                event.scenePos().y(),
-            )
+            self._begin_drag_preview()
+        self.update_drag_position(event.scenePos())
         event.accept()
 
     def mouseReleaseEvent(self, event: QGraphicsSceneMouseEvent) -> None:  # noqa: N802
-        if self._pressed_loop_insert_index is not None:
-            insert_index = self._pressed_loop_insert_index
-            self._pressed_loop_insert_index = None
-            if self._loop_insertion_index_at(event.pos()) == insert_index:
-                self.loop_insert_requested.emit(self.node_id, insert_index)
+        if self._fold_pressed is not None:
+            target_id, self._fold_pressed = self._fold_pressed, None
             event.accept()
+            if self._fold_at(event.pos()) == target_id:
+                self.fold_requested.emit(target_id)
             return
-        if self._pressed_parallel_insert is not None:
-            target = self._pressed_parallel_insert
-            self._pressed_parallel_insert = None
-            if self._parallel_insertion_at(event.pos()) == target:
-                branch_id, insert_index = target
-                self.parallel_insert_requested.emit(
-                    self.node_id,
-                    branch_id,
-                    insert_index,
-                )
+        if self._pressed_insert is not None:
+            target, self._pressed_insert = self._pressed_insert, None
             event.accept()
+            if self._insert_target_at(event.pos()) == target and target.container_id is not None:
+                if target.branch_id is None:
+                    self.loop_insert_requested.emit(target.container_id, target.index)
+                else:
+                    self.parallel_insert_requested.emit(target.container_id, target.branch_id, target.index)
             return
         was_dragging = self._is_dragging
-        target_center_y = self._drag_target_center_y
-        dragged_item_uuid = self._dragged_item_uuid
-        self._reset_drag_state()
+        if self._defer_single_click and not was_dragging:
+            self.focused.emit(self.node_id, self._dragged_item_uuid, False)
         if was_dragging:
-            if dragged_item_uuid == self.node_id:
-                self.drag_ended.emit(self.node_id, True)
-                self.move_requested.emit(self.node_id, target_center_y)
-            else:
-                self.loop_child_drag_ended.emit(
-                    self.node_id,
-                    dragged_item_uuid,
-                    True,
-                )
+            # The last move event can be coalesced; commit at the release position.
+            self.update_drag_position(event.scenePos())
+        self._reset_drag_state()
         event.accept()
+        if was_dragging:
+            self.drag_ended.emit(self.node_id, True)
 
     def mouseDoubleClickEvent(self, event: QGraphicsSceneMouseEvent) -> None:  # noqa: N802
         self._reset_drag_state()
+        if self._fold_at(event.pos()) is not None or self._insert_target_at(event.pos()) is not None:
+            event.accept()
+            return
+        if label := self._branch_label_at(event.pos()):
+            layout, index = label
+            event.accept()
+            self.parallel_open_requested.emit(
+                layout.entry.uuid, layout.entry.branches[index].branch_id,
+            )
+            return
         if isinstance(self.entry, SubworkflowBlock):
             self.subworkflow_open_requested.emit(self.entry.uuid)
             event.accept()
             return
-        item_uuid = self._item_uuid_at(event.pos())
-        self.edit_requested.emit(self.node_id, item_uuid)
+        item_uuid = self.context_item_uuid_at(event.pos())
         event.accept()
+        if item_uuid is not None:
+            self.edit_requested.emit(self.node_id, item_uuid)
 
     def _reset_drag_state(self) -> None:
-        self._press_scene_y = None
+        self._fold_pressed = None
+        self._pressed_insert = None
         self._press_local_position = None
+        self._defer_single_click = False
         self._is_dragging = False
         preview = self._drag_preview
         if preview is not None:
@@ -460,24 +616,35 @@ class WorkflowNodeItem(QGraphicsObject):
         self._drag_preview = None
         self._drag_preview_anchor = QPointF()
         self._dragged_item_uuid = self.node_id
-        self.setCursor(Qt.CursorShape.OpenHandCursor)
+        self.setCursor(Qt.CursorShape.PointingHandCursor if self._fold_hovered else Qt.CursorShape.OpenHandCursor)
         self.setOpacity(1.0)
         self.setZValue(0.0)
         self.update()
 
-    def set_active_child_uuid(self, item_uuid: str) -> None:
-        """Highlight the nested loop action currently selected by the user."""
-        normalized = item_uuid if item_uuid != self.node_id else ""
-        if self._active_child_uuid == normalized:
-            return
-        self._active_child_uuid = normalized
-        self.update()
+    @property
+    def _active_child_uuid(self) -> str:
+        return next(iter(self._selected_children)) if len(self._selected_children) == 1 else ""
 
-    def set_loop_drop_target(self, child_index: int | None) -> None:
-        if self._active_loop_drop_index == child_index:
+    def set_active_child_uuid(self, item_uuid: str) -> None:
+        ids = frozenset((item_uuid,)) if item_uuid and item_uuid != self.node_id else frozenset()
+        self.set_card_selection(ids, len(ids))
+
+    def set_card_selection(self, children: frozenset[str], count: int) -> None:
+        self._selection_count = count
+        if children != self._selected_children:
+            self._selected_children = children
+            self.update()
+
+    def _card_selected(self, uid: str) -> bool:
+        if not self.isSelected():
+            return False
+        return uid in self._selected_children if self._selected_children else uid == self.entry.uuid
+
+    def set_drop_target(self, target: InsertionTarget | None) -> None:
+        if self._drop_target == target:
             return
-        self._active_loop_drop_index = child_index
-        if child_index is None:
+        self._drop_target = target
+        if target is None:
             self._drop_pulse_animation.stop()
             self._drop_pulse_phase = 0.0
         elif self._drop_pulse_animation.state() != QAbstractAnimation.State.Running:
@@ -509,9 +676,9 @@ class WorkflowNodeItem(QGraphicsObject):
             self.cancel_drag()
         return super().sceneEvent(event)
 
-    def _begin_drag_preview(self, scene_position: QPointF) -> None:
-        preview_entry = self._drag_preview_entry()
-        preview_rect = self._drag_preview_rect()
+    def _begin_drag_preview(self) -> None:
+        point = self._press_local_position or self.boundingRect().center()
+        preview_entry, preview_rect = self._card_at(point)
         preview_scale = bounded_drag_preview_scale(
             preview_rect.width(),
             preview_rect.height(),
@@ -530,6 +697,9 @@ class WorkflowNodeItem(QGraphicsObject):
                 (LoopBlock, ParallelBlock),
             ):
                 self.paint(painter, QStyleOptionGraphicsItem(), None)
+            elif isinstance(preview_entry, (LoopBlock, ParallelBlock)):
+                painter.translate(-preview_rect.topLeft())
+                self._paint_nested_card(painter, preview_entry, preview_rect)
             else:
                 colors = canvas_colors(QApplication.palette())
                 self._paint_compact_entry_card(
@@ -539,6 +709,19 @@ class WorkflowNodeItem(QGraphicsObject):
                     colors.text,
                     colors.secondary_text,
                 )
+            if self._selection_count > 1:
+                painter.resetTransform()
+                painter.setFont(canvas_font(emphasis=True, secondary=True))
+                label = f"{self._selection_count} 个节点"
+                metrics = painter.fontMetrics()
+                width = metrics.horizontalAdvance(label) + 16
+                badge = QRectF(preview_width - width, 0, width, metrics.height() + 6)
+                accent = canvas_colors().accent
+                painter.setBrush(accent)
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.drawRoundedRect(badge, 6, 6)
+                painter.setPen(contrasting_text(accent))
+                painter.drawText(badge, Qt.AlignmentFlag.AlignCenter, label)
         finally:
             painter.end()
 
@@ -557,50 +740,13 @@ class WorkflowNodeItem(QGraphicsObject):
         if self._dragged_item_uuid == self.node_id:
             self.setOpacity(DRAG_SOURCE_OPACITY)
         self.update()
-        self._position_drag_preview(scene_position)
 
-    def _position_drag_preview(self, scene_position: QPointF) -> None:
+    def update_drag_position(self, scene_position: QPointF) -> None:
+        """Keep the preview and the target together during pointer moves and scrolling."""
         if self._drag_preview is None:
             return
         self._drag_preview.setPos(scene_position - self._drag_preview_anchor)
-
-    def _drag_preview_entry(self) -> SequenceEntry:
-        return self._entry_at(self._press_local_position or self.boundingRect().center())
-
-    def _drag_preview_rect(self) -> QRectF:
-        position = self._press_local_position or self.boundingRect().center()
-        if isinstance(self.entry, LoopBlock):
-            body_top = LOOP_HEADER_HEIGHT + LOOP_SECTION_GAP
-            card_left = (LOOP_NODE_WIDTH - NODE_WIDTH) / 2.0
-            for index, _child in enumerate(self.entry.items):
-                child_rect = QRectF(
-                    card_left,
-                    body_top + index * (LOOP_CHILD_HEIGHT + LOOP_CHILD_GAP),
-                    NODE_WIDTH,
-                    LOOP_CHILD_HEIGHT,
-                )
-                if child_rect.contains(position):
-                    return child_rect
-        if isinstance(self.entry, ParallelBlock):
-            target = self.parallel_child_at(position)
-            if target is not None:
-                branch_id, child_uuid = target
-                for branch_index, branch in enumerate(self.entry.branches):
-                    if branch.branch_id != branch_id:
-                        continue
-                    for child_index, child in enumerate(branch.items):
-                        if child.uuid == child_uuid:
-                            return QRectF(
-                                self._parallel_branch_left(branch_index) + 8.0,
-                                PARALLEL_HEADER_HEIGHT
-                                + PARALLEL_SECTION_GAP
-                                + PARALLEL_BRANCH_HEADER_HEIGHT
-                                + child_index
-                                * (PARALLEL_CHILD_HEIGHT + PARALLEL_CHILD_GAP),
-                                PARALLEL_BRANCH_WIDTH - 16.0,
-                                PARALLEL_CHILD_HEIGHT,
-                            )
-        return self.boundingRect()
+        self.drag_position_changed.emit(self.node_id, scene_position.x(), scene_position.y())
 
     def _paint_action(
         self,
@@ -727,40 +873,55 @@ class WorkflowNodeItem(QGraphicsObject):
             "已跳过" if self.execution_skipped else STATUS_LABELS[item.status],
         )
 
-    def _paint_loop(
-        self,
-        painter: QPainter,
-        foreground: QColor,
-        secondary_text: QColor,
-        accent: QColor,
+    def _paint_fold_toggle(
+        self, painter: QPainter, header: QRectF, color: QColor, node_id: str, collapsed: bool,
     ) -> None:
-        loop = self.entry
-        if not isinstance(loop, LoopBlock):
-            return
-        card_left = (LOOP_NODE_WIDTH - NODE_WIDTH) / 2.0
-        header_rect = QRectF(
-            card_left,
-            0.0,
-            NODE_WIDTH,
-            LOOP_HEADER_HEIGHT,
-        )
+        painter.save()
+        painter.translate(header.right() - FOLD_TOGGLE_WIDTH / 2, header.center().y())
+        if self._fold_hovered == node_id:
+            fill = QColor(color)
+            fill.setAlpha(36)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(fill)
+            painter.drawRoundedRect(QRectF(-13, -13, 26, 26), 7, 7)
+        if collapsed:
+            painter.rotate(-90)
+        pen = QPen(color, 2.0)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        painter.setPen(pen)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        arrow = QPainterPath(QPointF(-5, -2.5))
+        arrow.lineTo(0, 2.5)
+        arrow.lineTo(5, -2.5)
+        painter.drawPath(arrow)
+        painter.restore()
+
+    def _paint_loop(self, painter: QPainter, layout: LoopLayout) -> None:
+        loop = layout.loop
+        colors = canvas_colors()
+        accent = colors.accent
+        root = loop is self.entry
+        hovered = self._is_hovered if root else self._fold_hovered == loop.uuid
+        header_rect = layout.header
+        card_left = header_rect.left()
         control = control_flow_colors(ControlFlowKind.LOOP)
         painter.setBrush(control.header)
         loop_running = _entry_is_running(loop)
         if loop_running:
             loop_border = STATUS_COLORS[SequenceItemStatus.RUNNING]
             loop_border_width = 1.5 + self._execution_pulse_phase * 1.5
-        elif self.isSelected():
+        elif self._card_selected(loop.uuid):
             loop_border = accent
             loop_border_width = 2.0
         else:
             loop_border = QColor(control.accent)
-            loop_border.setAlpha(180 if self._is_hovered else 96)
-            loop_border_width = 1.5 if self._is_hovered else 1.0
+            loop_border.setAlpha(180 if hovered else 96)
+            loop_border_width = 1.5 if hovered else 1.0
         painter.setPen(QPen(loop_border, loop_border_width))
         painter.drawRoundedRect(header_rect, NODE_RADIUS, NODE_RADIUS)
 
-        badge_rect = QRectF(card_left + 14.0, 12.0, 24.0, 24.0)
+        badge_rect = QRectF(card_left + 14.0, layout.top + 12.0, 24.0, 24.0)
         badge_fill = QColor(control.accent)
         badge_fill.setAlpha(48 if control.header.lightnessF() < 0.5 else 28)
         painter.setPen(Qt.PenStyle.NoPen)
@@ -769,318 +930,173 @@ class WorkflowNodeItem(QGraphicsObject):
         _draw_svg_icon(
             painter,
             IconName.LOOP,
-            QRectF(card_left + 17.0, 15.0, 18.0, 18.0),
+            QRectF(card_left + 17.0, layout.top + 15.0, 18.0, 18.0),
             control.accent,
         )
         painter.setPen(control.header_text)
         painter.setFont(canvas_font(emphasis=True))
+        text_width = header_rect.width() - 48.0 - FOLD_TOGGLE_WIDTH
         painter.drawText(
-            QRectF(card_left + 48.0, 7.0, NODE_WIDTH - 64.0, 26.0),
+            QRectF(card_left + 48.0, layout.top + 7.0, text_width, 26.0),
             Qt.AlignmentFlag.AlignVCenter,
             "循环",
         )
         detail_font = canvas_font(secondary=True)
         painter.setFont(detail_font)
         progress = (
-            f" · 第 {loop.current_iteration}/{loop.repeat_count} 轮"
+            f"第 {loop.current_iteration}/{loop.repeat_count} 轮"
             if loop.current_iteration
-            else ""
+            else f"{loop.repeat_count} 次"
         )
+        detail = "已跳过" if self.execution_skipped else f"{progress} · {len(loop.items)} 个节点"
         painter.drawText(
-            QRectF(card_left + 48.0, 31.0, NODE_WIDTH - 64.0, 22.0),
+            QRectF(card_left + 48.0, layout.top + 31.0, text_width, 22.0),
             Qt.AlignmentFlag.AlignVCenter,
-            "已跳过" if self.execution_skipped else f"{loop.repeat_count} 次 · {len(loop.items)} 个节点{progress}",
+            QFontMetricsF(detail_font).elidedText(detail, Qt.TextElideMode.ElideRight, text_width),
         )
+        self._paint_fold_toggle(painter, header_rect, control.accent, loop.uuid, layout.collapsed)
+        if layout.collapsed:
+            return
 
-        body_top = LOOP_HEADER_HEIGHT + LOOP_SECTION_GAP
+        footer_rect = layout.footer
         painter.setPen(control.path)
         painter.drawText(
-            QRectF(
-                LOOP_NODE_WIDTH / 2.0 + 24.0,
-                LOOP_HEADER_HEIGHT + 6.0,
-                100.0,
-                LOOP_SECTION_GAP - 12.0,
-            ),
+            QRectF(layout.center_x + 24.0, header_rect.bottom() + 6.0, 90.0, LOOP_SECTION_GAP - 12.0),
             Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
             "循环体",
         )
-        visible_children = loop.items
-        if visible_children:
-            children_bottom = (
-                body_top
-                + len(visible_children) * LOOP_CHILD_HEIGHT
-                + max(0, len(visible_children) - 1) * LOOP_CHILD_GAP
-            )
-        else:
-            children_bottom = body_top + 44.0
-        footer_top = children_bottom + LOOP_SECTION_GAP
-        self._paint_loop_spine(
-            painter,
-            header_rect.bottom(),
-            footer_top,
-            canvas_colors().edge,
-        )
+        painter.setPen(QPen(colors.edge, 1.5))
+        previous = header_rect.bottom()
+        for row in layout.rows:
+            painter.drawLine(QPointF(layout.center_x, previous), QPointF(layout.center_x, row.top()))
+            previous = row.bottom()
+        painter.drawLine(QPointF(layout.center_x, previous), QPointF(layout.center_x, footer_rect.top()))
         if self._editing_enabled:
-            self._paint_insert_marker(
-                painter,
-                body_top - LOOP_SECTION_GAP / 2.0,
-                accent,
-                active=self._active_loop_drop_index == 0,
-                active_phase=self._drop_pulse_phase,
-                hover_phase=self._loop_insert_hover_phase(0),
-            )
-        for index, child in enumerate(visible_children):
-            child_top = body_top + index * (LOOP_CHILD_HEIGHT + LOOP_CHILD_GAP)
-            if self._editing_enabled and index > 0:
+            for index in range(len(loop.items) + 1):
+                target = InsertionTarget(index, loop.uuid)
                 self._paint_insert_marker(
-                    painter,
-                    child_top - LOOP_CHILD_GAP / 2.0,
-                    accent,
-                    active=self._active_loop_drop_index == index,
+                    painter, layout.marker_y(index), accent, center_x=layout.center_x,
+                    active=self._drop_target == target,
                     active_phase=self._drop_pulse_phase,
-                    hover_phase=self._loop_insert_hover_phase(index),
+                    hover_phase=self._insert_hover_for(target),
                 )
-            child_rect = QRectF(
-                card_left,
-                child_top,
-                NODE_WIDTH,
-                LOOP_CHILD_HEIGHT,
-            )
-            is_dragged_child = (
-                self._is_dragging
-                and self._dragged_item_uuid == child.uuid
-            )
-            if is_dragged_child:
-                self._paint_drag_source_backdrop(painter, child_rect)
-                painter.save()
-                painter.setOpacity(DRAG_SOURCE_OPACITY)
-            self._paint_compact_entry_card(
-                painter,
-                child,
-                child_rect,
-                foreground,
-                secondary_text,
-                emphasized=child.uuid == self._active_child_uuid,
-            )
-            if is_dragged_child:
-                painter.restore()
-        if visible_children:
-            if self._editing_enabled:
-                self._paint_insert_marker(
-                    painter,
-                    children_bottom + LOOP_SECTION_GAP / 2.0,
-                    accent,
-                    active=self._active_loop_drop_index == len(loop.items),
-                    active_phase=self._drop_pulse_phase,
-                    hover_phase=self._loop_insert_hover_phase(len(loop.items)),
-                )
-        else:
-            painter.setPen(secondary_text)
-            painter.drawText(
-                QRectF(card_left, body_top, NODE_WIDTH, 44.0),
-                Qt.AlignmentFlag.AlignCenter,
-                "循环体为空",
-            )
-        footer_left = (LOOP_NODE_WIDTH - LOOP_FOOTER_WIDTH) / 2.0
-        footer_rect = QRectF(
-            footer_left,
-            footer_top,
-            LOOP_FOOTER_WIDTH,
-            LOOP_FOOTER_HEIGHT,
-        )
+        for index, child in enumerate(loop.items):
+            self._paint_nested_card(painter, child, layout.child_rect(index))
+        if not loop.items:
+            hint = layout.child_rect(0)
+            painter.fillRect(hint, colors.canvas)
+            painter.setPen(colors.secondary_text)
+            painter.drawText(hint, Qt.AlignmentFlag.AlignCenter, "循环体为空")
+
         painter.setBrush(control.footer)
         painter.setPen(Qt.PenStyle.NoPen)
         painter.drawRoundedRect(footer_rect, 20.0, 20.0)
         painter.setPen(control.footer_text)
-        painter.drawText(
-            footer_rect,
-            Qt.AlignmentFlag.AlignCenter,
-            "循环完成",
-        )
-        self._paint_loop_paths(painter, header_rect, footer_rect, control.path)
+        painter.setFont(detail_font)
+        painter.drawText(footer_rect, Qt.AlignmentFlag.AlignCenter, "循环完成")
+        self._paint_loop_paths(painter, layout, control.path)
 
-    @staticmethod
-    def _paint_loop_spine(
-        painter: QPainter,
-        start_y: float,
-        end_y: float,
-        color: QColor,
-    ) -> None:
-        """Draw the neutral execution path behind loop children and insert markers."""
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.setPen(QPen(color, 1.5))
-        center_x = LOOP_NODE_WIDTH / 2.0
-        painter.drawLine(QPointF(center_x, start_y), QPointF(center_x, end_y))
-
-    def _paint_parallel(
-        self,
-        painter: QPainter,
-        foreground: QColor,
-        secondary_text: QColor,
-        accent: QColor,
-    ) -> None:
-        parallel = self.entry
-        if not isinstance(parallel, ParallelBlock):
-            return
+    def _paint_parallel(self, painter: QPainter, layout: ParallelLayout) -> None:
+        parallel = layout.entry
         colors = canvas_colors()
+        accent = colors.accent
         control = control_flow_colors(ControlFlowKind.PARALLEL)
-        header_rect = QRectF(0.0, 0.0, self.node_width, PARALLEL_HEADER_HEIGHT)
+        header_rect = layout.header
+        _, title = self._parallel_header_content(parallel)
+        selected = self._card_selected(parallel.uuid)
         painter.setBrush(control.header)
-        parallel_running = _entry_is_running(parallel)
-        parallel_border = (
-            STATUS_COLORS[SequenceItemStatus.RUNNING]
-            if parallel_running
-            else accent if self.isSelected() else control.accent
-        )
-        parallel_border_width = (
-            1.5 + self._execution_pulse_phase * 1.5
-            if parallel_running
-            else 1.5
-        )
-        painter.setPen(QPen(parallel_border, parallel_border_width))
+        if parallel.uuid in self._conflicts:
+            # The caller supplies the conflict outline; don't leave a second rim.
+            painter.setPen(Qt.PenStyle.NoPen)
+        elif _entry_is_running(parallel):
+            painter.setPen(QPen(
+                STATUS_COLORS[SequenceItemStatus.RUNNING],
+                1.5 + self._execution_pulse_phase * 1.5,
+            ))
+        else:
+            painter.setPen(QPen(accent if selected else control.accent, 1.5))
         painter.drawRoundedRect(header_rect, NODE_RADIUS, NODE_RADIUS)
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(control.accent)
-        painter.drawRoundedRect(QRectF(0.0, 0.0, 5.0, header_rect.height()), 2.5, 2.5)
-        _draw_svg_icon(
-            painter,
-            IconName.WORKFLOW,
-            QRectF(18.0, 12.0, 18.0, 18.0),
-            control.accent,
+        icon_rect = QRectF(
+            header_rect.left() + PARALLEL_HEADER_PADDING,
+            layout.top + (PARALLEL_HEADER_HEIGHT - PARALLEL_HEADER_ICON_SIZE) / 2,
+            PARALLEL_HEADER_ICON_SIZE, PARALLEL_HEADER_ICON_SIZE,
         )
+        _draw_svg_icon(painter, IconName.WORKFLOW, icon_rect, control.accent)
         painter.setPen(control.header_text)
         painter.setFont(canvas_font(emphasis=True))
-        painter.drawText(
-            QRectF(46.0, 8.0, self.node_width - 64.0, 26.0),
-            Qt.AlignmentFlag.AlignVCenter,
-            "并行",
-        )
-        painter.setFont(canvas_font(secondary=True))
-        painter.drawText(
-            QRectF(46.0, 36.0, self.node_width - 64.0, 24.0),
-            Qt.AlignmentFlag.AlignVCenter,
-            "已跳过" if self.execution_skipped else f"{len(parallel.branches)} 个分支 · 全部分支完成后汇合",
-        )
+        title_rect = QRectF(header_rect)
+        title_rect.setLeft(icon_rect.right() + PARALLEL_HEADER_ICON_GAP)
+        title_rect.setRight(header_rect.right() - FOLD_TOGGLE_WIDTH)
+        painter.drawText(title_rect, Qt.AlignmentFlag.AlignVCenter, title)
+        self._paint_fold_toggle(painter, header_rect, control.accent, parallel.uuid, layout.collapsed)
+        if layout.collapsed:
+            return
 
-        branch_top = PARALLEL_HEADER_HEIGHT + PARALLEL_SECTION_GAP
-        body_top = branch_top + PARALLEL_BRANCH_HEADER_HEIGHT
-        max_children = max(
-            (len(branch.items) for branch in parallel.branches),
-            default=0,
-        )
-        body_height = max(1, max_children) * PARALLEL_CHILD_HEIGHT
-        body_height += max(0, max_children - 1) * PARALLEL_CHILD_GAP
-        footer_top = body_top + body_height + PARALLEL_SECTION_GAP
-        footer_rect = QRectF(
-            (self.node_width - LOOP_FOOTER_WIDTH) / 2.0,
-            footer_top,
-            LOOP_FOOTER_WIDTH,
-            PARALLEL_FOOTER_HEIGHT,
-        )
-
+        footer_rect = layout.footer
+        self._paint_parallel_paths(painter, layout)
         for branch_index, branch in enumerate(parallel.branches):
-            branch_left = self._parallel_branch_left(branch_index)
-            lane_rect = QRectF(
-                branch_left,
-                branch_top,
-                PARALLEL_BRANCH_WIDTH,
-                PARALLEL_BRANCH_HEADER_HEIGHT + body_height,
-            )
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(colors.surface)
-            painter.drawRoundedRect(lane_rect, NODE_RADIUS, NODE_RADIUS)
-            state = self._parallel_branch_states.get(branch.branch_id, "pending")
-            state_color, state_label = _parallel_state_style(state)
-            painter.setBrush(state_color)
-            painter.drawRoundedRect(
-                QRectF(
-                    branch_left,
-                    branch_top,
-                    PARALLEL_BRANCH_WIDTH,
-                    PARALLEL_BRANCH_HEADER_HEIGHT,
-                ),
-                NODE_RADIUS,
-                NODE_RADIUS,
-            )
-            painter.setPen(contrasting_text(state_color))
+            lane = layout.lanes[branch_index]
+            rect, label, state_color = self._parallel_branch_label(branch_index, branch, layout)
+            painter.setBrush(state_color or control.header)
+            painter.setPen(QPen(state_color or control.accent, 1.0))
+            painter.drawRoundedRect(rect, NODE_RADIUS, NODE_RADIUS)
+            painter.setPen(contrasting_text(state_color) if state_color else control.header_text)
             painter.setFont(canvas_font(emphasis=True, secondary=True))
-            painter.drawText(
-                QRectF(branch_left + 12.0, branch_top, 105.0, PARALLEL_BRANCH_HEADER_HEIGHT),
-                Qt.AlignmentFlag.AlignVCenter,
-                f"分支 {branch_index + 1}",
-            )
-            painter.setFont(canvas_font(secondary=True))
-            painter.drawText(
-                QRectF(
-                    branch_left + 112.0,
-                    branch_top,
-                    PARALLEL_BRANCH_WIDTH - 124.0,
-                    PARALLEL_BRANCH_HEADER_HEIGHT,
-                ),
-                Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
-                state_label,
-            )
+            painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, label)
             if self._editing_enabled:
-                self._paint_insert_marker(
-                    painter,
-                    body_top - PARALLEL_CHILD_GAP / 2.0,
-                    accent,
-                    center_x=branch_left + PARALLEL_BRANCH_WIDTH / 2.0,
-                    hover_phase=self._parallel_insert_hover_phase(branch.branch_id, 0),
-                )
-            for child_index, child in enumerate(branch.items):
-                child_top = body_top + child_index * (PARALLEL_CHILD_HEIGHT + PARALLEL_CHILD_GAP)
-                if self._editing_enabled and child_index > 0:
+                for index in range(len(branch.items) + 1):
+                    target = InsertionTarget(index, parallel.uuid, branch.branch_id)
                     self._paint_insert_marker(
                         painter,
-                        child_top - PARALLEL_CHILD_GAP / 2.0,
+                        lane.marker_y(index),
                         accent,
-                        center_x=branch_left + PARALLEL_BRANCH_WIDTH / 2.0,
-                        hover_phase=self._parallel_insert_hover_phase(
-                            branch.branch_id,
-                            child_index,
-                        ),
+                        center_x=lane.center_x,
+                        active=self._drop_target == target,
+                        active_phase=self._drop_pulse_phase,
+                        hover_phase=self._insert_hover_for(target),
                     )
-                child_rect = QRectF(
-                    branch_left + 8.0,
-                    child_top,
-                    PARALLEL_BRANCH_WIDTH - 16.0,
-                    PARALLEL_CHILD_HEIGHT,
+            if not branch.items:
+                area = QRectF(
+                    lane.left, lane.body_top, lane.width, PARALLEL_CHILD_HEIGHT,
                 )
-                self._paint_compact_entry_card(
-                    painter,
-                    child,
-                    child_rect,
-                    foreground,
-                    secondary_text,
-                )
-            if self._editing_enabled and branch.items:
-                self._paint_insert_marker(
-                    painter,
-                    body_top
-                    + len(branch.items) * PARALLEL_CHILD_HEIGHT
-                    + max(0, len(branch.items) - 1) * PARALLEL_CHILD_GAP
-                    + PARALLEL_CHILD_GAP / 2.0,
-                    accent,
-                    center_x=branch_left + PARALLEL_BRANCH_WIDTH / 2.0,
-                    hover_phase=self._parallel_insert_hover_phase(
-                        branch.branch_id,
-                        len(branch.items),
-                    ),
-                )
+                painter.setFont(canvas_font(secondary=True))
+                painter.setPen(colors.secondary_text)
+                painter.drawText(area, Qt.AlignmentFlag.AlignCenter, "点击 + 或拖入节点")
+            for child, rect in zip(branch.items, lane.rows, strict=True):
+                self._paint_nested_card(painter, child, rect)
 
         painter.setBrush(control.footer)
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.drawRoundedRect(footer_rect, 20.0, 20.0)
+        painter.setPen(QPen(control.accent, 1.0))
+        painter.drawRoundedRect(footer_rect, NODE_RADIUS, NODE_RADIUS)
         painter.setPen(control.footer_text)
         painter.setFont(canvas_font(emphasis=True, secondary=True))
         painter.drawText(footer_rect, Qt.AlignmentFlag.AlignCenter, "并行汇合")
-        self._paint_parallel_paths(painter, header_rect, footer_rect, branch_top)
+
+    def _paint_nested_card(
+        self, painter: QPainter, child: SequenceEntry, rect: QRectF,
+    ) -> None:
+        painter.save()
+        if self._is_dragging and self._card_selected(child.uuid):
+            self._paint_drag_source_backdrop(painter, rect)
+            painter.setOpacity(DRAG_SOURCE_OPACITY)
+        if isinstance(child, LoopBlock):
+            self._paint_loop(painter, self._loops[child.uuid])
+        elif isinstance(child, ParallelBlock):
+            self._paint_parallel(painter, self._parallels[child.uuid])
+        else:
+            colors = canvas_colors()
+            self._paint_compact_entry_card(
+                painter, child, rect, colors.text, colors.secondary_text,
+                emphasized=self._card_selected(child.uuid),
+            )
+        if child.uuid in self._conflicts:
+            self._outline_conflict(painter, self._layout.cards[child.uuid].header)
+        painter.restore()
 
     def _paint_compact_entry_card(
         self,
         painter: QPainter,
-        entry: SequenceEntry,
+        entry: SequenceItem | SubworkflowBlock,
         rect: QRectF,
         foreground: QColor,
         secondary_text: QColor,
@@ -1103,19 +1119,14 @@ class WorkflowNodeItem(QGraphicsObject):
         painter.drawRoundedRect(rect, NODE_RADIUS, NODE_RADIUS)
         painter.setPen(foreground)
         painter.setFont(canvas_font(emphasis=True, secondary=True))
-        if isinstance(entry, LoopBlock):
-            label = "循环"
-            count = f"{entry.repeat_count} 次 · {len(entry.items)} 项"
-        elif isinstance(entry, SubworkflowBlock):
-            label = f"子流程 · {entry.name}"
-            count = f"{len(entry.items)} 个节点"
-        else:
-            label = "嵌套并行"
-            count = f"{len(entry.branches)} 个分支"
+        label = f"子流程 · {entry.name}"
+        count = f"{len(entry.items)} 个节点"
         painter.drawText(
             QRectF(rect.left() + 12.0, rect.top() + 6.0, rect.width() - 24.0, 24.0),
             Qt.AlignmentFlag.AlignVCenter,
-            label,
+            painter.fontMetrics().elidedText(
+                label, Qt.TextElideMode.ElideRight, int(rect.width() - 24)
+            ),
         )
         painter.setPen(secondary_text)
         painter.setFont(canvas_font(secondary=True))
@@ -1134,28 +1145,37 @@ class WorkflowNodeItem(QGraphicsObject):
         painter.drawRoundedRect(rect, NODE_RADIUS, NODE_RADIUS)
         painter.restore()
 
-    def _paint_parallel_paths(
-        self,
-        painter: QPainter,
-        header_rect: QRectF,
-        footer_rect: QRectF,
-        branch_top: float,
-    ) -> None:
-        parallel = self.entry
-        if not isinstance(parallel, ParallelBlock):
-            return
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.setPen(QPen(QColor("#a78bfa"), 2.0))
-        for branch_index, _branch in enumerate(parallel.branches):
-            branch_center = self._parallel_branch_left(branch_index) + PARALLEL_BRANCH_WIDTH / 2.0
-            painter.drawLine(
+    @staticmethod
+    def _paint_parallel_paths(painter: QPainter, layout: ParallelLayout) -> None:
+        header_rect, footer_rect = layout.header, layout.footer
+        lane_bottom = layout.lane_bottom
+        paths = QPainterPath()
+        for branch, lane in zip(layout.entry.branches, layout.lanes, strict=True):
+            branch_center = lane.center_x
+            paths.addPath(_parallel_connector(
                 QPointF(header_rect.center().x(), header_rect.bottom()),
-                QPointF(branch_center, branch_top),
-            )
-            painter.drawLine(
-                QPointF(branch_center, footer_rect.top() - PARALLEL_SECTION_GAP),
+                QPointF(branch_center, layout.branch_top),
+            ))
+            # Leave the empty-branch hint clear without painting a background.
+            if not branch.items:
+                paths.lineTo(branch_center, lane.body_top)
+                paths.moveTo(branch_center, lane.body_top + PARALLEL_CHILD_HEIGHT)
+            # Draw only the gaps. Every nested control owns its internal paths.
+            for rect in lane.rows:
+                paths.lineTo(branch_center, rect.top())
+                paths.moveTo(branch_center, rect.bottom())
+            paths.lineTo(branch_center, lane_bottom)
+            paths.addPath(_parallel_connector(
+                QPointF(branch_center, lane_bottom),
                 QPointF(footer_rect.center().x(), footer_rect.top()),
-            )
+            ))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        color = control_flow_colors(ControlFlowKind.PARALLEL).path
+        color.setAlphaF(0.72)
+        pen = QPen(color, 1.8)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        painter.setPen(pen)
+        painter.drawPath(paths)
 
     @staticmethod
     def _paint_insert_marker(
@@ -1203,253 +1223,131 @@ class WorkflowNodeItem(QGraphicsObject):
         )
 
     @staticmethod
-    def _paint_loop_paths(
-        painter: QPainter,
-        header_rect: QRectF,
-        footer_rect: QRectF,
-        loop_color: QColor,
-    ) -> None:
-        left_x = 24.0
-        right_x = LOOP_NODE_WIDTH - 24.0
-        header_center_y = header_rect.center().y()
-        footer_center_y = footer_rect.center().y()
-        path_color = QColor(loop_color)
-        is_dark = canvas_colors().canvas.lightnessF() < 0.5
-        path_color.setAlpha(205 if is_dark else 175)
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-
-        forward_path = QPainterPath()
-        forward_path.moveTo(header_rect.right(), header_center_y)
-        forward_path.cubicTo(
-            right_x,
-            header_center_y,
-            right_x,
-            footer_center_y,
-            footer_rect.right(),
-            footer_center_y,
-        )
-        painter.setPen(QPen(path_color, 1.5))
-        painter.drawPath(forward_path)
-
-        return_path = QPainterPath()
-        return_path.moveTo(footer_rect.left(), footer_center_y)
-        return_path.cubicTo(
-            left_x,
-            footer_center_y,
-            left_x,
-            header_center_y,
-            header_rect.left(),
-            header_center_y,
-        )
-        return_pen = QPen(path_color, 1.5, Qt.PenStyle.DashLine)
-        painter.setPen(return_pen)
-        painter.drawPath(return_path)
-
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(path_color)
-        for point in (
-            QPointF(header_rect.left(), header_center_y),
-            QPointF(header_rect.right(), header_center_y),
-            QPointF(footer_rect.left(), footer_center_y),
-            QPointF(footer_rect.right(), footer_center_y),
-        ):
-            painter.drawEllipse(point, 2.5, 2.5)
-
-        left_label_rect = QRectF(
-            4.0,
-            header_center_y + 15.0,
-            header_rect.left() - 14.0,
-            24.0,
-        )
-        right_label_rect = QRectF(
-            header_rect.right() + 6.0,
-            header_center_y + 15.0,
-            right_x - header_rect.right() - 8.0,
-            24.0,
-        )
-        label_surface = QColor(canvas_colors().canvas)
-        label_surface.setAlpha(235)
-        painter.setBrush(label_surface)
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.drawRoundedRect(left_label_rect, 5.0, 5.0)
-        painter.drawRoundedRect(right_label_rect, 5.0, 5.0)
+    def _paint_loop_paths(painter: QPainter, layout: LoopLayout, color: QColor) -> None:
+        header, footer = layout.header, layout.footer
+        top, bottom = header.center().y(), footer.center().y()
+        # Keep bends near the ports: one long cubic crosses the last few cards
+        # when a loop grows to many rows.
+        widest = max((rect.width() for rect in layout.rows), default=header.width())
+        wide = widest > header.width()
+        bend = 36.0 if wide else min(80.0, (bottom - top) / 2)
+        gutter = (layout.bounds.width() - header.width()) / 2
+        reach = (layout.bounds.width() + max(header.width(), widest)) / 4
+        surface = canvas_colors().canvas
+        path_color = QColor(color)
+        path_color.setAlpha(205 if surface.lightnessF() < 0.5 else 175)
         painter.setFont(canvas_font(secondary=True))
-        painter.setPen(path_color)
-        painter.drawText(
-            left_label_rect,
-            Qt.AlignmentFlag.AlignCenter,
-            "下一次",
-        )
-        painter.drawText(
-            right_label_rect,
-            Qt.AlignmentFlag.AlignCenter,
-            "达到次数",
-        )
+        for direction, label, style in (
+            (-1, "下一次", Qt.PenStyle.DashLine),
+            (1, "达到次数", Qt.PenStyle.SolidLine),
+        ):
+            start = QPointF(layout.center_x + direction * header.width() / 2, top)
+            end = QPointF(layout.center_x + direction * footer.width() / 2, bottom)
+            rail = layout.center_x + direction * reach
+            path = QPainterPath(start)
+            if wide:
+                path.lineTo(rail - direction * bend, top)
+            path.quadTo(rail, top, rail, top + bend)
+            path.lineTo(rail, bottom - bend)
+            if wide:
+                path.quadTo(rail, bottom, rail - direction * bend, bottom)
+                path.lineTo(end)
+            else:
+                path.quadTo(rail, bottom, end.x(), bottom)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(QPen(path_color, 1.5, style))
+            painter.drawPath(path)
 
-    def _item_uuid_at(self, position: QPointF) -> str:
-        if isinstance(self.entry, ParallelBlock):
-            target = self.parallel_child_at(position)
-            return target[1] if target is not None else self.entry.uuid
-        if not isinstance(self.entry, LoopBlock):
-            return self.entry.uuid
-        body_top = LOOP_HEADER_HEIGHT + LOOP_SECTION_GAP
-        for index, child in enumerate(self.entry.items):
-            child_top = body_top + index * (LOOP_CHILD_HEIGHT + LOOP_CHILD_GAP)
-            if child_top <= position.y() <= child_top + LOOP_CHILD_HEIGHT:
-                return child.uuid
-        return self.entry.uuid
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(path_color)
+            painter.drawEllipse(start, 2.5, 2.5)
+            painter.drawEllipse(end, 2.5, 2.5)
+            span = min(88.0, gutter - 4)
+            label_x = (rail + start.x()) / 2 if wide else rail
+            caption = QRectF(label_x - span / 2, top + 15, span, 24)
+            painter.setBrush(surface)
+            painter.drawRoundedRect(caption, 5.0, 5.0)
+            painter.setPen(path_color)
+            painter.drawText(caption, Qt.AlignmentFlag.AlignCenter, label)
 
-    def _entry_at(self, position: QPointF) -> SequenceEntry:
-        """Return the concrete card under the pointer, or this container."""
-        if isinstance(self.entry, LoopBlock):
-            body_top = LOOP_HEADER_HEIGHT + LOOP_SECTION_GAP
-            card_left = (LOOP_NODE_WIDTH - NODE_WIDTH) / 2.0
-            for index, child in enumerate(self.entry.items):
-                child_rect = QRectF(
-                    card_left,
-                    body_top + index * (LOOP_CHILD_HEIGHT + LOOP_CHILD_GAP),
-                    NODE_WIDTH,
-                    LOOP_CHILD_HEIGHT,
-                )
-                if child_rect.contains(position):
-                    return child
-        elif isinstance(self.entry, ParallelBlock):
-            target = self.parallel_child_at(position)
-            if target is not None:
-                branch_id, child_uuid = target
-                for branch in self.entry.branches:
-                    if branch.branch_id == branch_id:
-                        return next(
-                            child
-                            for child in branch.items
-                            if child.uuid == child_uuid
-                        )
-        return self.entry
+    def _card_at(self, position: QPointF) -> tuple[SequenceEntry, QRectF]:
+        """Return the draggable entry and the bounds of its entire preview."""
+        for card in self._layout.cards.values():
+            if card.header.contains(position):
+                return card.entry, card.bounds
+        return self.entry, self.boundingRect()
 
     def item_uuid_at(self, position: QPointF) -> str:
         """Resolve the entry represented at a local position."""
-        return self._item_uuid_at(position)
+        return self._card_at(position)[0].uuid
+
+    def context_item_uuid_at(self, position: QPointF) -> str | None:
+        """Only a card or its header can open a destructive node menu."""
+        entry, _ = self._card_at(position)
+        if entry is self.entry and not self._header_rect().contains(position):
+            return None
+        return entry.uuid
 
     def tooltip_at(self, position: QPointF) -> str:
         """Resolve tooltip content for the concrete card below a local pointer."""
+        if (fold_id := self._fold_at(position)) is not None:
+            return f"{self.fold_label_for(fold_id)}（仅改变画布显示）"
         if self._insert_target_at(position) is not None:
             return _INSERT_ACTION_TOOLTIP
-        return self._tooltip_for_entry(self._entry_at(position))
+        if label := self._branch_label_at(position):
+            layout, index = label
+            name = layout.entry.branches[index].name or f"分支 {index + 1}"
+            return f"{name} · 双击进入分支"
+        entry, _ = self._card_at(position)
+        if conflict := self._conflicts.get(entry.uuid):
+            return conflict
+        if entry is not self.entry and isinstance(entry, (LoopBlock, ParallelBlock)):
+            return f"{self._tooltip_for_entry(entry)}\n双击进入所在分支或循环体编辑"
+        return self._tooltip_for_entry(entry)
 
-    def parallel_child_at(self, position: QPointF) -> tuple[str, str] | None:
-        parallel = self.entry
-        if not isinstance(parallel, ParallelBlock):
-            return None
-        branch_index = self._parallel_branch_index_at(position.x())
-        if branch_index is None:
-            return None
-        body_top = PARALLEL_HEADER_HEIGHT + PARALLEL_SECTION_GAP + PARALLEL_BRANCH_HEADER_HEIGHT
-        branch = parallel.branches[branch_index]
-        for child_index, child in enumerate(branch.items):
-            child_top = body_top + child_index * (PARALLEL_CHILD_HEIGHT + PARALLEL_CHILD_GAP)
-            if child_top <= position.y() <= child_top + PARALLEL_CHILD_HEIGHT:
-                return branch.branch_id, child.uuid
-        return None
+    def drop_target_at(self, position: QPointF) -> InsertionTarget | None:
+        return self._layout.drop_target(position) if self._editing_enabled else None
+
+    def insertion_center(self, target: InsertionTarget) -> QPointF:
+        """Scene position of a visible inline +, using the same layout as paint."""
+        owner = target.container_id
+        if owner is None:
+            raise ValueError("A root marker is not part of a node")
+        if target.branch_id is None:
+            loop = self._loops[owner]
+            return self.mapToScene(QPointF(loop.center_x, loop.marker_y(target.index)))
+        block = self._parallels[owner]
+        for branch, lane in zip(block.entry.branches, block.lanes, strict=True):
+            if branch.branch_id == target.branch_id:
+                return self.mapToScene(QPointF(lane.center_x, lane.marker_y(target.index)))
+        raise ValueError("Insertion branch is not visible")
 
     def parallel_drop_target(self, position: QPointF) -> tuple[str, int] | None:
-        parallel = self.entry
-        if not isinstance(parallel, ParallelBlock):
+        target = self.drop_target_at(position)
+        if target is None or target.branch_id is None:
             return None
-        branch_index = self._parallel_branch_index_at(position.x())
-        if branch_index is None:
-            return None
-        branch = parallel.branches[branch_index]
-        body_top = PARALLEL_HEADER_HEIGHT + PARALLEL_SECTION_GAP + PARALLEL_BRANCH_HEADER_HEIGHT
-        insertion_index = 0
-        for child_index in range(len(branch.items)):
-            child_center = (
-                body_top
-                + child_index * (PARALLEL_CHILD_HEIGHT + PARALLEL_CHILD_GAP)
-                + PARALLEL_CHILD_HEIGHT / 2.0
-            )
-            if position.y() < child_center:
-                break
-            insertion_index = child_index + 1
-        return branch.branch_id, insertion_index
+        return target.branch_id, target.index
 
-    def _parallel_insertion_at(
-        self,
-        position: QPointF,
-    ) -> tuple[str, int] | None:
-        if not self._editing_enabled:
-            return None
-        target = self.parallel_drop_target(position)
-        if target is None:
-            return None
-        _branch_id, insertion_index = target
-        body_top = PARALLEL_HEADER_HEIGHT + PARALLEL_SECTION_GAP + PARALLEL_BRANCH_HEADER_HEIGHT
-        center_y = body_top - PARALLEL_CHILD_GAP / 2.0
-        if insertion_index > 0:
-            center_y = (
-                body_top
-                + insertion_index * PARALLEL_CHILD_HEIGHT
-                + (insertion_index - 0.5) * PARALLEL_CHILD_GAP
-            )
-        return target if abs(position.y() - center_y) <= 20.0 else None
+    def _parallel_marker_y(self, index: int, branch_index: int = 0) -> float:
+        return self._lanes[branch_index].marker_y(index)
 
-    def _parallel_branch_index_at(self, local_x: float) -> int | None:
-        parallel = self.entry
-        if not isinstance(parallel, ParallelBlock):
+    def _parallel_insertion_at(self, position: QPointF) -> tuple[str, int] | None:
+        target = self._insert_target_at(position)
+        if target is None or target.branch_id is None:
             return None
-        for index, _branch in enumerate(parallel.branches):
-            left = self._parallel_branch_left(index)
-            if left <= local_x <= left + PARALLEL_BRANCH_WIDTH:
-                return index
-        return None
+        return target.branch_id, target.index
 
-    @staticmethod
-    def _parallel_branch_left(branch_index: int) -> float:
-        return PARALLEL_BRANCH_PADDING + branch_index * (
-            PARALLEL_BRANCH_WIDTH + PARALLEL_BRANCH_GAP
-        )
-
-    def _loop_insertion_index_at(self, position: QPointF) -> int | None:
-        if not self._editing_enabled or not isinstance(self.entry, LoopBlock):
-            return None
-        if abs(position.x() - LOOP_NODE_WIDTH / 2.0) > 24.0:
-            return None
-        body_top = LOOP_HEADER_HEIGHT + LOOP_SECTION_GAP
-        insertion_centers = [body_top - LOOP_SECTION_GAP / 2.0]
-        insertion_centers.extend(
-            body_top + index * (LOOP_CHILD_HEIGHT + LOOP_CHILD_GAP) - LOOP_CHILD_GAP / 2.0
-            for index in range(1, len(self.entry.items))
-        )
-        if self.entry.items:
-            insertion_centers.append(
-                body_top
-                + len(self.entry.items) * LOOP_CHILD_HEIGHT
-                + (len(self.entry.items) - 1) * LOOP_CHILD_GAP
-                + LOOP_SECTION_GAP / 2.0
-            )
-        for index, center_y in enumerate(insertion_centers):
-            if abs(position.y() - center_y) <= 20.0:
-                return index
-        return None
+    def loop_target_at(self, position: QPointF) -> InsertionTarget | None:
+        target = self.drop_target_at(position)
+        return target if target is not None and target.branch_id is None else None
 
     def loop_drop_target(self, position: QPointF) -> int | None:
-        """Resolve a pointer position to an insertion index in this loop body."""
-        if not isinstance(self.entry, LoopBlock):
-            return None
-        card_left = (LOOP_NODE_WIDTH - NODE_WIDTH) / 2.0
-        if not card_left <= position.x() <= card_left + NODE_WIDTH:
-            return None
-        body_top = LOOP_HEADER_HEIGHT + LOOP_SECTION_GAP
-        footer_top = self.node_height - LOOP_FOOTER_HEIGHT
-        if not body_top <= position.y() <= footer_top:
-            return None
-        child_index = 0
-        for index, _child in enumerate(self.entry.items):
-            center_y = body_top + index * (LOOP_CHILD_HEIGHT + LOOP_CHILD_GAP)
-            center_y += LOOP_CHILD_HEIGHT / 2.0
-            if position.y() < center_y:
-                break
-            child_index = index + 1
-        return child_index
+        target = self.loop_target_at(position)
+        return target.index if target is not None else None
+
+    def _loop_insertion_index_at(self, position: QPointF) -> int | None:
+        target = self._insert_target_at(position)
+        return target.index if target is not None and target.branch_id is None else None
 
     def hoverEnterEvent(self, event: QGraphicsSceneHoverEvent) -> None:  # noqa: N802
         self._is_hovered = True
@@ -1457,28 +1355,29 @@ class WorkflowNodeItem(QGraphicsObject):
         super().hoverEnterEvent(event)
 
     def hoverMoveEvent(self, event: QGraphicsSceneHoverEvent) -> None:  # noqa: N802
-        insert_target = self._insert_target_at(event.pos())
-        self._set_hovered_insert_target(insert_target)
-        if insert_target is not None:
-            self.setToolTip(_INSERT_ACTION_TOOLTIP)
-        else:
-            self.setToolTip(self._tooltip_for_entry(self._entry_at(event.pos())))
+        over_toggle = self._fold_at(event.pos())
+        if self._fold_hovered != over_toggle:
+            self._fold_hovered = over_toggle
+            self.setCursor(Qt.CursorShape.PointingHandCursor if over_toggle else Qt.CursorShape.OpenHandCursor)
+            self.update()
+        target = self._insert_target_at(event.pos())
+        self._set_hovered_insert_target(target)
+        self.setToolTip(_INSERT_ACTION_TOOLTIP if target is not None else self.tooltip_at(event.pos()))
         super().hoverMoveEvent(event)
 
     def hoverLeaveEvent(self, event: QGraphicsSceneHoverEvent) -> None:  # noqa: N802
         self._is_hovered = False
+        self._fold_hovered = None
+        self.setCursor(Qt.CursorShape.OpenHandCursor)
         self.update()
         self._set_hovered_insert_target(None)
         self.setToolTip(self._tooltip())
         super().hoverLeaveEvent(event)
 
-    def _insert_target_at(self, position: QPointF) -> tuple[str, int] | None:
-        loop_index = self._loop_insertion_index_at(position)
-        if loop_index is not None:
-            return ("", loop_index)
-        return self._parallel_insertion_at(position)
+    def _insert_target_at(self, position: QPointF) -> InsertionTarget | None:
+        return self._layout.marker_at(position) if self._editing_enabled else None
 
-    def _set_hovered_insert_target(self, target: tuple[str, int] | None) -> None:
+    def _set_hovered_insert_target(self, target: InsertionTarget | None) -> None:
         if self._hovered_insert_target == target:
             return
         self._hovered_insert_target = target
@@ -1493,11 +1392,7 @@ class WorkflowNodeItem(QGraphicsObject):
             self._insert_hover_phase = float(value)
             self.update()
 
-    def _loop_insert_hover_phase(self, index: int) -> float:
-        return self._insert_hover_phase if self._hovered_insert_target == ("", index) else 0.0
-
-    def _parallel_insert_hover_phase(self, branch_id: str, index: int) -> float:
-        target = (branch_id, index)
+    def _insert_hover_for(self, target: InsertionTarget) -> float:
         return self._insert_hover_phase if self._hovered_insert_target == target else 0.0
 
     def _tooltip(self) -> str:
@@ -1514,21 +1409,14 @@ class WorkflowNodeItem(QGraphicsObject):
             )
         if isinstance(entry, ParallelBlock):
             action_count = sum(len(branch.items) for branch in entry.branches)
-            return f"并行 · {len(entry.branches)} 个分支\n共 {action_count} 个控制流节点"
+            return (
+                f"并行 · {len(entry.branches)} 个分支\n"
+                f"共 {action_count} 个控制流节点，全部分支完成后汇合"
+            )
         parameters = ", ".join(
             f"{name}={value}" for name, value in list(entry.definition.parameters.items())[:5]
         )
         return f"{entry.definition.name}\n{parameters or '无参数'}"
-
-
-def _parallel_state_style(state: str) -> tuple[QColor, str]:
-    return {
-        "started": (QColor("#2563eb"), "执行中"),
-        "completed": (QColor("#16a34a"), "完成"),
-        "failed": (QColor("#dc2626"), "失败"),
-        "cancelled": (QColor("#64748b"), "已取消"),
-        "pending": (QColor("#475569"), "等待"),
-    }.get(state, (QColor("#475569"), "等待"))
 
 
 class StartEndItem(QGraphicsObject):

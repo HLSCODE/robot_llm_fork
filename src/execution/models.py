@@ -61,6 +61,7 @@ class ExecutionSnapshot:
     finished_at: float | None = None
     outputs: dict[str, Any] = field(default_factory=dict)
     outputs_complete: bool = False
+    active_run_ids: tuple[str, ...] = ()
 
     @property
     def active(self) -> bool:
@@ -120,11 +121,12 @@ class ParallelResourceConflictError(ExecutionRuntimeError):
         parallel_id: str,
         resource_id: str,
         branch_ids: tuple[str, str],
+        detail: str = "",
     ) -> None:
         self.parallel_id = parallel_id
         self.resource_id = resource_id
         self.branch_ids = branch_ids
         super().__init__(
-            f"parallel '{parallel_id}' branches {branch_ids[0]!r} and "
+            detail or f"parallel '{parallel_id}' branches {branch_ids[0]!r} and "
             f"{branch_ids[1]!r} both require resource {resource_id!r}"
         )

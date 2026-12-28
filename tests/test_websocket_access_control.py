@@ -8,7 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from src.application import DataCollectionState
-from src.execution import ExecutionState
+from src.execution import ExecutionSnapshot, ExecutionState
 from src.robot_server.security import (
     WebSocketAccessController,
     WebSocketAccessError,
@@ -48,7 +48,7 @@ class _FakeExecution:
         self.state = ExecutionState.RUNNING
 
     def snapshot(self):
-        return SimpleNamespace(state=self.state)
+        return ExecutionSnapshot("run", self.state)
 
     def pause(self) -> None:
         self.pause_count += 1

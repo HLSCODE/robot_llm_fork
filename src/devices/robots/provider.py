@@ -17,6 +17,14 @@ class RobotProviderDefinition:
     name: str
     capabilities: frozenset[DeviceCapability]
     create: Callable[[RobotConfiguration], RobotSystem]
+    parallel_arms_enabled: Callable[[RobotConfiguration], bool] | None = None
+
+    def capabilities_for(self, config: RobotConfiguration) -> set[DeviceCapability]:
+        """Register only capabilities available in the selected operating mode."""
+        result = set(self.capabilities)
+        if self.parallel_arms_enabled is not None and self.parallel_arms_enabled(config):
+            result.add(DeviceCapability.PARALLEL_ARM_MOTION)
+        return result
 
     def __post_init__(self) -> None:
         if not self.name.strip():

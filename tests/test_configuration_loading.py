@@ -240,6 +240,7 @@ class ConfigurationLoadingTests(unittest.TestCase):
                 model = "tianji-lab"
                 controller_ip = "192.0.2.20"
                 subscription_interval_seconds = 0.02
+                parallel_arm_motion = true
                 movej_tolerance = 0.003
                 movej_p_tolerance = 0.004
                 movel_tolerance = 0.005
@@ -260,6 +261,7 @@ class ConfigurationLoadingTests(unittest.TestCase):
         self.assertEqual(25, settings.robot.move_velocity)
         self.assertEqual("tianji-lab", settings.robot_tianji.model)
         self.assertEqual("192.0.2.20", settings.robot_tianji.controller_ip)
+        self.assertTrue(settings.robot_tianji.parallel_arm_motion)
         self.assertEqual(0.003, settings.robot_tianji.movej_tolerance)
         self.assertEqual(0.004, settings.robot_tianji.movej_p_tolerance)
         self.assertEqual(0.005, settings.robot_tianji.movel_tolerance)

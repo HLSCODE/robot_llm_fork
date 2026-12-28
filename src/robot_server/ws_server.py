@@ -8,11 +8,12 @@ WebSocket 服务端
     === 执行控制 ===
         {"action": "execute",       "sequence": [...]}     执行动作序列
         {"action": "execute_task",  "name": "xxx.workflow.json"} 加载并执行已保存的任务
-        {"action": "stop"}                                 停止当前执行
+        {"action": "run_status", "run_id": "..."}          查询已保存任务的运行回执
+        {"action": "stop", "run_id": "..."}                停止单次执行（仅一个任务时 ID 可省略）
         {"action": "quick_stop"}                           向支持的运动设备发送软件快停
         {"action": "emergency_stop"}                       向支持的运动设备发送软件急停
-        {"action": "pause"}                                暂停执行
-        {"action": "resume"}                               恢复执行
+        {"action": "pause", "run_id": "..."}               暂停执行（仅一个任务时 ID 可省略）
+        {"action": "resume", "run_id": "..."}              恢复执行（仅一个任务时 ID 可省略）
 
     === 动作库管理 ===
         {"action": "list_actions"}                         获取动作库（按类型分组）
@@ -624,6 +625,7 @@ class RobotWebSocketServer:
                 self._execution_handler._handle_execute_task,
                 control,
             ),
+            "run_status": WebSocketRoute(self._execution_handler._handle_run_status, authenticated),
             "stop": WebSocketRoute(self._execution_handler._handle_stop, control),
             "quick_stop": WebSocketRoute(
                 self._execution_handler._handle_quick_stop,
@@ -839,6 +841,7 @@ class RobotWebSocketServer:
             "execution": {
                 "execute",
                 "execute_task",
+                "run_status",
                 "stop",
                 "quick_stop",
                 "emergency_stop",

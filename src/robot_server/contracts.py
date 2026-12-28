@@ -109,18 +109,19 @@ class TaskApi:
         session = self.access.authorize(request.client_id, level)
         principal = session.principal or request.client_id
         if command in {"execution.pause", "execution.resume"}:
+            if "run_id" in parameters:
+                return self.tasks.control_run(parameters["run_id"], principal, command.split(".")[1])
             if self._execution is None:
                 raise TaskServiceError("unavailable", "执行控制服务未配置")
             try:
                 if command == "execution.pause":
-                    self._execution.pause()
+                    controlled_id = self._execution.pause()
                 else:
-                    self._execution.resume()
+                    controlled_id = self._execution.resume()
             except ExecutionStateError as error:
                 raise TaskServiceError("invalid_execution_state", str(error)) from error
-            snapshot = self._execution.snapshot()
             return {
-                "run_id": snapshot.run_id,
+                "run_id": controlled_id,
                 "status": "pause_requested" if command == "execution.pause" else "resume_requested",
             }
         if command == "safety.emergency_stop":

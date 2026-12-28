@@ -412,6 +412,10 @@ QFrame#applicationWindowSurface {{
 QFrame#applicationWindowSurface[windowCorners="rounded"] {{
     border-radius: 10px;
 }}
+QFrame#workflowMarquee {{
+    background: #1c{colors.accent.lstrip("#")};
+    border: 1px solid {colors.accent}; border-radius: 3px;
+}}
 QDialog#appDialogWindow {{ background: transparent; }}
 QFrame#appDialogSurface {{
     background: {colors.surface}; color: {colors.text};
@@ -611,15 +615,17 @@ QStackedWidget#workbenchSideBar, QWidget[workbenchCard="true"] {{
 QStackedWidget#workbenchSideBar QListWidget {{ background: transparent; }}
 QStackedWidget#workbenchBottomPanel {{ background: {colors.surface}; }}
 QWidget#paneHeader, QWidget#workflowCommandBar {{ background: transparent; border: none; }}
-QPushButton#workflowBreadcrumb {{
-    background: transparent; border: none; color: {colors.text_muted};
-    padding: 4px 8px;
+QToolButton#workflowBreadcrumb {{
+    background: transparent; border: none; border-radius: 5px;
+    color: {colors.text_muted}; padding: 3px 5px;
 }}
-QPushButton#workflowBreadcrumb:hover {{
+QToolButton#workflowBreadcrumb:hover, QToolButton#workflowBreadcrumb:focus {{
     background: {colors.selection}; color: {colors.text};
 }}
-QPushButton#workflowBreadcrumb:pressed {{
-    background: {colors.border}; color: {colors.text};
+QToolButton#workflowBreadcrumb:pressed {{ background: {colors.border}; }}
+QLabel#workflowPathSeparator {{ color: {colors.text_muted}; background: transparent; }}
+QLabel#workflowPathCurrent {{
+    color: {colors.accent}; font-weight: 600; background: transparent;
 }}
 QLabel#paneHeaderTitle {{ color: {colors.text}; font-weight: 700; padding-left: 2px; }}
 QToolButton#paneToolButton {{
@@ -692,6 +698,7 @@ QMenu {{
     border: 1px solid {colors.border}; padding: 6px;
 }}
 QMenu::item {{ min-width: 150px; padding: 7px 28px; margin: 1px 0; border-radius: 5px; }}
+QMenu#nodeInsertionMenu::item, QMenu#workflowPathMenu::item {{ min-width: 108px; padding: 8px 14px; }}
 QMenu::item:selected {{ background: {colors.selection}; color: {colors.text}; }}
 QMenu::item:disabled {{ color: {colors.disabled_text}; }}
 QMenu::separator {{ height: 1px; background: {colors.border}; margin: 5px 8px; }}

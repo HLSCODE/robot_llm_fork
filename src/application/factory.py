@@ -56,7 +56,7 @@ from .workflow_preflight import WorkflowPreflightService
 from .saved_tasks import SavedTaskService
 from .shaker_choices import ShakerChoices
 from ..persistence.hole_inventory import ShakerInventory
-from ..persistence.tube_racks import TubeRacks
+from ..persistence.tube_racks import TubeRacks, read_station_arms
 from ..persistence.user_frames import UserFrames
 from ..execution.handlers.centrifuge import CentrifugePoints
 from ..execution.handlers.shaker import load_shaker_stations
@@ -80,13 +80,19 @@ def create_application_services(
         configuration=vision_configuration(settings.vision),
     )
     station_storage.load_profiles()
+    frames = UserFrames.for_profile(data_paths.profile_root, simulation)
+    rack_directory = data_paths.profile_root / "racks"
     composition = CompositionService(
         JsonCompositionRepository(
             robot_profile_id=robot_profile_id,
             actions_directory=data_paths.actions_directory,
             workflows_directory=data_paths.workflows_directory,
             workflow_drafts_directory=data_paths.workflow_drafts_directory,
-        )
+        ),
+        rack_arms_reader=lambda: read_station_arms(rack_directory),
+    )
+    racks = TubeRacks(
+        rack_directory, composition.list_actions, simulation=simulation, frames=frames,
     )
     workflow_editing = WorkflowEditingSession(composition)
     device_runtime = create_device_runtime(settings, simulation=simulation)
@@ -147,8 +153,6 @@ def create_application_services(
         relocalization_pipeline=(vision_fixture.relocalize if vision_fixture else None),
         station_storage=station_storage,
     )
-    frames = UserFrames.for_profile(data_paths.profile_root, simulation)
-    racks = TubeRacks(data_paths.profile_root / "racks", composition.list_actions, simulation=simulation, frames=frames)
     centrifuge_file = data_paths.profile_root / "centrifuge" / "points.toml"
 
     def load_centrifuge_points(arm: str) -> CentrifugePoints:
@@ -194,6 +198,8 @@ def create_application_services(
         engine=engine,
         resource_arbiter=resources,
         execution_resources=engine.required_resources,
+        max_concurrent_tasks=settings.server.max_concurrent_tasks,
+        prepare_task=engine.prepare_task,
     )
     execution = ExecutionService(
         manager,
@@ -233,6 +239,7 @@ def create_application_services(
         teleoperation,
         trajectory_teaching,
         wait_timeout_seconds=settings.execution.safety_stop_wait_timeout_seconds,
+        block_submissions=manager.block_submissions,
     )
     devices = DeviceManagementService(
         device_runtime,

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import pytest
+from PySide6.QtCore import QEvent
 from PySide6.QtWidgets import QApplication
 
 from src.gui.theme import DARK_COLORS, LIGHT_COLORS, build_palette, build_stylesheet
@@ -25,3 +26,7 @@ def test_workflow_save_permission_is_explicit_and_theme_compatible(colors, edit_
     restored = WorkflowSaveDialog("已开放任务", allow_remote=True)
     assert restored.allow_remote_checkbox.isChecked()
     restored.close()
+    # Don't let a later worker thread's cyclic GC destroy these top-level dialogs.
+    for window in (dialog, restored):
+        window.deleteLater()
+        app.sendPostedEvents(window, QEvent.Type.DeferredDelete)

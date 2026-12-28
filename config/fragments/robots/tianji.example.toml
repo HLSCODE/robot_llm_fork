@@ -8,6 +8,11 @@ model = "tianji-dual"
 controller_ip = "192.168.1.190"
 subscription_interval_seconds = 0.01
 
+# 真机双臂分支并行需显式开启，且 [robot].move_block 必须为 1。
+# 仅在确认两臂及工具运动空间互不干涉后启用；资源校验不做空间碰撞检测。
+# 仿真默认支持并行。此设置不会同时启动多个独立任务。
+parallel_arm_motion = false
+
 # 各 SDK 方法阻塞等待时的到位判断容差，必须为大于零的有限数。
 # movej / movej_p：每个关节的误差阈值，单位 rad（即使目标输入为角度）。
 movej_tolerance = 0.01

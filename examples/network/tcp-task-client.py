@@ -1,6 +1,7 @@
 """Call saved tasks or read and initialize rack stock without automatic retries.
 
 uv run --env-file .env python examples/network/tcp-task-client.py --rack-status left_tube_rack
+uv run --env-file .env python examples/network/tcp-task-client.py --parallel task_a task_b
 Reuse --request-id and the original arguments to retrieve a receipt after reconnect.
 """
 
@@ -31,6 +32,12 @@ def main() -> None:
     parser.add_argument("--port", type=int, default=8766)
     command = parser.add_mutually_exclusive_group()
     command.add_argument("--task")
+    command.add_argument(
+        "--parallel",
+        nargs="+",
+        metavar="TASK",
+        help="Submit independent tasks on one connection and wait for all accepted runs",
+    )
     command.add_argument("--run-id", help="Query a previous run")
     command.add_argument("--rack-status", metavar="RACK")
     command.add_argument("--rack-init", metavar="RACK")
@@ -56,6 +63,10 @@ def main() -> None:
     }
     if arguments and not args.task:
         parser.error("孔位和未检出策略只能用于 --task")
+    if args.parallel and (len(args.parallel) < 2 or args.request_id):
+        parser.error(
+            "--parallel 需要至少两个任务，独立生成请求 ID；重试请使用 --task 和原 --request-id"
+        )
     if args.rack_init:
         if not args.occupied:
             parser.error("--rack-init 需要 --occupied")
@@ -65,7 +76,8 @@ def main() -> None:
     elif args.occupied is not None or args.confirmed:
         parser.error("--occupied 和 --confirmed 只能用于 --rack-init")
     request_id = args.request_id or uuid4().hex
-    print(f"request_id={request_id}", flush=True)
+    if not args.parallel:
+        print(f"request_id={request_id}", flush=True)
     connection = socket.create_connection((args.host, args.port), timeout=10)
     if args.ca:
         connection = ssl.create_default_context(cafile=args.ca).wrap_socket(
@@ -74,14 +86,29 @@ def main() -> None:
     connection.settimeout(3600)
     try:
         with connection.makefile("rwb") as stream:
+            pending: set[str] = set()
+            failed = False
+
+            def receive():
+                nonlocal failed
+                line = stream.readline()
+                if not line:
+                    raise ConnectionError("连接已关闭；请重连查询，勿更换请求 ID 自动重跑")
+                frame = json.loads(line)
+                print(json.dumps(frame, ensure_ascii=False), flush=True)
+                if frame.get("event") == "run.finished":
+                    pending.discard(frame["run_id"])
+                    failed |= frame["status"] != "succeeded"
+                return frame
 
             def send(command, identity=None, **values):
+                identity = identity or uuid4().hex
                 stream.write(
                     (
                         json.dumps(
                             {
                                 "version": 1,
-                                "request_id": identity or uuid4().hex,
+                                "request_id": identity,
                                 "command": command,
                                 **values,
                             },
@@ -91,12 +118,13 @@ def main() -> None:
                     ).encode()
                 )
                 stream.flush()
-                line = stream.readline()
-                if not line:
-                    raise ConnectionError("连接已关闭；请重连查询，勿更换请求 ID 自动重跑")
-                result = json.loads(line)
-                print(json.dumps(result, ensure_ascii=False), flush=True)
-                if not result.get("ok"):
+                # Older tasks may finish before the next admission response.
+                result = receive()
+                while "event" in result:
+                    result = receive()
+                if result.get("request_id") != identity:
+                    raise RuntimeError("响应与请求 ID 不匹配")
+                if not result.get("ok") and not (args.parallel and command == "task.run"):
                     raise RuntimeError(result.get("error"))
                 return result
 
@@ -116,19 +144,25 @@ def main() -> None:
                     occupied=occupied,
                     confirmed=args.confirmed,
                 )
-            elif args.task:
+            elif args.task or args.parallel:
                 send("control.acquire")
-                send("task.run", request_id, task=args.task, **arguments)
-                # Workflow execution survives lease expiry and disconnect.
-                # A later cancellation requires acquiring control again.
-                while True:
-                    line = stream.readline()
-                    if not line:
-                        raise ConnectionError("连接中断，请按 run_id 查询")
-                    event = json.loads(line)
-                    print(json.dumps(event, ensure_ascii=False), flush=True)
-                    if event.get("event") == "run.finished":
+                for task in args.parallel or [args.task]:
+                    identity = uuid4().hex if args.parallel else request_id
+                    if args.parallel:
+                        print(
+                            json.dumps({"task": task, "request_id": identity}, ensure_ascii=False),
+                            flush=True,
+                        )
+                    result = send("task.run", identity, task=task, **arguments)
+                    if not result["ok"]:
+                        failed = True
                         break
+                    pending.add(result["run_id"])
+                # Do not replay or cancel tasks already accepted on partial admission.
+                while pending:
+                    receive()
+                if args.parallel and failed:
+                    raise SystemExit(1)
             else:
                 send("task.list", request_id)
     finally:

@@ -63,6 +63,7 @@ from ..bridges.composition import CompositionBridge
 from ..views.device import DeviceControlView, DeviceHealthView, DevicePoseView
 from ..views.dialogs import ActionConfigDialog, NodeInspectionDialog, ask_workflow_save, ask_task_properties
 from ..views.action_picker import ActionPickerDialog
+from ..views.node_insertion import BlockCountDialog, InsertKind, MAX_LOOP_REPEATS
 from ..bridges.notifications import GuiNotificationCenter
 from .startup import (
     GuiHardwareStartupWorker,
@@ -81,11 +82,11 @@ from ..views.workflow import (
     TaskLibraryView,
     WorkflowEditorView,
 )
-from ..views.workflow_canvas import WorkflowCanvasWidget
+from ..views.workflow_canvas import InsertionTarget, WorkflowCanvasWidget
 from ..views.workbench import WorkbenchPage, WorkbenchView
 from ..theme import ThemeController, ThemeMode, ThemeTransitionOverlay
 from ..icons import IconName
-from ..shortcuts import ShortcutRegistry
+from ..shortcuts import WORKFLOW_UP, ShortcutRegistry
 from ..workbench_layout import WorkbenchLayoutStore
 from ..window_chrome import ApplicationTitleBar, RoundedMainWindow
 
@@ -521,6 +522,7 @@ class MainWindow(RoundedMainWindow):
 
         workflow = self.workflow_view
         workflow.save_requested.connect(self.save_task)
+        workflow.create_action_requested.connect(self.create_action)
         workflow.clear_requested.connect(self.clear_sequence)
         workflow.start_requested.connect(self.start_execution)
         workflow.start_from_selected_requested.connect(self.start_execution_from_selection)
@@ -535,15 +537,10 @@ class MainWindow(RoundedMainWindow):
         workflow.edit_requested.connect(self.edit_sequence_item)
         workflow.repeat_requested.connect(self.repeat_sequence_selection)
         workflow.delete_requested.connect(self.delete_item)
-        workflow.insert_action_at_requested.connect(
-            self._choose_action_for_insertion
+        workflow.sequence_list.deletion_blocked.connect(
+            lambda message: self._notifications.warning(message, modal=False)
         )
-        workflow.insert_action_in_loop_requested.connect(
-            self._choose_action_for_loop_insertion
-        )
-        workflow.insert_action_in_parallel_requested.connect(
-            self._choose_action_for_parallel_insertion
-        )
+        workflow.insert_node_requested.connect(self._choose_node_for_insertion)
         workflow.add_parallel_branch_requested.connect(
             self._choose_action_for_new_parallel_branch
         )
@@ -553,6 +550,10 @@ class MainWindow(RoundedMainWindow):
         workflow.insert_subworkflow_in_loop_requested.connect(
             self._insert_subworkflow_into_loop_by_name
         )
+        workflow.insert_subworkflow_in_parallel_requested.connect(
+            self._insert_subworkflow_into_parallel_by_name
+        )
+        workflow.sequence_list.set_parallel_checker(self._services.composition.parallel_conflicts)
         self.device_pose_view.refresh_requested.connect(self.refresh_arm_poses)
         self.device_pose_view.copy_pose_requested.connect(self.copy_robot_pose)
         controls = self.device_control_view
@@ -615,6 +616,9 @@ class MainWindow(RoundedMainWindow):
             "view.sidebar",
             "资源侧栏",
             self.workbench_view.toggle_last_side_page
+        )
+        self._register_menu_action(
+            view_menu, WORKFLOW_UP.command_id, self.workflow_view.sequence_list.breadcrumb.back_action,
         )
         panel_menu = QMenu("底部面板", view_menu)
         view_menu.addMenu(panel_menu)
@@ -785,6 +789,10 @@ class MainWindow(RoundedMainWindow):
         action = QAction(label, self)
         action.setCheckable(checkable)
         action.triggered.connect(callback)
+        self._register_menu_action(menu, command_id, action)
+        return action
+
+    def _register_menu_action(self, menu: QMenu, command_id: str, action: QAction) -> None:
         self._shortcut_registry.register(command_id, action)
         # The logical QMenu is not a visible native menu. Associate every
         # command with the window explicitly so its centralized shortcut stays
@@ -792,7 +800,6 @@ class MainWindow(RoundedMainWindow):
         self.addAction(action)
         menu.addAction(action)
         self._menu_actions[command_id] = action
-        return action
 
     def _sync_theme_menu(self, mode: object) -> None:
         if isinstance(mode, ThemeMode):
@@ -1082,8 +1089,9 @@ class MainWindow(RoundedMainWindow):
             )
         )
 
-    def create_action(self) -> None:
-        category = self.action_library_view.current_category_type()
+    def create_action(self, category: ActionType | None = None) -> None:
+        if category is None:
+            category = self.action_library_view.current_category_type()
         if category is None:
             return
         resolved = self._resolve_action_type_for_current_category(category)
@@ -1117,7 +1125,12 @@ class MainWindow(RoundedMainWindow):
                 action,
                 origin="gui",
             )
-            self.action_library_view.reveal_action(action.id)
+            self._reveal_created_action(action.id)
+
+    def _reveal_created_action(self, action_id: str) -> None:
+        self.action_library_view.reveal_action(action_id)
+        if not self.action_library_view.isVisible():
+            self.workflow_view.show_action_created()
 
     def create_trajectory_action(self) -> None:
         options = ["录制 R1", "录制 R2", "使用已有文件"]
@@ -1216,7 +1229,7 @@ class MainWindow(RoundedMainWindow):
             origin="gui",
         )
         record_stage("trajectory.create.end", action_id=action.id)
-        self.action_library_view.reveal_action(action.id)
+        self._reveal_created_action(action.id)
         self._notifications.info(f"轨迹动作已创建: {name}")
 
     def delete_action(self) -> None:
@@ -1395,46 +1408,23 @@ class MainWindow(RoundedMainWindow):
         self,
         action: ActionDefinition,
     ) -> None:
-        current_row = self.workflow_view.sequence_list.current_entry_row()
-        insert_at = (
-            self.workflow_view.sequence_list.entry_count()
-            if current_row < 0
-            else current_row + 1
-        )
-        self.workflow_view.sequence_list.insert_action(action, insert_at)
+        self.workflow_view.sequence_list.insert_after_selection(SequenceItem.from_definition(action))
 
-    def _choose_action_for_insertion(self, index: int) -> None:
-        action = self._choose_action("插入动作")
-        if action is not None:
-            self.workflow_view.sequence_list.insert_action(action, index)
-
-    def _choose_action_for_loop_insertion(
-        self,
-        loop_uuid: str,
-        child_index: int,
-    ) -> None:
-        action = self._choose_action("向循环插入动作")
-        if action is not None:
-            self.workflow_view.sequence_list.insert_action_into_loop(
-                loop_uuid,
-                child_index,
-                action,
-            )
-
-    def _choose_action_for_parallel_insertion(
-        self,
-        parallel_uuid: str,
-        branch_id: str,
-        child_index: int,
-    ) -> None:
-        action = self._choose_action("向并行分支插入动作")
-        if action is not None:
-            self.workflow_view.sequence_list.insert_action_into_parallel(
-                parallel_uuid,
-                branch_id,
-                child_index,
-                action,
-            )
+    def _choose_node_for_insertion(self, target: InsertionTarget, kind: InsertKind) -> None:
+        canvas = self.workflow_view.sequence_list
+        revision = canvas.insertion_revision
+        entry: SequenceEntry | None
+        if kind is InsertKind.ACTION:
+            action = self._choose_action("插入基础动作")
+            entry = SequenceItem.from_definition(action) if action is not None else None
+        else:
+            entry = BlockCountDialog.choose(kind, self)
+        if entry is None:
+            return
+        if revision != canvas.insertion_revision:
+            self._notifications.warning("画布已更新，未插入节点。请重新选择插入位置。", modal=False)
+            return
+        canvas.insert_at(entry, target)
 
     def _choose_action_for_new_parallel_branch(self, parallel_uuid: str) -> None:
         action = self._choose_action("新增并行分支")
@@ -1446,7 +1436,7 @@ class MainWindow(RoundedMainWindow):
 
     def _choose_action(self, title: str) -> ActionDefinition | None:
         if not any(self.actions.values()):
-            self._notifications.warning("动作库为空，请先创建动作")
+            self._notifications.warning("动作库为空，请先点击画布上方的“新建基础动作”。")
             return None
         return ActionPickerDialog.choose(
             self.actions,
@@ -1654,13 +1644,7 @@ class MainWindow(RoundedMainWindow):
         except (FileNotFoundError, ValueError):
             self._notifications.warning(f"任务不存在: {task_name}")
             return
-        current_row = self.workflow_view.sequence_list.current_entry_row()
-        insert_at = (
-            self.workflow_view.sequence_list.entry_count()
-            if current_row < 0
-            else current_row + 1
-        )
-        self.workflow_view.sequence_list.insert_entry(subworkflow, insert_at)
+        self.workflow_view.sequence_list.insert_after_selection(subworkflow)
 
     def _insert_subworkflow_by_name(self, task_name: str, index: int) -> None:
         subworkflow = self._instantiate_subworkflow(task_name)
@@ -1682,6 +1666,15 @@ class MainWindow(RoundedMainWindow):
             child_index,
             subworkflow,
         )
+
+    def _insert_subworkflow_into_parallel_by_name(
+        self, task_name: str, parallel_uuid: str, branch_id: str, child_index: int,
+    ) -> None:
+        subworkflow = self._instantiate_subworkflow(task_name)
+        if subworkflow is not None:
+            self.workflow_view.sequence_list.insert_entry_into_parallel(
+                parallel_uuid, branch_id, child_index, subworkflow,
+            )
 
     def _instantiate_subworkflow(self, task_name: str) -> SubworkflowBlock | None:
         try:
@@ -2019,8 +2012,11 @@ class MainWindow(RoundedMainWindow):
         self.workflow_view.sequence_list.move_selected(1)
 
     def delete_item(self) -> None:
-        if not self.workflow_view.sequence_list.delete_selected():
+        canvas = self.workflow_view.sequence_list
+        if not canvas.selected_entry_ids():
             self._notifications.warning("请先选择要删除的节点")
+            return
+        canvas.delete_selected()
 
     def repeat_sequence_selection(self) -> None:
         """将选中的连续动作包裹为 LoopBlock 循环容器"""
@@ -2045,7 +2041,7 @@ class MainWindow(RoundedMainWindow):
             "循环次数 n:",
             initial_count,
             2,
-            999,
+            MAX_LOOP_REPEATS,
             1,
         )
         if not ok or repeat_count <= 1:
@@ -2088,6 +2084,9 @@ class MainWindow(RoundedMainWindow):
         return rows
 
     def edit_sequence_item(self) -> None:
+        if len(self.workflow_view.sequence_list.selected_entry_ids()) > 1:
+            self._notifications.warning("一次只能修改一个节点，请单独选中要修改的节点。", modal=False)
+            return
         if self._execution_view_model.snapshot().active:
             entry = self.workflow_view.sequence_list.current_entry()
             if entry is not None:
@@ -2106,7 +2105,7 @@ class MainWindow(RoundedMainWindow):
                 "循环次数:",
                 loop.repeat_count,
                 2,
-                999,
+                MAX_LOOP_REPEATS,
                 1,
             )
             if accepted:

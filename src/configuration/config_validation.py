@@ -220,6 +220,9 @@ def validate_startup_configuration(
         _validate_tcp(settings, options, issues)
     for field in ("task_history_max_records", "task_history_retention_seconds"):
         _positive_value(getattr(settings.server, field), issues, field.upper())
+    limit = settings.server.max_concurrent_tasks
+    if type(limit) is not int or limit < 1:
+        _error(issues, "invalid_number", "SERVER_MAX_CONCURRENT_TASKS", "必须是正整数")
     if not options.simulation:
         ports = [
             ("MOBILE_BASE_PORT", settings.mobile_base.port),

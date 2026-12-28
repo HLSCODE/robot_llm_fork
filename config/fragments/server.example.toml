@@ -8,6 +8,9 @@
 security_enabled = true
 # 仅允许流程自身勾选“允许远程调用”的任务；空列表不追加限制，非空再按名称筛选。
 task_allowlist = [] # 例如 ["移液", "瓶子抓取"]，不填目录。
+# 已保存远程任务的并发上限（TCP 和 WebSocket 共用）。1 = 串行，2 = 允许两项资源互斥检查通过的任务同时执行。
+# 天机双臂还需 [robot].move_block = 1 和 [robot_providers.tianji].parallel_arm_motion = true。
+max_concurrent_tasks = 1
 # 去重及运行历史：保留至少七天，上限满时拒绝新任务，不自动淘汰未过期记录。
 task_history_max_records = 10000
 task_history_retention_seconds = 604800.0

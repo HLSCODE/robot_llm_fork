@@ -36,7 +36,7 @@ uv run --env-file .env python examples/network/tcp-task-client.py
 uv run --env-file .env python examples/network/tcp-task-client.py --task 移液
 ```
 
-示例客户端源码：[tcp-task-client.py](../examples/network/tcp-task-client.py)。它用于串行联调，不是支持多请求并发、自动心跳的完整客户端库。
+示例客户端源码：[tcp-task-client.py](../examples/network/tcp-task-client.py)。支持单任务和 `--parallel` 独立多任务联调，不自动续租或重试。
 
 非本机访问建议启用认证和 TLS：设置 `security_enabled=true`，在 `.env` 配置 `SERVER_AUTH_TOKEN`，并在 `[server.tcp]` 配置 `tls_certificate_path`、`tls_private_key_path` 和监听地址。客户端使用可信 CA 校验证书及主机名：
 
@@ -100,6 +100,8 @@ uv run --env-file .env python examples/network/tcp-task-client.py --host robot.e
 | `rack.init` | `rack`、`occupied`，覆盖时加 `confirmed` | 持有控制权且执行空闲时写入整架库存 |
 | `run.status` | `run_id` | 查询同一操作身份的运行，不需要控制租约 |
 | `run.cancel` | `run_id` | 持有控制权时请求取消同一操作身份的运行 |
+| `execution.pause` / `execution.resume` | 可选 `run_id` | 暂停或恢复；多个任务同时运行时必须指定，需控制权 |
+| `safety.emergency_stop` | 无 | 全局软件急停，涉及所有任务和设备，需控制权 |
 
 关闭认证只省略 `authenticate`，**不省略 `control.acquire`**。重新连接必须重新认证、重新获取所需控制权。Token 优先读取 `SERVER_AUTH_TOKEN`，旧的 `WEBSOCKET_AUTH_TOKEN` 为后备；示例客户端在环境中存在 Token 时自动发送认证。
 
@@ -119,6 +121,9 @@ uv run --env-file .env python examples/network/tcp-task-client.py --host robot.e
 ```
 
 只接受当前 Profile 已保存且允许远程执行的任务。`task.run` 只允许临时指定孔位和液面未检出策略。客户端无法上传流程、传入文件路径或修改其他动作参数。服务端忙时不排队，也不会隐式连接设备、回零或初始化设备。任务必须先满足服务端执行预检。
+
+需要统一起停、失败联动或等待所有分支汇合时，使用[含并行分支的父流程](workflow-parallel.md)，只发一次 `task.run`。
+需要分别控制、分别返回结果时，可按下文启用独立任务并发。
 
 在 GUI 的“另存为流程”窗口勾选 **允许远程调用** 并保存，任务才会出现在客户端列表中；未勾选时按名称直接调用也会返回 `task_forbidden`。新任务和未包含该设置的旧任务默认关闭。打开已有任务再保存可修改此设置；取消勾选并覆盖原名即可撤销开放。该设置保存在流程文件顶层的布尔字段 `allow_remote`，不需要迁移旧文件。已受理任务不会因撤销此设置而自动停止，历史查询与同 ID 回执去重仍可使用。本地执行以及作为其他任务的子流程不受此开关限制。
 
@@ -246,7 +251,7 @@ uv run --env-file .env python examples/network/tcp-task-client.py --task 液面�
 
 受理响应、运行事件和 `run.status` 用 `arguments` 回显本次传入的参数。比如传入 `"hole":"a2"` 会得到 `"arguments":{"hole":"A2"}`。未传参时该对象为空。
 
-该连接随后自动接收 `run.status`、`run.progress`、`run.finished`。进度推送按约 200ms 检查状态，可能合并快速步骤，不保证逐节点完整回放。每个连接仅自动订阅最近一次 `task.run`；`run.status` 查询不会建立订阅。
+该连接随后自动接收 `run.status`、`run.progress`、`run.finished`。进度推送按约 200ms 检查状态，可能合并快速步骤，不保证逐节点完整回放。每个连接同时订阅其提交的各个运行，按 `run_id` 区分，终态或断线时结束订阅；`run.status` 查询不会建立订阅。
 
 最终成功事件示例（离心管液面检测节点导出 `/height_px`，对外名称为 `height_px`，单位为像素）：
 
@@ -274,6 +279,40 @@ if message["status"] == "succeeded" and result.get("outputs_complete"):
         # 按双方约定继续校验数值类型、单位和合理范围。
 ```
 
+### 并发调用多个独立任务
+
+在实际加载的 `config/fragments/server.toml` **已有的** `[server]` 下设置并重启服务：
+
+```toml
+[server]
+max_concurrent_tasks = 2  # 默认为 1；TCP 和 WebSocket 共用总上限
+```
+
+先在仿真环境中保存两个仅包含等待动作、允许远程调用的任务，例如“等待A”和“等待B”，再运行：
+
+```powershell
+uv run --env-file .env python examples/network/tcp-task-client.py --parallel 等待A 等待B
+```
+
+示例按顺序申请启动，等待每个已受理任务的 `run.finished`。如果某次提交被拒绝，停止后续提交，等待已受理任务结束后以非零状态退出。并发模式只传任务名；如需指定各自的孔位，请分别构造下列协议请求。重试单个任务用 `--task` 和它原来的 `--request-id`，不要重新提交整组。
+
+1. 在同一连接取得一次控制权。先提交第一个任务，收到 `accepted` 后即可提交第二个，不用等第一个结束。每次新执行都用不同的 `request_id`，即使任务同名也一样。
+2. 分别记下两个受理响应的 `run_id`。用一个接收循环按 `request_id` 匹配请求响应，按 `run_id` 分发事件；期间继续续租。两个任务的完成顺序不确定。
+3. 示例中将 `<左任务ID>`、`<右任务ID>` 换成真实返回值。暂停、恢复和取消仅作用于指定任务。一次任务失败不会自动取消另一个独立任务。
+
+```json
+{"version":1,"request_id":"left-001","command":"task.run","task":"左臂任务"}
+{"version":1,"request_id":"right-001","command":"task.run","task":"右臂任务"}
+{"version":1,"request_id":"status-001","command":"run.status","run_id":"<右任务ID>"}
+{"version":1,"request_id":"pause-left","command":"execution.pause","run_id":"<左任务ID>"}
+{"version":1,"request_id":"resume-left","command":"execution.resume","run_id":"<左任务ID>"}
+{"version":1,"request_id":"cancel-right","command":"run.cancel","run_id":"<右任务ID>"}
+```
+
+服务端在启动前检查整个流程（含后续步骤、子流程、循环和并行分支）。同一机械臂、同一工位或其他独占设备冲突、达到上限、已有独占执行时，返回 `busy`，不排队。暂停中的任务仍占用资源和名额。不同孔位不代表能同时占用同一工位。GUI、AI 和临时动作序列仍独占执行；并发不增加控制权持有人数。
+
+天机双臂真机还需满足[控制器并行条件](workflow-parallel.md)：`[robot].move_block = 1` 且 `[robot_providers.tianji].parallel_arm_motion = true`。未启用或控制器不支持时，不允许两个任务同时使用该控制器。资源互斥不做轨迹碰撞检测。
+
 ## 5. 查询、取消和心跳
 
 查询：
@@ -298,7 +337,7 @@ if message["status"] == "succeeded" and result.get("outputs_complete"):
 
 ### 暂停、恢复与双臂软件急停
 
-以下操作需先认证（启用认证时）并取得控制权，作用于应用当前执行，不限定为本连接启动的任务；软件急停也可在没有任务运行时调用。
+以下操作需先认证（启用认证时）并取得控制权。省略 `run_id` 的暂停、恢复仅适用于应用有一个活动任务的情况；有多个时返回 `invalid_execution_state`。指定 ID 时仅能操作同一身份的已保存任务。软件急停始终作用于全部任务，不接受单任务范围，也可在没有任务运行时调用。
 
 ```json
 {"version":1,"request_id":"pause-001","command":"execution.pause"}
@@ -310,7 +349,7 @@ if message["status"] == "succeeded" and result.get("outputs_complete"):
 
 软件急停复用 GUI 的安全停止服务，取消当前任务并发送设备级软件急停（天机双臂），还会执行现有安全状态与控制会话释放逻辑。响应为 `ok=true,status="stop_report",report={...}`；必须检查 `report.complete`、`report.errors`、`report.execution` 和 `report.devices`，`ok=true` 仅表示取得了报告，并不表示全部停止成功。SDK 阻塞调用未退出时可返回不完整报告，不会强制重置任务状态。该指令不是实体急停，不提供安全等级或立即停稳保证。服务处理停止报告期间，同一 TCP 连接的后续请求会等待；正式客户端应设置足够的响应超时并继续区分运行推送和请求响应。
 
-WebSocket 已有对应指令 `pause`、`resume`、`emergency_stop`，沿用其现有协议格式与权限规则。
+WebSocket 使用 `execute_task` 启动、`run_status` 查询，`pause`、`resume`、`stop` 支持指定 `run_id`；`emergency_stop` 是全局操作。
 
 - 断线、超时、未收到受理响应都不代表任务未启动；客户端本地等待超时也不是任务取消。
 - 已知 `run_id`：重连、认证后调用 `run.status`。

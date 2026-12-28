@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import unittest
 from collections.abc import Callable, Sequence
-from threading import Event, Thread
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier, Event, Thread
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import MagicMock, patch
@@ -220,6 +221,7 @@ class TianjiProviderTests(unittest.TestCase):
         settings = TianjiRobotSettings()
         client = MagicMock()
         client.movel.return_value = 0
+        client.movej.return_value = client.movej_p.return_value = 0
         with (
             TemporaryDirectory() as directory,
             patch("src.devices.robots.tianji.driver.wait_for_standstill"),
@@ -463,6 +465,47 @@ class TianjiDriverTests(unittest.TestCase):
             with self.subTest(target=target), self.assertRaises((ValueError, RuntimeError)):
                 driver.move_to_joints("A", target, velocity_percent=10, blocking=False)
         self.assertEqual(1, len(runtime.joint_moves))
+
+    def test_two_arm_blocking_calls_are_independent_and_close_waits_for_both(self) -> None:
+        both = Barrier(3, timeout=3)
+        release = Event()
+
+        class Rendezvous(_FakeSdkRuntime):
+            def move_linear(self, arm, pose, **kwargs):
+                super().move_linear(arm, pose, **kwargs)
+                both.wait()
+                assert release.wait(3)
+
+            def move_joints(self, arm, joints, **kwargs):
+                super().move_joints(arm, joints, **kwargs)
+                both.wait()
+                assert release.wait(3)
+
+        driver, runtime = _driver(Rendezvous())
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            left = pool.submit(
+                driver.move_to_pose, "A", [0] * 6,
+                linear=True, velocity_percent=12, blocking=True,
+            )
+            right = pool.submit(
+                driver.move_to_joints, "B", [0] * 7, velocity_percent=20, blocking=True,
+            )
+            try:
+                both.wait()
+                self.assertFalse(driver.confirm_standstill())
+                closing = pool.submit(driver.close)
+                driver.emergency_stop()
+                self.assertEqual(runtime.stops, ["AB"])
+                self.assertFalse(closing.done())
+                self.assertEqual(runtime.close_count, 0)
+            finally:
+                release.set()
+            left.result(3)
+            right.result(3)
+            closing.result(3)
+        self.assertEqual(runtime.close_count, 1)
+        self.assertEqual(runtime.moves[0][2:], (12, True))
+        self.assertEqual(runtime.joint_moves[0][2:], (20, True))
 
     def test_stops_bypass_blocking_motion_lock(self) -> None:
         entered = Event()

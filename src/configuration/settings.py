@@ -119,6 +119,7 @@ class LocalizationSettings:
 class ServerSettings:
     security_enabled: bool | None = None
     task_allowlist: tuple[str, ...] = ()
+    max_concurrent_tasks: int = 1
     task_history_max_records: int = 10000
     task_history_retention_seconds: float = 604800.0
     tcp_enabled: bool = False
@@ -403,6 +404,7 @@ class TianjiRobotSettings:
     movel_tolerance: float = 0.02
     movel_step_tolerance: float = 0.02
     run_trajectory_tolerance: float = 0.01
+    parallel_arm_motion: bool = False
     left_base_transform: tuple[tuple[float, ...], ...] = (
         (1.0, 0.0, 0.0, 0.0),
         (0.0, 0.0, 1.0, 0.1),
@@ -438,6 +440,8 @@ class TianjiRobotSettings:
     )
 
     def __post_init__(self) -> None:
+        if not isinstance(self.parallel_arm_motion, bool):
+            raise ValueError("parallel_arm_motion must be a boolean")
         if self.subscription_interval_seconds <= 0:
             raise ValueError("subscription_interval_seconds must be positive")
         for name in (
@@ -1387,6 +1391,7 @@ _TIANJI_SOURCE_NAMES = {
     "movel_tolerance": "TIANJI_MOVEL_TOLERANCE",
     "movel_step_tolerance": "TIANJI_MOVEL_STEP_TOLERANCE",
     "run_trajectory_tolerance": "TIANJI_RUN_TRAJECTORY_TOLERANCE",
+    "parallel_arm_motion": "TIANJI_PARALLEL_ARM_MOTION",
 }
 
 _MOBILE_BASE_SOURCE_NAMES = {

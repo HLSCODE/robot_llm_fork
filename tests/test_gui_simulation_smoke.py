@@ -9,14 +9,16 @@ import unittest
 from tool_support import tool_settings
 from unittest.mock import patch
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import QEvent, QPointF, Qt, QTimer
 from PySide6.QtGui import QColor, QPalette
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QSizePolicy
+from PySide6.QtWidgets import QApplication, QDialogButtonBox, QSizePolicy
 
 from src.application import create_application_services
 from src.application.camera_access import CameraStatus
-from src.domain.models import ActionDefinition, ActionType, SequenceItem
+from src.domain.models import (
+    ActionDefinition, ActionType, LoopBlock, ParallelBlock, ParallelBranch, SequenceItem,
+)
 from src.configuration.settings import ApplicationSettings
 from src.devices.runtime.ids import BODY_AXIS, CAMERA, RELAY_BANK, ROBOT_SYSTEM
 from src.execution import ExecutionState
@@ -26,9 +28,21 @@ from src.gui.controllers.startup import GuiHardwareStartupWorker, GuiStartupLife
 from src.gui.theme import ThemeController, ThemeMode
 from src.gui.shortcuts import DEFAULT_SHORTCUTS
 from src.gui.views import StartupProgressCard
+from src.gui.views.action_picker import ActionPickerDialog
 from src.gui.views.ai_assistant import AIAssistantWidget
+from src.gui.views.dialogs import ActionConfigDialog
 from src.gui.views.log_widget import LogFilter
+from src.gui.views.node_insertion import BlockCountDialog, InsertKind
 from src.gui.views.workflow_canvas.items import InsertionItem
+from src.gui.views.workflow_canvas.tokens import (
+    LOOP_HEADER_HEIGHT,
+    LOOP_SECTION_GAP,
+    PARALLEL_BODY_TOP,
+    PARALLEL_BRANCH_PADDING,
+    PARALLEL_BRANCH_WIDTH,
+    PARALLEL_CHILD_GAP,
+    PARALLEL_CHILD_HEIGHT,
+)
 
 
 def _wait_until(predicate, *, timeout_seconds: float = 2.0) -> bool:
@@ -40,6 +54,17 @@ def _wait_until(predicate, *, timeout_seconds: float = 2.0) -> bool:
         sleep(0.005)
     QApplication.processEvents()
     return bool(predicate())
+
+
+def _dispose_window(window: MainWindow) -> None:
+    window.close()
+    QApplication.processEvents()
+    window.shutdown_after_event_loop()
+    # Without exec(), drain queued title bar refreshes before deleting the
+    # window. Otherwise the next test's theme also repolishes old windows.
+    QApplication.sendPostedEvents(None, QEvent.Type.MetaCall)
+    window.deleteLater()
+    QApplication.sendPostedEvents(window, QEvent.Type.DeferredDelete)
 
 
 class GuiStartupLifecycleTests(unittest.TestCase):
@@ -198,9 +223,7 @@ class GuiSimulationSmokeTests(unittest.TestCase):
             self.services.execution.cancel()
             self.services.execution.wait(timeout=1)
         self.window._theme_controller.set_mode(ThemeMode.SYSTEM)
-        self.window.close()
-        QApplication.processEvents()
-        self.window.shutdown_after_event_loop()
+        _dispose_window(self.window)
         asyncio.run(self.services.llm.close())
         self.services.external_localization.close()
         self.assertEqual({}, self.services.devices.shutdown_all())
@@ -472,6 +495,75 @@ class GuiSimulationSmokeTests(unittest.TestCase):
         self.assertTrue(self.window.mask().isEmpty())
         self.assertEqual("rounded", title_bar.property("windowCorners"))
 
+    def test_create_action_from_toolbar_with_sidebar_closed_keeps_the_canvas(self) -> None:
+        workbench = self.window.workbench_view
+        library = self.window.action_library_view
+        editor = self.window.workflow_view
+        if workbench.active_side_page != "actions":
+            workbench.toggle_side_page("actions")
+        library.action_tree.select_category(ActionType.MOVE)
+        workbench.toggle_side_page("actions")
+        QApplication.processEvents()
+        self.assertFalse(workbench.side_stack.isVisible())
+        before = self.services.workflow_editing.snapshot()
+        actions = self.services.composition.list_actions()
+        button = editor.control_panel.create_action_btn
+        self.assertTrue(button.isVisible())
+
+        def choose_wait() -> None:
+            QTest.mouseClick(button, Qt.MouseButton.LeftButton)
+            menu = editor.create_action_menu
+            command = next(item for item in menu.actions() if item.text() == "执行类")
+            QTest.mouseClick(menu, Qt.MouseButton.LeftButton, pos=menu.actionGeometry(command).center())
+
+        with patch("src.gui.controllers.main_window.choose_item", return_value=("", False)):
+            choose_wait()
+        self.assertEqual(actions, self.services.composition.list_actions())
+        self.assertIs(ActionType.MOVE, library.current_category_type())
+
+        def save_wait() -> None:
+            dialog = QApplication.activeModalWidget()
+            if not isinstance(dialog, ActionConfigDialog):
+                return
+            try:
+                dialog.name_input.setText("快捷等待")
+                buttons = dialog.findChild(QDialogButtonBox)
+                QTest.mouseClick(buttons.button(QDialogButtonBox.StandardButton.Ok), Qt.MouseButton.LeftButton)
+            finally:
+                if dialog.isVisible():
+                    dialog.reject()
+
+        with patch("src.gui.controllers.main_window.choose_item", return_value=("等待", True)):
+            QTimer.singleShot(0, save_wait)
+            choose_wait()
+        stored = self.services.composition.list_actions()
+        self.assertEqual(len(actions) + 1, len(stored))
+        self.assertEqual("快捷等待", stored[-1].name)
+        self.assertIs(ActionType.WAIT, stored[-1].type)
+        self.assertTrue(_wait_until(lambda: library.selected_action() == stored[-1]))
+        self.assertFalse(workbench.side_stack.isVisible())
+        self.assertIsNone(workbench.active_side_page)
+        self.assertEqual(before.document.root, self.services.workflow_editing.snapshot().document.root)
+
+    def _click_canvas_plus(self, scene_position: QPointF) -> None:
+        editor = self.window.workflow_view
+        canvas = editor.sequence_list
+        canvas.fit_workflow()
+        QApplication.processEvents()
+        QTest.mouseClick(
+            canvas.view.viewport(), Qt.MouseButton.LeftButton,
+            pos=canvas.view.mapFromScene(scene_position),
+        )
+        self.assertIs(QApplication.activePopupWidget(), editor.insertion_menu)
+        self.assertIsNone(QApplication.activeModalWidget())
+
+    def _choose_insert_kind(self, kind: InsertKind) -> None:
+        menu = self.window.workflow_view.insertion_menu
+        command = next(action for action in menu.actions() if action.data() is kind)
+        QTest.mouseClick(menu, Qt.MouseButton.LeftButton, pos=menu.actionGeometry(command).center())
+        QApplication.processEvents()
+        self.assertFalse(menu.isVisible())
+
     def test_canvas_plus_click_opens_picker_and_inserts_selected_action(self) -> None:
         action = ActionDefinition(
             id="plus-click-action",
@@ -480,35 +572,124 @@ class GuiSimulationSmokeTests(unittest.TestCase):
             parameters={"wait_seconds": 1.0},
         )
         self.window.actions[ActionType.WAIT] = [action]
-        canvas = self.window.workflow_view.sequence_list
+        editor = self.window.workflow_view
+        canvas = editor.sequence_list
         canvas.render_entries(())
-        QApplication.processEvents()
-        insertion = next(
-            item
-            for item in canvas.scene.items()
-            if isinstance(item, InsertionItem)
-        )
-        position = canvas.view.mapFromScene(
-            insertion.sceneBoundingRect().center()
-        )
+        insertion = next(item for item in canvas.scene.items() if isinstance(item, InsertionItem))
+        center = insertion.sceneBoundingRect().center()
 
-        with patch.object(
-            self.window,
-            "_choose_action",
-            return_value=action,
-        ):
-            QTest.mouseClick(
-                canvas.view.viewport(),
-                Qt.MouseButton.LeftButton,
-                pos=position,
-            )
-            QApplication.processEvents()
+        def confirm_action() -> None:
+            dialog = QApplication.activeModalWidget()
+            if isinstance(dialog, ActionPickerDialog):
+                dialog.action_list.setCurrentRow(0)
+                dialog.buttons.button(QDialogButtonBox.StandardButton.Ok).click()
 
+        self._click_canvas_plus(center)
+        self.assertEqual(
+            ["基础动作", "创建循环", "创建并行"],
+            [command.text() for command in editor.insertion_menu.actions()],
+        )
+        QTest.keyClick(editor.insertion_menu, Qt.Key.Key_Escape)
+        self.assertFalse(editor.insertion_menu.isVisible())
+        self.assertEqual([], canvas.get_entries())
+        self.assertFalse(canvas._undo_stack.canUndo())
+        self._click_canvas_plus(center)
+        QTimer.singleShot(0, confirm_action)
+        self._choose_insert_kind(InsertKind.ACTION)
         self.assertEqual(1, canvas.entry_count())
         inserted = canvas.get_entries()[0]
         self.assertIsInstance(inserted, SequenceItem)
-        assert isinstance(inserted, SequenceItem)
         self.assertEqual("plus-click-action", inserted.definition.id)
+        canvas.undo()
+        self.assertEqual([], canvas.get_entries())
+
+    def test_canvas_plus_does_not_insert_into_replaced_workflow(self) -> None:
+        canvas = self.window.workflow_view.sequence_list
+        canvas.render_entries(())
+        replacement = LoopBlock("different", [], 3)
+
+        def replace_during_dialog() -> None:
+            dialog = QApplication.activeModalWidget()
+            if isinstance(dialog, BlockCountDialog):
+                canvas.render_entries([replacement])
+                dialog.accept()
+
+        self._click_canvas_plus(canvas._insertion_items[0].sceneBoundingRect().center())
+        QTimer.singleShot(0, replace_during_dialog)
+        with patch.object(self.window._notifications, "warning") as warning:
+            self._choose_insert_kind(InsertKind.LOOP)
+        warning.assert_called_once()
+        self.assertEqual([replacement], canvas.get_entries())
+        self.assertFalse(canvas._undo_stack.canUndo())
+
+    def test_canvas_plus_creates_nested_containers_without_library_actions(self) -> None:
+        canvas = self.window.workflow_view.sequence_list
+        self.window.actions.clear()
+        canvas.render_entries(())
+        selected = []
+
+        def click_plus(
+            scene_position: QPointF, kind: InsertKind, count: int, *, cancel: bool = False,
+        ) -> None:
+            def enter_count() -> None:
+                dialog = QApplication.activeModalWidget()
+                if not isinstance(dialog, BlockCountDialog):
+                    return
+                dialog.count.setValue(count)
+                selected.append(dialog.windowTitle())
+                role = QDialogButtonBox.StandardButton
+                button = dialog.buttons.button(role.Cancel if cancel else role.Ok)
+                QTest.mouseClick(button, Qt.MouseButton.LeftButton)
+
+            self._click_canvas_plus(scene_position)
+            QTimer.singleShot(0, enter_count)
+            self._choose_insert_kind(kind)
+
+        center = canvas._insertion_items[0].sceneBoundingRect().center()
+        self._click_canvas_plus(center)
+        with patch.object(self.window._notifications, "warning") as warning:
+            self._choose_insert_kind(InsertKind.ACTION)
+        self.assertIn("新建基础动作", warning.call_args.args[0])
+        click_plus(center, InsertKind.PARALLEL, 3, cancel=True)
+        self.assertEqual([], canvas.get_entries())
+        self.assertFalse(canvas._undo_stack.canUndo())
+        click_plus(center, InsertKind.PARALLEL, 3)
+        (fork,) = canvas.get_entries()
+        self.assertIsInstance(fork, ParallelBlock)
+        self.assertEqual(3, len(fork.branches))
+        point = QPointF(
+            PARALLEL_BRANCH_PADDING + PARALLEL_BRANCH_WIDTH / 2,
+            PARALLEL_BODY_TOP - PARALLEL_CHILD_GAP / 2,
+        )
+        click_plus(canvas._node_items[fork.uuid].mapToScene(point), InsertKind.LOOP, 5)
+        (loop,) = canvas.get_entries()[0].branches[0].items
+        self.assertIsInstance(loop, LoopBlock)
+        self.assertEqual(5, loop.repeat_count)
+        self.assertTrue(canvas.enter_parallel_branch(fork.uuid, fork.branches[0].branch_id))
+        node = canvas._node_items[loop.uuid]
+        point = QPointF(node.node_width / 2, LOOP_HEADER_HEIGHT + LOOP_SECTION_GAP / 2)
+        click_plus(node.mapToScene(point), InsertKind.PARALLEL, 2)
+        nested = self.services.workflow_editing.snapshot().document.to_entries()[0]
+        self.assertEqual(2, len(nested.branches[0].items[0].items[0].branches))
+        self.assertEqual(["创建并行", "创建并行", "创建循环", "创建并行"], selected)
+        canvas.undo()
+        self.assertEqual([loop], canvas.current_scope_entries())
+        wait = ActionDefinition("wait", "等待", ActionType.WAIT, {"wait_seconds": 0.1})
+        canvas.insert_action_into_loop(loop.uuid, 0, wait)
+        canvas.leave_scope()
+        for branch in fork.branches[1:]:
+            canvas.insert_action_into_parallel(fork.uuid, branch.branch_id, 0, wait)
+        with patch(
+            "src.gui.controllers.main_window.ask_workflow_save",
+            return_value=("from-plus", False, True),
+        ):
+            self.window.save_task()
+        reopened = self.services.workflow_editing.open("from-plus").document
+        (stored,) = reopened.to_entries()
+        self.assertEqual(fork.uuid, stored.uuid)
+        self.assertEqual([b.branch_id for b in fork.branches], [b.branch_id for b in stored.branches])
+        self.assertEqual(5, stored.branches[0].items[0].repeat_count)
+        self.services.workflow_compiler.compile(reopened)
 
     def test_workbench_keeps_canvas_and_safety_commands_available(self) -> None:
         workbench = self.window.workbench_view
@@ -591,6 +772,24 @@ class GuiSimulationSmokeTests(unittest.TestCase):
             with self.subTest(command=command_id):
                 self.assertFalse(action.shortcut().isEmpty())
                 self.assertIn(self.window, action.associatedObjects())
+
+    def test_workflow_up_command_follows_the_current_canvas_and_shared_shortcut(self) -> None:
+        canvas = self.window.workflow_view.sequence_list
+        command = self.window._menu_actions["view.workflow_up"]
+        self.assertIs(command, canvas.breadcrumb.back_action)
+        self.assertFalse(command.isEnabled())
+        self.window.task_library_view.task_library_list.setCurrentRow(0)
+        self.window.insert_selected_task()
+        [task] = canvas.get_entries()
+        self.assertTrue(canvas.enter_subworkflow(task.uuid))
+        QApplication.processEvents()
+        self.assertTrue(command.isEnabled())
+        self.assertIn(command.shortcut().toString(), canvas.breadcrumb.back_button.toolTip())
+        QTest.keySequence(canvas.view.viewport(), command.shortcut())
+        QApplication.processEvents()
+        self.assertFalse(command.isEnabled())
+        self.assertEqual((task.uuid,), canvas.selected_entry_ids())
+        self.assertEqual([task], canvas.current_scope_entries())
 
     def test_window_shortcut_remains_active_with_custom_title_bar(self) -> None:
         workbench = self.window.workbench_view
@@ -729,6 +928,144 @@ class GuiSimulationSmokeTests(unittest.TestCase):
         self.assertEqual(1, len(entries))
         self.assertEqual("startup-visible", entries[0].name)
         self.assertTrue(entries[0].source_workflow_id)
+
+    def test_library_insertions_follow_the_selected_card_inside_branches_and_loops(self) -> None:
+        canvas = self.window.workflow_view.sequence_list
+        library = self.window.task_library_view
+        library.task_library_list.setCurrentRow(0)
+        action = ActionDefinition(
+            "delay", "等待", ActionType.WAIT, {"wait_seconds": 0.1},
+            robot_profile_id=self.services.workflow_editing.snapshot().document.robot_profile_id,
+        )
+        first, last, other, tail = [SequenceItem(str(i), action) for i in range(4)]
+        for block in (
+            ParallelBlock("parallel", [
+                ParallelBranch("left", [other]), ParallelBranch("right", [first, last]),
+            ]),
+            LoopBlock("loop", [first, last], 3),
+        ):
+            with self.subTest(kind=block.uuid):
+                canvas.render_entries([block, tail])
+                canvas._on_node_focused(block.uuid, first.uuid, False)
+                menu = self.window.action_library_view._create_action_context_menu(action)
+                next(a for a in menu.actions() if a.text() == "插入到画布").trigger()
+                inserted = canvas.current_entry()
+                self.assertEqual(action, inserted.definition)
+                self.assertNotEqual(first.uuid, inserted.uuid)
+                library.insert_button.click()
+                updated, end = self.services.workflow_editing.snapshot().document.to_entries()
+                self.assertEqual(tail, end)
+                if isinstance(updated, ParallelBlock):
+                    self.assertEqual([other], updated.branches[0].items)
+                    children = updated.branches[1].items
+                else:
+                    children = updated.items
+                self.assertEqual([first, inserted, canvas.current_entry(), last], children)
+                self.assertEqual("startup-visible", children[2].name)
+                canvas.undo()
+                canvas.undo()
+                self.assertEqual([block, tail], canvas.get_entries())
+
+    def test_toolbar_reorders_branch_children_without_reordering_the_published_workflow(self) -> None:
+        action = ActionDefinition(
+            "wait", "等待", ActionType.WAIT, {"wait_seconds": 0.1},
+            robot_profile_id=self.services.workflow_editing.snapshot().document.robot_profile_id,
+        )
+        before, first, second, other, after = [SequenceItem(str(i), action) for i in range(5)]
+        block = ParallelBlock("fork", [
+            ParallelBranch("a", [first, second]), ParallelBranch("b", [other]),
+        ])
+        editor = self.window.workflow_view
+        canvas = editor.sequence_list
+        canvas.render_entries([before, block, after])
+        canvas.fit_workflow()
+        QApplication.processEvents()
+        point = QPointF(
+            PARALLEL_BRANCH_PADDING + PARALLEL_BRANCH_WIDTH / 2,
+            PARALLEL_BODY_TOP + PARALLEL_CHILD_HEIGHT / 2,
+        )
+        scene_point = canvas._node_items["fork"].mapToScene(point)
+        QTest.mouseClick(
+            canvas.view.viewport(), Qt.MouseButton.LeftButton,
+            pos=canvas.view.mapFromScene(scene_point),
+        )
+        editor.control_panel.move_down_clicked.emit()
+        start, moved, end = self.services.workflow_editing.snapshot().document.to_entries()
+        self.assertEqual((before, after), (start, end))
+        self.assertEqual([second, first], moved.branches[0].items)
+        self.assertEqual([other], moved.branches[1].items)
+        editor.control_panel.move_down_clicked.emit()
+        self.assertEqual([start, moved, end], canvas.get_entries())
+        editor.control_panel.move_up_clicked.emit()
+        self.assertEqual([before, block, after], canvas.get_entries())
+
+    def test_toolbar_can_group_a_whole_branch_but_not_clear_or_edit_it_as_one_action(self) -> None:
+        editor = self.window.workflow_view
+        canvas = editor.sequence_list
+        wait = ActionDefinition(
+            "wait", "等待", ActionType.WAIT, {"wait_seconds": 0.1},
+            robot_profile_id=self.services.workflow_editing.snapshot().document.robot_profile_id,
+        )
+        block = ParallelBlock("fork", [
+            ParallelBranch("a", [SequenceItem("first", wait), SequenceItem("second", wait)]),
+            ParallelBranch("b", [SequenceItem("other", wait)]),
+        ])
+        canvas.render_entries([block])
+        canvas._on_node_focused("fork", "first", False)
+        canvas._on_node_focused("fork", "second", True)
+        with patch.object(self.window._notifications, "warning") as warning:
+            editor.control_panel.delete_clicked.emit()
+            editor.control_panel.edit_clicked.emit()
+            QTest.keyClick(canvas.view.viewport(), Qt.Key.Key_Delete)
+        delete, edit, keyboard = warning.call_args_list
+        self.assertIn("至少保留一个节点", delete.args[0])
+        self.assertIn("一次只能修改一个节点", edit.args[0])
+        self.assertEqual(delete, keyboard)
+        self.assertEqual(("first", "second"), canvas.selected_entry_ids())
+        self.assertEqual([block], canvas.get_entries())
+        with patch("src.gui.controllers.main_window.ask_integer", return_value=(3, True)):
+            editor.control_panel.repeat_clicked.emit()
+        [published] = self.services.workflow_editing.snapshot().document.to_entries()
+        [loop] = published.branches[0].items
+        self.assertEqual((3, block.branches[0].items), (loop.repeat_count, loop.items))
+        self.assertEqual(block.branches[1], published.branches[1])
+        editor.control_panel.undo_btn.click()
+        self.assertEqual((block,), self.services.workflow_editing.snapshot().document.to_entries())
+        self.assertEqual(("first", "second"), canvas.selected_entry_ids())
+
+    def test_toolbar_groups_saved_tasks_for_save_and_simulated_execution(self) -> None:
+        self.window.task_library_view.task_library_list.setCurrentRow(0)
+        self.window.insert_selected_task()
+        self.window.insert_selected_task()
+        editor = self.window.workflow_view
+        canvas = editor.sequence_list
+        canvas.fit_workflow()
+        QApplication.processEvents()
+        first, second = [
+            canvas.view.mapFromScene(canvas._node_items[entry.uuid].sceneBoundingRect().center())
+            for entry in canvas.get_entries()
+        ]
+        viewport = canvas.view.viewport()
+        QTest.mouseClick(viewport, Qt.MouseButton.LeftButton, pos=first)
+        QTest.mouseClick(viewport, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.ShiftModifier, second)
+        self.assertTrue(editor.control_panel.parallel_btn.isEnabled())
+        QTest.mouseClick(editor.control_panel.parallel_btn, Qt.MouseButton.LeftButton)
+        with patch(
+            "src.gui.controllers.main_window.ask_workflow_save",
+            return_value=("parallel-smoke", False, True),
+        ):
+            editor.control_panel.save_btn.click()
+        saved = self.services.workflow_editing.open("parallel-smoke").document
+        (block,) = saved.to_entries()
+        self.assertIsInstance(block, ParallelBlock)
+        self.assertEqual(2, len(block.branches))
+        self.window._render_sequence(saved.to_entries())
+        editor.control_panel.start_btn.click()
+        self.assertTrue(_wait_until(
+            lambda: self.services.execution.snapshot().state is ExecutionState.SUCCEEDED,
+            timeout_seconds=4.0,
+        ))
+        self.assertTrue(_wait_until(lambda: not canvas.execution_mapping_active))
 
     def test_ai_widget_uses_narrow_signals_without_main_window_reference(self) -> None:
         item = SequenceItem.from_definition(
@@ -1030,9 +1367,7 @@ class GuiSpeechStartupSmokeTests(unittest.TestCase):
                 )
         finally:
             if window is not None:
-                window.close()
-                QApplication.processEvents()
-                window.shutdown_after_event_loop()
+                _dispose_window(window)
             services.external_localization.close()
             self.assertEqual({}, services.devices.shutdown_all())
 
@@ -1073,9 +1408,7 @@ class GuiSpeechStartupSmokeTests(unittest.TestCase):
             )
         finally:
             if window is not None:
-                window.close()
-                QApplication.processEvents()
-                window.shutdown_after_event_loop()
+                _dispose_window(window)
             services.external_localization.close()
             self.assertEqual({}, services.devices.shutdown_all())
 
@@ -1136,9 +1469,7 @@ class GuiSpeechStartupSmokeTests(unittest.TestCase):
         finally:
             release_initialization.set()
             if window is not None:
-                window.close()
-                QApplication.processEvents()
-                window.shutdown_after_event_loop()
+                _dispose_window(window)
             services.external_localization.close()
             self.assertEqual({}, services.devices.shutdown_all())
 

@@ -6,7 +6,9 @@ from unittest.mock import patch
 
 from PySide6.QtCore import QEvent, QMimeData, QPoint, QPointF, Qt
 from PySide6.QtGui import (
+    QAction,
     QColor,
+    QContextMenuEvent,
     QDragEnterEvent,
     QDragMoveEvent,
     QHelpEvent,
@@ -23,6 +25,7 @@ from PySide6.QtWidgets import (
     QGraphicsScene,
     QGraphicsSceneHoverEvent,
     QGraphicsView,
+    QMenu,
     QStyleOptionGraphicsItem,
 )
 
@@ -39,7 +42,7 @@ from src.domain.models import (
 )
 from src.domain.workflow import WorkflowDocument
 from src.gui.drag_preview_style import DRAG_CARD_OPACITY, DRAG_CARD_RELATIVE_SCALE
-from src.gui.theme import LIGHT_COLORS, build_palette
+from src.gui.theme import DARK_COLORS, LIGHT_COLORS, build_palette
 from src.gui.views import WorkflowCanvasWidget
 from src.gui.tooltips import install_tooltip_service
 from src.gui.views.workflow_canvas.items import (
@@ -48,6 +51,7 @@ from src.gui.views.workflow_canvas.items import (
     StartEndItem,
     WorkflowNodeItem,
 )
+from src.gui.views.workflow_canvas.placements import InsertionTarget
 from src.gui.views.workflow_canvas.tokens import (
     ControlFlowKind,
     INSERT_HOVER_TRANSITION_MS,
@@ -59,11 +63,17 @@ from src.gui.views.workflow_canvas.tokens import (
     NODE_DRAG_THRESHOLD,
     NODE_HEIGHT,
     NODE_WIDTH,
+    PARALLEL_BODY_TOP,
+    PARALLEL_BRANCH_BAR_HEIGHT,
+    PARALLEL_BRANCH_GAP,
     PARALLEL_BRANCH_HEADER_HEIGHT,
     PARALLEL_BRANCH_PADDING,
+    PARALLEL_BRANCH_TOP,
     PARALLEL_BRANCH_WIDTH,
     PARALLEL_CHILD_GAP,
+    PARALLEL_CHILD_HEIGHT,
     PARALLEL_HEADER_HEIGHT,
+    PARALLEL_ROW_HEIGHT,
     PARALLEL_SECTION_GAP,
     canvas_colors,
     contrasting_text,
@@ -431,7 +441,7 @@ class WorkflowCanvasTests(unittest.TestCase):
 
         self.assertTrue(insertion.is_hovered)
         self.assertGreater(insertion.hover_phase, 0.9)
-        self.assertEqual("在此处插入动作", insertion.toolTip())
+        self.assertEqual("插入基础动作、循环或并行", insertion.toolTip())
 
         QTest.mouseMove(self.canvas.view.viewport(), QPoint(2, 2), delay=20)
         QTest.qWait(INSERT_HOVER_TRANSITION_MS + 30)
@@ -568,7 +578,7 @@ class WorkflowCanvasTests(unittest.TestCase):
             LOOP_HEADER_HEIGHT + LOOP_SECTION_GAP / 2.0,
         )
 
-        self.assertEqual("在此处插入动作", node.tooltip_at(marker_position))
+        self.assertEqual("插入基础动作、循环或并行", node.tooltip_at(marker_position))
         viewport_position = self.canvas.view.mapFromScene(
             node.mapToScene(marker_position)
         )
@@ -580,7 +590,7 @@ class WorkflowCanvasTests(unittest.TestCase):
         )
         QApplication.sendEvent(self.canvas.view.viewport(), tooltip_event)
         QApplication.processEvents()
-        self.assertEqual("在此处插入动作", tooltip_service.bubble.text)
+        self.assertEqual("插入基础动作、循环或并行", tooltip_service.bubble.text)
 
     def test_loop_child_can_be_selected_and_double_clicked_for_editing(self) -> None:
         loop = LoopBlock(
@@ -819,9 +829,8 @@ class WorkflowCanvasTests(unittest.TestCase):
         )
 
         self.canvas._on_node_drag_position("loop", target.x(), target.y())  # noqa: SLF001
-        self.assertIsNone(self.canvas._active_loop_drop)  # noqa: SLF001
+        self.assertIsNone(self.canvas._drop_target)  # noqa: SLF001
         self.canvas._on_node_drag_ended("loop", True)  # noqa: SLF001
-        self.canvas._on_node_moved("loop", target.y())  # noqa: SLF001
 
         entries = self.canvas.get_entries()
         self.assertEqual(("before", "loop", "after"), tuple(item.uuid for item in entries))
@@ -844,11 +853,7 @@ class WorkflowCanvasTests(unittest.TestCase):
         )
         self.canvas.render_entries((task, _item("after")))
 
-        moved = self.canvas._move_root_item_to_loop(  # noqa: SLF001
-            "task",
-            "nested-loop",
-            1,
-        )
+        moved = self.canvas._move_entry("task", InsertionTarget(1, "nested-loop"))
 
         self.assertFalse(moved)
         entries = self.canvas.get_entries()
@@ -891,6 +896,9 @@ class WorkflowCanvasTests(unittest.TestCase):
 
         self.assertEqual(1, self.canvas.entry_count())
         self.assertEqual("nested-action", self.canvas._entries[0].uuid)  # noqa: SLF001
+        self.canvas.leave_scope()
+        self.assertEqual([subworkflow], self.canvas.current_scope_entries())
+        self.assertEqual(("nested-task",), self.canvas.selected_entry_ids())
         self.canvas.leave_scope()
         self.assertIsInstance(self.canvas.get_entries()[0], LoopBlock)
         self.assertEqual(1, self.canvas.entry_count())
@@ -962,6 +970,8 @@ class WorkflowCanvasTests(unittest.TestCase):
         self.assertEqual("inside", moved_out_of_loop[1].uuid)
 
     def test_dragging_root_subworkflow_into_loop_preserves_the_subworkflow(self) -> None:
+        self.canvas.resize(620, 700)
+        self.canvas.show()
         loop = LoopBlock(uuid="loop", items=[_item("inside")], repeat_count=2)
         task = SubworkflowBlock(
             uuid="task",
@@ -978,9 +988,8 @@ class WorkflowCanvasTests(unittest.TestCase):
         )
 
         self.canvas._on_node_drag_position("task", target.x(), target.y())  # noqa: SLF001
-        self.assertEqual(("loop", 1), self.canvas._active_loop_drop)  # noqa: SLF001
+        self.assertEqual(InsertionTarget(1, "loop"), self.canvas._drop_target)
         self.canvas._on_node_drag_ended("task", True)  # noqa: SLF001
-        self.canvas._on_node_moved("task", target.y())  # noqa: SLF001
 
         entries = self.canvas.get_entries()
         self.assertEqual(1, len(entries))
@@ -1048,6 +1057,48 @@ class WorkflowCanvasTests(unittest.TestCase):
         self.canvas.redo()
         self.assertIsInstance(self.canvas.get_entries()[0], ParallelBlock)
 
+    def test_loop_overview_draws_a_full_fork_instead_of_a_summary_card(self) -> None:
+        self.addCleanup(QApplication.setPalette, QApplication.palette())
+        for theme in (DARK_COLORS, LIGHT_COLORS):
+            with self.subTest(window=theme.window):
+                QApplication.setPalette(build_palette(theme))
+                node = WorkflowNodeItem("outer", LoopBlock("outer", [_parallel()], 2))
+                layout = node._parallels["parallel"]
+                self.assertEqual(2, len(layout.lanes))
+                self.assertLess(layout.bounds.width(), node.node_width)
+                image = QImage(
+                    round(node.node_width), round(node.node_height),
+                    QImage.Format.Format_ARGB32_Premultiplied,
+                )
+                image.fill(QColor(theme.window))
+                with QPainter(image) as painter:
+                    node.paint(painter, QStyleOptionGraphicsItem())
+                colors = control_flow_colors(ControlFlowKind.PARALLEL)
+                x = round(layout.center_x)
+                self.assertEqual(colors.header, image.pixelColor(x, round(layout.top + 4)))
+                self.assertEqual(colors.footer, image.pixelColor(x, round(layout.footer.top() + 4)))
+                for lane in layout.lanes:
+                    y = round(lane.rows[0].top() + 5)
+                    self.assertEqual(canvas_colors().surface, image.pixelColor(round(lane.center_x), y))
+                    self.assertEqual(QColor(theme.window), image.pixelColor(x, y))
+
+    def test_nested_parallel_opens_from_loop_and_returns_without_losing_the_root(self) -> None:
+        block = _parallel()
+        self.canvas.render_entries((LoopBlock("loop", [block], 2),))
+        self.canvas._on_node_edit_requested("loop", block.uuid)
+        self.assertIn(block.uuid, self.canvas._node_items)
+        self.assertIsNone(self.canvas.current_scope_name)
+        self.assertTrue(self.canvas.enter_parallel_branch(block.uuid, block.branches[0].branch_id))
+        self.canvas.insert_action(_action("new"))
+        self.assertIsNone(self.canvas.current_scope_name)
+        self.assertIsNone(self.canvas.selected_execution_start_node_id())
+        self.canvas.leave_scope()
+        self.assertIn(block.uuid, self.canvas._node_items)
+        self.canvas.leave_scope()
+        self.assertIn("loop", self.canvas._node_items)
+        loop = self.canvas.get_entries()[0]
+        self.assertEqual(2, len(loop.items[0].branches[0].items))
+
     def test_parallel_wrap_enforces_runtime_branch_limit(self) -> None:
         self.canvas.render_entries(tuple(_item(f"branch-{index}") for index in range(9)))
         self.canvas.set_selected_entry_rows(tuple(range(9)))
@@ -1101,6 +1152,74 @@ class WorkflowCanvasTests(unittest.TestCase):
             ["right", "dropped"],
             [item.definition.id for item in rendered.branches[1].items],
         )
+
+    def test_saved_task_drop_into_branch_and_nested_scope_undo(self) -> None:
+        parallel = _parallel()
+        self.canvas.render_entries((parallel,))
+        task = SubworkflowBlock("embedded", "取管", [_item("inside")])
+        self.canvas.insert_subworkflow_in_parallel_requested.connect(
+            lambda name, uid, branch, index: self.canvas.insert_entry_into_parallel(
+                uid, branch, index, task
+            )
+        )
+        node = self.canvas._node_items[parallel.uuid]
+        top = PARALLEL_HEADER_HEIGHT + PARALLEL_SECTION_GAP
+        point = node.mapToScene(QPointF(
+            PARALLEL_BRANCH_PADDING + PARALLEL_BRANCH_WIDTH / 2,
+            top + PARALLEL_BRANCH_HEADER_HEIGHT + 50,
+        ))
+        self.canvas._on_task_dropped("取管", point.x(), point.y())
+        self.assertTrue(self.canvas.enter_subworkflow("embedded"))
+        self.canvas.insert_action(_action("new"))
+        self.assertEqual(self.canvas.entry_count(), 2)
+        self.canvas.leave_scope()
+        self.assertIsNone(self.canvas.current_scope_name)
+        self.assertEqual(self.canvas.entry_count(), 2)
+        self.canvas.undo()
+        self.canvas.leave_scope()
+        root = self.canvas.get_entries()[0]
+        self.assertEqual([item.uuid for item in root.branches[0].items], ["left", "embedded"])
+        self.assertEqual(len(root.branches[0].items[1].items), 1)
+        self.assertEqual(root.branches[1].items[0].uuid, "right")
+        self.canvas.redo()
+        self.assertEqual(len(self.canvas.get_entries()[0].branches[0].items[1].items), 2)
+
+    def test_parallel_conflict_hints_and_named_branch_survive_undo_and_round_trip(self) -> None:
+        parallel = _parallel()
+        for branch in parallel.branches:
+            item = branch.items[0]
+            item.definition = ActionDefinition(
+                item.uuid, item.uuid, ActionType.MOVE,
+                {"目标": "机械臂", "臂": "左", "模式": "move_l", "点位": [0.0] * 6},
+            )
+        self.canvas.render_entries((parallel,))
+        self.canvas._on_node_focused("parallel", "right", False)
+        with patch("src.gui.views.workflow_canvas.widget.ask_text", return_value=("工位回位", True)):
+            self.assertTrue(self.canvas.rename_current_parallel_branch())
+        node = self.canvas._node_items["parallel"]
+        center_x = PARALLEL_BRANCH_PADDING + PARALLEL_BRANCH_WIDTH / 2
+        top = PARALLEL_HEADER_HEIGHT + PARALLEL_SECTION_GAP
+        child = QPointF(center_x, top + PARALLEL_BRANCH_HEADER_HEIGHT + 28)
+        self.assertIn("左机械臂", node.tooltip_at(child))
+        self.assertIn("工位回位", node.toolTip())
+        header = node.mapToScene(QPointF(center_x, top + 8))
+        QTest.mouseDClick(
+            self.canvas.view.viewport(), Qt.MouseButton.LeftButton,
+            pos=self.canvas.view.mapFromScene(header),
+        )
+        self.assertEqual(self.canvas.entry_count(), 1)
+        self.canvas.set_current_entry_row(0)
+        self.assertFalse(self.canvas.delete_selected())
+        self.assertTrue(self.canvas.update_current_action(_action("delay")))
+        self.canvas.leave_scope()
+        self.assertNotIn("资源冲突", self.canvas._node_items["parallel"].toolTip())
+        self.canvas.undo()
+        self.assertIn("资源冲突", self.canvas._node_items["parallel"].toolTip())
+        self.canvas.redo()
+        doc = self.canvas.document(workflow_id="named", name="named", revision=0)
+        compiled = WorkflowCompiler().compile(WorkflowDocument.from_dict(doc.to_dict()))
+        self.assertEqual(compiled.entries[0].branches[1].name, "工位回位")
+        self.assertEqual(compiled.plan.root.children[0].branches[1].name, "工位回位")
 
     def test_parallel_branch_commands_preserve_invariants_and_are_undoable(self) -> None:
         parallel = ParallelBlock(
@@ -1201,6 +1320,138 @@ class WorkflowCanvasTests(unittest.TestCase):
             [item.status for item in sub.items],
         )
         self.assertFalse(self.canvas._node_items["loop"].execution_pulse_active)
+
+    def test_parallel_overview_paints_loop_body_and_footer_before_next_card(self) -> None:
+        self.addCleanup(QApplication.setPalette, QApplication.palette())
+        for theme in (DARK_COLORS, LIGHT_COLORS):
+            QApplication.setPalette(build_palette(theme))
+            for count in (1, 12):
+                with self.subTest(window=theme.window, count=count):
+                    block = _parallel()
+                    loop = LoopBlock("inner", [_item(f"body-{i}") for i in range(count)], 2)
+                    block.branches[1].items.insert(0, loop)
+                    node = WorkflowNodeItem(block.uuid, block)
+                    image = QImage(
+                        round(node.node_width), round(node.node_height),
+                        QImage.Format.Format_ARGB32_Premultiplied,
+                    )
+                    image.fill(QColor(theme.window))
+                    with QPainter(image) as painter:
+                        node.paint(painter, QStyleOptionGraphicsItem())
+                    layout = node._loops["inner"]
+                    control = control_flow_colors(ControlFlowKind.LOOP)
+                    x = round(layout.center_x)
+                    self.assertEqual(control.header, image.pixelColor(x, round(layout.top + 4)))
+                    self.assertEqual(control.footer, image.pixelColor(x, round(layout.footer.top() + 4)))
+                    last = layout.child_rect(count - 1)
+                    self.assertEqual(canvas_colors().surface, image.pixelColor(x, round(last.top() + 5)))
+                    # A long return curve must stay outside the final card.
+                    for inset in (6, 12, 18):
+                        self.assertEqual(
+                            canvas_colors().surface,
+                            image.pixelColor(round(last.right() - inset), round(last.bottom() - 7)),
+                        )
+                    after = node._lanes[1].rows[1]
+                    self.assertGreater(after.top(), layout.footer.bottom())
+                    self.assertEqual(canvas_colors().surface, image.pixelColor(x, round(after.top() + 5)))
+
+    def test_short_parallel_branch_stays_connected_to_join_in_both_themes(self) -> None:
+        self.addCleanup(QApplication.setPalette, QApplication.palette())
+        x = round(PARALLEL_BRANCH_PADDING + PARALLEL_BRANCH_WIDTH / 2)
+        y = round(PARALLEL_BODY_TOP + PARALLEL_ROW_HEIGHT + PARALLEL_CHILD_HEIGHT / 2)
+        for theme in (DARK_COLORS, LIGHT_COLORS):
+            QApplication.setPalette(build_palette(theme))
+            for editing in (True, False):
+                with self.subTest(window=theme.window, editing=editing):
+                    block = _parallel()
+                    block.branches[1].items.append(_item("extra"))
+                    if editing:
+                        block.branches.append(ParallelBranch("empty", []))
+                    node = WorkflowNodeItem(block.uuid, block, editing_enabled=editing)
+                    node.set_active_child_uuid("left")
+                    image = QImage(
+                        round(node.node_width), round(node.node_height),
+                        QImage.Format.Format_ARGB32_Premultiplied,
+                    )
+                    image.fill(QColor(theme.window))
+                    with QPainter(image) as painter:
+                        node.paint(painter, QStyleOptionGraphicsItem())
+
+                    # Only the spine should cross the unused space; the canvas
+                    # must show through at both the old lane edge and its interior.
+                    background = QColor(theme.window)
+                    label_y = round(PARALLEL_BRANCH_TOP + PARALLEL_BRANCH_BAR_HEIGHT / 2)
+                    self.assertEqual(background, image.pixelColor(int(PARALLEL_BRANCH_PADDING) + 4, label_y))
+                    self.assertEqual(
+                        control_flow_colors(ControlFlowKind.PARALLEL).header,
+                        image.pixelColor(x, int(PARALLEL_BRANCH_TOP) + 3),
+                    )
+                    self.assertEqual(background, image.pixelColor(x + 10, y))
+                    self.assertEqual(background, image.pixelColor(int(PARALLEL_BRANCH_PADDING), y))
+                    self.assertGreater(_color_distance(image.pixelColor(x, y), background), 40)
+                    card_y = round(PARALLEL_BODY_TOP + 8)
+                    self.assertEqual(image.pixelColor(x, card_y), image.pixelColor(x + 10, card_y))
+                    if editing:
+                        hint_x = x + round(2 * (PARALLEL_BRANCH_WIDTH + PARALLEL_BRANCH_GAP))
+                        hint_y = round(PARALLEL_BODY_TOP + PARALLEL_CHILD_HEIGHT / 2)
+                        self.assertTrue(any(
+                            image.pixelColor(hint_x, row) == background
+                            for row in range(hint_y - 10, hint_y + 11)
+                        ))
+
+    def test_parallel_header_is_compact_centered_and_has_no_full_width_conflict_outline(self) -> None:
+        self.addCleanup(QApplication.setPalette, QApplication.palette())
+        QApplication.setPalette(_palette("#0f172a", "#111827", "#f1f5f9"))
+        for count, has_conflict in ((2, False), (3, True), (8, False)):
+            with self.subTest(branches=count, conflict=has_conflict):
+                block = _parallel()
+                block.branches.extend(ParallelBranch(str(i), []) for i in range(2, count))
+                conflicts = {block.uuid: "左机械臂资源冲突"} if has_conflict else {}
+                node = WorkflowNodeItem(block.uuid, block, conflict_hints=conflicts)
+                image = QImage(
+                    round(node.node_width), round(node.node_height),
+                    QImage.Format.Format_ARGB32_Premultiplied,
+                )
+                image.fill(Qt.GlobalColor.transparent)
+                with QPainter(image) as painter:
+                    node.paint(painter, QStyleOptionGraphicsItem())
+                y = round(PARALLEL_HEADER_HEIGHT / 2)
+                occupied = [x for x in range(image.width()) if image.pixelColor(x, y).alpha()]
+                self.assertAlmostEqual((min(occupied) + max(occupied)) / 2, node.node_width / 2, delta=1)
+                self.assertLess(len(occupied), node.node_width / 2)
+                self.assertTrue(node.contains(QPointF(node.node_width / 2, y)))
+                self.assertFalse(node.contains(QPointF(16, y)))
+                self.assertEqual(0, image.pixelColor(int(PARALLEL_BRANCH_PADDING), 1).alpha())
+                if has_conflict:
+                    self.assertIn("资源冲突", node.tooltip_at(QPointF(node.node_width / 2, y)))
+                else:
+                    self.assertIn("全部分支完成后汇合", node.toolTip())
+
+    def test_parallel_branch_labels_fit_names_without_shrinking_drop_lanes(self) -> None:
+        block = _parallel()
+        long_name = "右臂从试管架上依次抓取并放入指定位置" * 3
+        block.branches[1].name = long_name
+        node = WorkflowNodeItem(
+            block.uuid, block, parallel_branch_states={(block.uuid, "right-branch"): "started"},
+        )
+        center = PARALLEL_BRANCH_PADDING + PARALLEL_BRANCH_WIDTH / 2
+        rect, label, _ = node._parallel_branch_label(0, block.branches[0])
+        self.assertEqual("分支 1 · 等待", label)
+        self.assertAlmostEqual(center, rect.center().x())
+        self.assertLess(rect.width(), PARALLEL_BRANCH_WIDTH * 0.8)
+        self.assertTrue(node.contains(rect.center()))
+        self.assertIn("双击进入分支", node.tooltip_at(rect.center()))
+        beside = QPointF(PARALLEL_BRANCH_PADDING + 4, rect.center().y())
+        self.assertFalse(node.contains(beside))
+        self.assertNotIn("双击进入分支", node.tooltip_at(beside))
+        self.assertEqual(("left-branch", 0), node.parallel_drop_target(beside))
+
+        rect, label, _ = node._parallel_branch_label(1, block.branches[1])
+        self.assertAlmostEqual(center + PARALLEL_BRANCH_WIDTH + PARALLEL_BRANCH_GAP, rect.center().x())
+        self.assertLess(rect.width(), PARALLEL_BRANCH_WIDTH)
+        self.assertNotIn(long_name, label)
+        self.assertTrue(label.endswith(" · 执行中"))
+        self.assertIn(long_name, node.tooltip_at(rect.center()))
 
     def test_parallel_node_renders_in_light_dark_and_narrow_viewports(self) -> None:
         original = QApplication.palette()
@@ -1457,6 +1708,7 @@ class WorkflowCanvasTests(unittest.TestCase):
 
     def test_left_drag_reorders_node_and_undo_restores_order(self) -> None:
         self.canvas.resize(620, 700)
+        self.canvas.show()
         self.canvas.render_entries((_item("first"), _item("second"), _item("third")))
         QApplication.processEvents()
         first = self.canvas._node_items["first"]  # noqa: SLF001
@@ -1492,6 +1744,7 @@ class WorkflowCanvasTests(unittest.TestCase):
 
     def test_node_drag_uses_preview_and_pulsing_insertion_target(self) -> None:
         self.canvas.resize(620, 700)
+        self.canvas.show()
         self.canvas.render_entries((_item("first"), _item("second"), _item("third")))
         QApplication.processEvents()
         first = self.canvas._node_items["first"]  # noqa: SLF001
@@ -1823,7 +2076,7 @@ class WorkflowCanvasTests(unittest.TestCase):
                 for item in self.canvas._insertion_items  # noqa: SLF001
             )
         )
-        self.assertEqual(("loop", 0), self.canvas._active_loop_drop)  # noqa: SLF001
+        self.assertEqual(InsertionTarget(0, "loop"), self.canvas._drop_target)
         self.assertTrue(node.is_loop_drop_pulsing)
         self.canvas.view.action_dropped.emit(
             _action("loop-child"),
@@ -1862,7 +2115,7 @@ class WorkflowCanvasTests(unittest.TestCase):
 
         self.canvas.view.external_task_drag_moved.emit(target.x(), target.y())
 
-        self.assertEqual(("loop", 0), self.canvas._active_loop_drop)  # noqa: SLF001
+        self.assertEqual(InsertionTarget(0, "loop"), self.canvas._drop_target)
         self.assertTrue(node.is_loop_drop_pulsing)
 
         self.canvas.view.task_dropped.emit("saved-task", target.x(), target.y())
@@ -1931,6 +2184,514 @@ class WorkflowCanvasTests(unittest.TestCase):
         )
         self.assertGreater(self.canvas.view.transform().m11(), initial_scale)
 
+    def _right_click_menu(self, position: QPoint) -> QMenu:
+        viewport = self.canvas.view.viewport()
+        menus: list[QMenu] = []
+
+        class RecordingMenu(QMenu):
+            def exec(self, *args: object) -> None:
+                menus.append(self)
+
+        with patch("src.gui.views.workflow_canvas.widget.QMenu", RecordingMenu):
+            QTest.mouseClick(viewport, Qt.MouseButton.RightButton, pos=position)
+            if not menus:
+                # Offscreen Qt does not synthesize the platform's context-menu event.
+                QApplication.sendEvent(viewport, QContextMenuEvent(
+                    QContextMenuEvent.Reason.Mouse, position, viewport.mapToGlobal(position),
+                ))
+        self.assertEqual(1, len(menus))
+        return menus[0]
+
+    def _branch_point(self, column: int, row: int) -> QPoint:
+        node = self.canvas._node_items["parallel"]
+        x = PARALLEL_BRANCH_PADDING + PARALLEL_BRANCH_WIDTH / 2
+        x += column * (PARALLEL_BRANCH_WIDTH + PARALLEL_BRANCH_GAP)
+        y = PARALLEL_BODY_TOP + row * PARALLEL_ROW_HEIGHT + PARALLEL_CHILD_HEIGHT / 2
+        return self.canvas.view.mapFromScene(node.mapToScene(QPointF(x, y)))
+
+    def _branch_menu(self, column: int, row: int) -> dict[str, QAction]:
+        menu = self._right_click_menu(self._branch_point(column, row))
+        return {a.text(): a for a in menu.actions()}
+
+    def _click_fold_arrow(self, node_id: str) -> None:
+        node = self.canvas._node_items[node_id]
+        view = self.canvas.view
+        point = node.mapToScene(node.fold_toggle_rect().center())
+        view.centerOn(point)
+        QApplication.processEvents()
+        position = view.mapFromScene(point)
+        self.assertIs(node, view.itemAt(position))
+        QTest.mouseClick(view.viewport(), Qt.MouseButton.LeftButton, pos=position)
+        QApplication.processEvents()
+
+    def _header_menu(self, node_id: str) -> dict[str, QAction]:
+        node = self.canvas._node_items[node_id]
+        point = node.mapToScene(node._header_rect().center())
+        self.canvas.view.centerOn(point)
+        QApplication.processEvents()
+        menu = self._right_click_menu(self.canvas.view.mapFromScene(point))
+        return {action.text(): action for action in menu.actions() if not action.isSeparator()}
+
+    def test_folding_reflows_the_canvas_without_changing_the_document_or_history(self) -> None:
+        entries = [LoopBlock("loop", [_item("a"), _item("b")], 3), _parallel(), _item("tail")]
+        self.canvas.resize(760, 860)
+        self.canvas.render_entries(entries)
+        self.canvas.show()
+        self.addCleanup(self.canvas.close)
+        changes = []
+        self.canvas.sequence_changed.connect(lambda: changes.append(True))
+        original = self.canvas.document(workflow_id="fold", name="Fold", revision=1)
+        tail = self.canvas._node_items["tail"]
+        original_y = tail.scenePos().y()
+        expected_y = original_y
+        for name, height, child_point in (
+            ("loop", LOOP_HEADER_HEIGHT, QPointF(LOOP_NODE_WIDTH / 2, LOOP_HEADER_HEIGHT + LOOP_SECTION_GAP + 8)),
+            ("parallel", PARALLEL_HEADER_HEIGHT, QPointF(PARALLEL_BRANCH_WIDTH / 2, PARALLEL_BODY_TOP + 8)),
+        ):
+            node = self.canvas._node_items[name]
+            self.assertNotEqual(name, node.item_uuid_at(child_point))
+            self.assertIn("折叠", node.tooltip_at(node.fold_toggle_rect().center()))
+            expected_y -= node.node_height - height
+            self._click_fold_arrow(name)
+            self.assertTrue(node.collapsed)
+            self.assertEqual(height, node.node_height)
+            self.assertEqual(expected_y, tail.scenePos().y())
+            self.assertFalse(node.contains(child_point))
+            self.assertIsNone(node.context_item_uuid_at(child_point))
+            self.assertIsNone(node.loop_drop_target(child_point))
+            self.assertIsNone(node.parallel_drop_target(child_point))
+            self.assertIn("展开", node.tooltip_at(node.fold_toggle_rect().center()))
+            folded = self.canvas.document(workflow_id="fold", name="Fold", revision=1)
+            self.assertEqual(original.to_dict(), folded.to_dict())
+        self.assertFalse(self.canvas.toggle_container("tail"))
+        self._header_menu("loop")["展开"].trigger()
+        self.assertTrue(self.canvas._node_items["parallel"].collapsed)
+        self._header_menu("parallel")["展开"].trigger()
+        self.assertEqual(original_y, tail.scenePos().y())
+        self.assertEqual(entries, self.canvas.get_entries())
+        self.assertEqual([], changes)
+        self.assertEqual(0, self.canvas._undo_stack.count())
+
+    def test_folding_deselects_hidden_child_and_unwrapping_is_a_separate_undoable_edit(self) -> None:
+        self.canvas.resize(760, 840)
+        self.canvas.show()
+        self.addCleanup(self.canvas.close)
+        for block, label, children in (
+            (_parallel(), "解除并行（转为串行）", [_item("left"), _item("right")]),
+            (LoopBlock("loop", [_item("first")], 5), "解除循环（保留内部节点）", [_item("first")]),
+        ):
+            self.canvas.render_entries([block])
+            self.canvas._on_node_focused(block.uuid, children[0].uuid, False)
+            self._click_fold_arrow(block.uuid)
+            self.assertIsNone(self.canvas.current_entry())
+            self.assertFalse(self.canvas.delete_selected())
+            menu = self._header_menu(block.uuid)
+            self.assertIn("展开", menu)
+            self.assertNotIn("折叠", menu)
+            menu[label].trigger()
+            self.assertEqual(children, self.canvas.get_entries())
+            self.assertEqual(label, self.canvas._undo_stack.undoText())
+            self.canvas.undo()
+            self.assertEqual([block], self.canvas.get_entries())
+            self.assertTrue(self.canvas._node_items[block.uuid].collapsed)
+            self._click_fold_arrow(block.uuid)
+            self.canvas.redo()
+            self.assertEqual(children, self.canvas.get_entries())
+
+    def test_nested_folds_follow_their_own_node_across_scope_and_sibling_edits(self) -> None:
+        block = _parallel()
+        loop = LoopBlock("inner", [_item("inner-step")], 4)
+        block.branches[0].items.append(loop)
+        self.canvas.render_entries([block])
+        self.assertTrue(self.canvas.enter_parallel_branch("parallel", "left-branch"))
+        self.assertTrue(self.canvas.toggle_container("inner"))
+        self.canvas.insert_entry(_item("before"), 0)
+        self.assertTrue(self.canvas._node_items["inner"].collapsed)
+        self.canvas.leave_scope()
+        self.assertFalse(self.canvas._node_items["parallel"].collapsed)
+        node = self.canvas._node_items["parallel"]
+        self.assertIn("展开", node.tooltip_at(node.fold_toggle_rect("inner").center()))
+        self.assertTrue(self.canvas.toggle_container("inner"))
+        self.assertIn("折叠", node.tooltip_at(node.fold_toggle_rect("inner").center()))
+        self.assertFalse(node.collapsed)
+        self.assertTrue(self.canvas.enter_parallel_branch("parallel", "left-branch"))
+        self.assertFalse(self.canvas._node_items["inner"].collapsed)
+        self.assertEqual([_item("before"), _item("left"), loop], self.canvas.current_scope_entries())
+
+    def test_branch_loop_arrow_reflows_siblings_without_saving_or_selecting_hidden_content(self) -> None:
+        block = _parallel()
+        block.branches[1].items.insert(0, LoopBlock("inner", [_item("body")], 2))
+        self.canvas.resize(760, 920)
+        self.canvas.render_entries([block, _item("tail")])
+        self.canvas.show()
+        self.addCleanup(self.canvas.close)
+        QApplication.processEvents()
+        node = self.canvas._node_items["parallel"]
+        view = self.canvas.view
+        before = self.canvas.document(workflow_id="fold", name="Fold", revision=1)
+        tail_y = self.canvas._node_items["tail"].scenePos().y()
+        point = node.mapToScene(node._loops["inner"].child_rect(0).center())
+        view.centerOn(point)
+        QTest.mouseClick(view.viewport(), Qt.MouseButton.LeftButton, pos=view.mapFromScene(point))
+        self.assertEqual("body", self.canvas.current_entry().uuid)
+        arrow = node.mapToScene(node.fold_toggle_rect("inner").center())
+        QTest.mouseClick(view.viewport(), Qt.MouseButton.LeftButton, pos=view.mapFromScene(arrow))
+        self.assertIsNone(self.canvas.current_entry())
+        self.assertFalse(self.canvas.delete_selected())
+        self.assertFalse(node.collapsed)
+        self.assertTrue(node._loops["inner"].collapsed)
+        self.assertLess(self.canvas._node_items["tail"].scenePos().y(), tail_y)
+        self.assertEqual("right", node.item_uuid_at(node._lanes[1].rows[1].center()))
+        self.assertTrue(self.canvas.toggle_container("parallel"))
+        self.assertFalse(self.canvas.toggle_container("inner"))
+        for toggle_id in ("parallel", "inner"):
+            after = self.canvas.document(workflow_id="fold", name="Fold", revision=1)
+            self.assertEqual(before.to_dict(), after.to_dict())
+            self.assertTrue(self.canvas.toggle_container(toggle_id))
+        self.assertEqual(self.canvas._node_items["tail"].scenePos().y(), tail_y)
+        self.assertEqual(0, self.canvas._undo_stack.count())
+
+    def test_branch_loop_child_menu_moves_only_the_inner_action(self) -> None:
+        block = _parallel()
+        block.branches[1].items.insert(0, LoopBlock("inner", [_item("a"), _item("b")], 2))
+        self.canvas.resize(760, 920)
+        self.canvas.render_entries([block])
+        self.canvas.show()
+        self.addCleanup(self.canvas.close)
+        QApplication.processEvents()
+        node = self.canvas._node_items["parallel"]
+        point = node.mapToScene(node._loops["inner"].child_rect(1).center())
+        self.canvas.view.centerOn(point)
+        menu = self._right_click_menu(self.canvas.view.mapFromScene(point))
+        actions = {action.text(): action for action in menu.actions()}
+        self.assertNotIn("新增并行分支", actions)
+        self.assertNotIn("节点移至左侧分支", actions)
+        self.assertFalse(actions["下移"].isEnabled())
+        actions["上移"].trigger()
+        self.assertEqual("b", self.canvas.current_entry().uuid)
+        loop, sibling = self.canvas.get_entries()[0].branches[1].items
+        self.assertEqual([_item("b"), _item("a")], loop.items)
+        self.assertEqual(_item("right"), sibling)
+        self.assertTrue(self.canvas.delete_selected())
+        self.assertEqual([_item("a")], self.canvas.get_entries()[0].branches[1].items[0].items)
+        self.canvas.undo()
+        self.canvas.undo()
+        self.assertEqual([block], self.canvas.get_entries())
+
+    def test_loop_fork_menus_target_the_fork_and_its_selected_branch(self) -> None:
+        block = _parallel()
+        block.branches[1].items.append(_item("extra"))
+        outer = LoopBlock("outer", [block], 2)
+        self.canvas.resize(800, 920)
+        self.canvas.render_entries([outer])
+        self.canvas.show()
+        self.addCleanup(self.canvas.close)
+        QApplication.processEvents()
+        node = self.canvas._node_items["outer"]
+        view = self.canvas.view
+        header = node.mapToScene(node._parallels["parallel"].header.center())
+        menu = self._right_click_menu(view.mapFromScene(header))
+        actions = {action.text(): action for action in menu.actions()}
+        self.assertIn("新增并行分支", actions)
+        self.assertNotIn("修改循环次数", actions)
+        actions["折叠"].trigger()
+        self.assertFalse(node.collapsed)
+        self.assertTrue(node._parallels["parallel"].collapsed)
+        arrow = node.mapToScene(node.fold_toggle_rect("parallel").center())
+        QTest.mouseClick(view.viewport(), Qt.MouseButton.LeftButton, pos=view.mapFromScene(arrow))
+        self.assertFalse(node._parallels["parallel"].collapsed)
+
+        child = node.mapToScene(node._parallels["parallel"].lanes[1].rows[1].center())
+        menu = self._right_click_menu(view.mapFromScene(child))
+        actions = {action.text(): action for action in menu.actions()}
+        self.assertIn("节点移至左侧分支", actions)
+        self.assertNotIn("解除并行（转为串行）", actions)
+        self.assertTrue(actions["上移"].isEnabled())
+        actions["上移"].trigger()
+        left, right = self.canvas.get_entries()[0].items[0].branches
+        self.assertEqual([_item("left")], left.items)
+        self.assertEqual([_item("extra"), _item("right")], right.items)
+        self.canvas.undo()
+        self.assertEqual([outer], self.canvas.get_entries())
+
+    def test_running_fork_in_loop_keeps_branch_state_when_folded(self) -> None:
+        self.canvas.render_entries([LoopBlock("outer", [_parallel()], 2), _item("tail")])
+        doc = self.canvas.document(workflow_id="run", name="Run", revision=1)
+        self.canvas.begin_execution(WorkflowCompiler().compile(doc))
+        self.assertTrue(self.canvas.toggle_container("parallel"))
+        self.canvas.update_loop_progress("outer", 2)
+        self.canvas.update_parallel_branch_state("parallel", "right-branch", "started")
+        node = self.canvas._node_items["outer"]
+        self.assertFalse(node.collapsed)
+        self.assertTrue(node._parallels["parallel"].collapsed)
+        self.assertIsNone(node.visible_path("right"))
+        self.assertEqual(2, node._loops["outer"].loop.current_iteration)
+        self.assertTrue(self.canvas.toggle_container("parallel"))
+        layout = node._parallels["parallel"]
+        _, label, _ = node._parallel_branch_label(1, layout.entry.branches[1], layout)
+        self.assertIn("执行中", label)
+        point = layout.lanes[1].rows[0].center()
+        self.assertEqual("right", node.item_uuid_at(point))
+        self.assertIsNone(node.drop_target_at(point))
+        self.canvas.finish_execution()
+
+    def test_branch_loop_progress_and_read_only_context_menu_survive_folding(self) -> None:
+        block = _parallel()
+        block.branches[0].items = [LoopBlock("inner", [_item("body")], 3)]
+        self.canvas.resize(760, 900)
+        self.canvas.render_entries([block])
+        self.canvas.show()
+        self.addCleanup(self.canvas.close)
+        doc = self.canvas.document(workflow_id="run", name="Run", revision=1)
+        self.canvas.begin_execution(WorkflowCompiler().compile(doc))
+        QApplication.processEvents()
+        node = self.canvas._node_items["parallel"]
+        layout = node._loops["inner"]
+        self.assertIsNone(node.loop_target_at(layout.child_rect(0).center()))
+        header = self.canvas.view.mapFromScene(node.mapToScene(layout.header.center()))
+        menu = self._right_click_menu(header)
+        self.assertEqual(["折叠"], [action.text() for action in menu.actions()])
+        menu.actions()[0].trigger()
+        self.canvas.update_loop_progress("inner", 2)
+        running = _item("body")
+        running.status = SequenceItemStatus.RUNNING
+        self.canvas.update_execution_step(0, running)
+        node = self.canvas._node_items["parallel"]
+        self.assertTrue(node._loops["inner"].collapsed)
+        self.assertTrue(self.canvas.toggle_container("inner"))
+        layout = node._loops["inner"]
+        self.assertEqual(2, layout.loop.current_iteration)
+        self.assertEqual("body", node.item_uuid_at(layout.child_rect(0).center()))
+        self.assertIs(SequenceItemStatus.RUNNING, layout.loop.items[0].status)
+        self.assertIsNone(node.loop_target_at(layout.child_rect(0).center()))
+        self.assertFalse(self.canvas.insert_action_into_loop("inner", 0, _action("forbidden")))
+        self.canvas.finish_execution()
+
+    def test_running_containers_can_fold_without_unlocking_edits_or_losing_progress(self) -> None:
+        entries = [LoopBlock("loop", [_item("a")], 3), _parallel()]
+        self.canvas.resize(760, 840)
+        self.canvas.render_entries(entries)
+        self.canvas.show()
+        self.addCleanup(self.canvas.close)
+        self._header_menu("loop")["折叠"].trigger()
+        document = self.canvas.document(workflow_id="fold", name="Fold", revision=1)
+        self.canvas.begin_execution(WorkflowCompiler().compile(document))
+        self._click_fold_arrow("parallel")
+        self.canvas.update_loop_progress("loop", 2)
+        self.canvas.update_parallel_branch_state("parallel", "left-branch", "started")
+        self.assertTrue(self.canvas._node_items["parallel"].collapsed)
+        menu = self._header_menu("loop")
+        self.assertEqual({"展开"}, set(menu))
+        menu["展开"].trigger()
+        self.assertEqual(2, self.canvas._node_items["loop"].entry.current_iteration)
+        self._click_fold_arrow("parallel")
+        node = self.canvas._node_items["parallel"]
+        _, label, _ = node._parallel_branch_label(0, node.entry.branches[0])
+        self.assertEqual("分支 1 · 执行中", label)
+        self.assertEqual([], self.canvas._insertion_items)
+        self._header_menu("parallel")["折叠"].trigger()
+        self.canvas.finish_execution()
+        self.assertTrue(self.canvas._node_items["parallel"].collapsed)
+        self.canvas.render_entries(entries)
+        self.assertFalse(self.canvas._node_items["parallel"].collapsed)
+
+    def test_right_click_moves_only_the_pointed_branch_child_and_enforces_bounds(self) -> None:
+        block = _parallel()
+        task = SubworkflowBlock("task", "回位", [_item("nested")])
+        block.branches[1].items.append(task)
+        before, after = _item("before"), _item("after")
+        self.canvas.resize(760, 940)
+        self.canvas.render_entries([before, block, after])
+        self.canvas.show()
+        self.addCleanup(self.canvas.close)
+        QApplication.processEvents()
+        changes = []
+        self.canvas.sequence_changed.connect(lambda: changes.append(True))
+
+        menu = self._branch_menu(1, 1)
+        self.assertEqual(task, self.canvas.current_entry())
+        menu["上移"].trigger()
+        moved = self.canvas.get_entries()
+        self.assertEqual(["before", "parallel", "after"], [entry.uuid for entry in moved])
+        self.assertEqual(block.branches[0], moved[1].branches[0])
+        self.assertEqual([task, _item("right")], moved[1].branches[1].items)
+        self.assertEqual(task, self.canvas.current_entry())
+        self.assertFalse(self.canvas.move_selected(-1))
+        self.canvas.undo()
+        self.assertEqual([before, block, after], self.canvas.get_entries())
+        self.canvas.redo()
+        self.assertEqual(moved, self.canvas.get_entries())
+        self.assertEqual(task, self.canvas.current_entry())
+
+        menu = self._branch_menu(1, 0)
+        self.assertFalse(menu["上移"].isEnabled())
+        menu["下移"].trigger()
+        self.assertEqual([before, block, after], self.canvas.get_entries())
+        self.assertFalse(self.canvas.move_selected(1))
+        self.assertFalse(self._branch_menu(1, 1)["下移"].isEnabled())
+        single = self._branch_menu(0, 0)
+        self.assertFalse(single["上移"].isEnabled())
+        self.assertFalse(single["下移"].isEnabled())
+        self.assertFalse(single["删除所选"].isEnabled())
+        self.assertEqual(4, len(changes))
+
+    def test_child_menu_replaces_outer_multiselection_and_only_edits_that_card(self) -> None:
+        block = _parallel()
+        block.branches[0].items.append(_item("second"))
+        self.canvas.resize(760, 900)
+        self.canvas.show()
+        self.addCleanup(self.canvas.close)
+        self.canvas.render_entries([_item("before"), block])
+        QApplication.processEvents()
+        self.canvas.set_selected_entry_rows((0, 1))
+        menu = self._branch_menu(0, 1)
+        self.assertEqual([1], self.canvas.selected_entry_rows())
+        self.assertEqual("second", self.canvas._node_items["parallel"]._active_child_uuid)
+        self.assertFalse(menu["从此节点执行"].isEnabled())
+        self.assertNotIn("解除并行（转为串行）", menu)
+        self.assertNotIn("折叠", menu)
+        self.assertNotIn("创建并行", menu)
+        self.assertNotIn("新增并行分支", menu)
+        self.assertFalse(self.canvas.unwrap_selected_parallel())
+        edited = []
+        self.canvas.edit_requested.connect(lambda: edited.append(self.canvas.current_entry().uuid))
+        menu["编辑参数"].trigger()
+        self.assertEqual(["second"], edited)
+        self.canvas.wrap_selection_requested.connect(lambda: self.canvas.wrap_selected_in_loop(3))
+        menu["创建循环"].trigger()
+        before, updated = self.canvas.get_entries()
+        first, loop = updated.branches[0].items
+        self.assertEqual(_item("before"), before)
+        self.assertEqual(_item("left"), first)
+        self.assertEqual([_item("second")], loop.items)
+        self.assertEqual(3, loop.repeat_count)
+        menu = self._branch_menu(0, 1)
+        self.assertNotIn("创建循环", menu)
+        menu["修改循环次数"].trigger()
+        self.assertEqual(loop.uuid, edited[-1])
+        self.assertTrue(self.canvas.update_current_loop_count(5))
+        self.assertEqual(5, self.canvas.current_loop_block().repeat_count)
+        self._branch_menu(0, 1)["解除循环（保留内部节点）"].trigger()
+        self.assertEqual([before, block], self.canvas.get_entries())
+        self._branch_menu(0, 1)["删除所选"].trigger()
+        self.assertEqual([before, _parallel()], self.canvas.get_entries())
+        self.assertEqual("left", self.canvas.current_entry().uuid)
+        self.assertFalse(self.canvas.delete_selected())
+
+    def test_library_insert_after_header_or_without_selection_stays_in_current_scope(self) -> None:
+        block = _parallel()
+        self.canvas.render_entries([block, _item("tail")])
+        self.canvas.set_current_entry_row(0)
+        self.assertTrue(self.canvas.insert_after_selection(_item("after")))
+        self.assertEqual([block, _item("after"), _item("tail")], self.canvas.get_entries())
+        self.assertTrue(self.canvas.enter_parallel_branch("parallel", "right-branch"))
+        self.assertEqual([], self.canvas.selected_entry_rows())
+        self.assertTrue(self.canvas.insert_after_selection(_item("new")))
+        self.assertEqual([_item("right"), _item("new")], self.canvas.current_scope_entries())
+        self.canvas.leave_scope()
+        block.branches[1].items.append(_item("new"))
+        self.assertEqual([block, _item("after"), _item("tail")], self.canvas.get_entries())
+
+    def test_loop_child_menu_moves_siblings_and_opens_the_actual_subworkflow(self) -> None:
+        task = SubworkflowBlock("task", "回位", [_item("nested")])
+        loop = LoopBlock("loop", [_item("first"), task], 2)
+        self.canvas.resize(760, 900)
+        self.canvas.show()
+        self.addCleanup(self.canvas.close)
+        self.canvas.render_entries([_item("before"), loop])
+        QApplication.processEvents()
+
+        def menu_at(row: int) -> dict[str, QAction]:
+            node = self.canvas._node_items["loop"]
+            y = LOOP_HEADER_HEIGHT + LOOP_SECTION_GAP + LOOP_CHILD_HEIGHT / 2
+            y += row * (LOOP_CHILD_HEIGHT + LOOP_CHILD_GAP)
+            pos = self.canvas.view.mapFromScene(node.mapToScene(QPointF(node.node_width / 2, y)))
+            return {a.text(): a for a in self._right_click_menu(pos).actions()}
+
+        menu = menu_at(1)
+        self.assertNotIn("解除循环（保留内部节点）", menu)
+        self.assertFalse(self.canvas.unwrap_selected_loop())
+        self.assertFalse(menu["下移"].isEnabled())
+        menu["上移"].trigger()
+        before, updated = self.canvas.get_entries()
+        self.assertEqual(_item("before"), before)
+        self.assertEqual([task, _item("first")], updated.items)
+        menu_at(0)["进入子流程"].trigger()
+        self.assertEqual(task.items, self.canvas.current_scope_entries())
+        self.canvas.root_scope_button.click()
+        self.assertEqual(("loop",), self.canvas.selected_entry_ids())
+        menu_at(0)["下移"].trigger()
+        self.assertEqual([before, loop], self.canvas.get_entries())
+
+    def test_parallel_header_still_moves_the_block_but_marker_has_no_node_menu(self) -> None:
+        block = _parallel()
+        other = _item("other")
+        self.canvas.resize(760, 900)
+        self.canvas.show()
+        self.addCleanup(self.canvas.close)
+        self.canvas.render_entries([other, block])
+        QApplication.processEvents()
+        self._branch_menu(0, 0)
+        node = self.canvas._node_items[block.uuid]
+        marker = QPointF(PARALLEL_BRANCH_PADDING + PARALLEL_BRANCH_WIDTH / 2, node._parallel_marker_y(0))
+        with patch("src.gui.views.workflow_canvas.widget.QMenu.exec") as show:
+            self.canvas._show_context_menu(self.canvas.view.mapFromScene(node.mapToScene(marker)))
+            show.assert_not_called()
+        header = QPointF(node.node_width / 2, PARALLEL_HEADER_HEIGHT / 2)
+        menu = self._right_click_menu(self.canvas.view.mapFromScene(node.mapToScene(header)))
+        actions = {a.text(): a for a in menu.actions()}
+        self.assertEqual(block, self.canvas.current_entry())
+        self.assertTrue(actions["从此节点执行"].isEnabled())
+        self.assertIn("解除并行（转为串行）", actions)
+        self.assertIn("折叠", actions)
+        self.assertIn("新增并行分支", actions)
+        self.assertNotIn("重命名分支", actions)
+        actions["上移"].trigger()
+        self.assertEqual([block, other], self.canvas.get_entries())
+
+    def test_right_click_preserves_shift_selection_for_parallel_creation(self) -> None:
+        self.canvas.resize(640, 700)
+        self.canvas.show()
+        self.addCleanup(self.canvas.close)
+        for entries in (
+            (_item("first"), _item("second")),
+            (
+                SubworkflowBlock("first", "左臂", [_item("left")]),
+                SubworkflowBlock("second", "右臂", [_item("right")]),
+            ),
+        ):
+            with self.subTest(kind=type(entries[0]).__name__):
+                self.canvas.render_entries(entries)
+                QApplication.processEvents()
+                view = self.canvas.view
+                first, second = [
+                    view.mapFromScene(self.canvas._node_items[entry.uuid].sceneBoundingRect().center())
+                    for entry in entries
+                ]
+                QTest.mouseClick(view.viewport(), Qt.MouseButton.LeftButton, pos=first)
+                QTest.mouseClick(
+                    view.viewport(), Qt.MouseButton.LeftButton, Qt.KeyboardModifier.ShiftModifier, second,
+                )
+                self.assertEqual([0, 1], self.canvas.selected_entry_rows())
+                menu = self._right_click_menu(second)
+                self.assertEqual([0, 1], self.canvas.selected_entry_rows())
+                next(action for action in menu.actions() if action.text() == "创建并行").trigger()
+                (block,) = self.canvas.get_entries()
+                self.assertIsInstance(block, ParallelBlock)
+                self.assertEqual(["first", "second"], [branch.items[0].uuid for branch in block.branches])
+
+    def test_right_click_outside_selection_targets_only_the_clicked_node(self) -> None:
+        self.canvas.resize(640, 700)
+        self.canvas.render_entries((_item("first"), _item("second"), _item("third")))
+        self.canvas.show()
+        self.addCleanup(self.canvas.close)
+        QApplication.processEvents()
+        self.canvas.set_selected_entry_rows((0, 1))
+        node = self.canvas._node_items["third"]
+        menu = self._right_click_menu(self.canvas.view.mapFromScene(node.sceneBoundingRect().center()))
+        self.assertEqual([2], self.canvas.selected_entry_rows())
+        self.assertNotIn("创建并行", [action.text() for action in menu.actions()])
+
     def test_context_menu_adapts_to_single_and_multiple_selection(self) -> None:
         self.canvas.render_entries((_item("first"), _item("second")))
         self.canvas.set_selected_entry_rows((0,))
@@ -1947,6 +2708,7 @@ class WorkflowCanvasTests(unittest.TestCase):
         multiple_labels = [action.text() for action in multiple_menu.actions()]
         self.assertNotIn("编辑参数", multiple_labels)
         self.assertIn("创建循环", multiple_labels)
+        self.assertIn("创建并行", multiple_labels)
         self.assertIn("删除所选", multiple_labels)
         next(action for action in multiple_menu.actions() if action.text() == "删除所选").trigger()
         self.assertEqual(0, self.canvas.entry_count())

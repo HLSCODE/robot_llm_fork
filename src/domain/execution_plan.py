@@ -31,6 +31,17 @@ class ExecutionSequence:
     sequence_id: str
     children: tuple[ExecutionNode, ...]
 
+    @classmethod
+    def from_entries(cls, entries: Sequence[SequenceEntry]) -> ExecutionSequence:
+        """Build the structural tree without expanding loops in an editor draft."""
+        return cls(
+            sequence_id="root",
+            children=tuple(
+                _node_from_entry(entry, path=f"root/{index}")
+                for index, entry in enumerate(entries)
+            ),
+        )
+
 
 @dataclass(frozen=True, slots=True)
 class ExecutionLoop:
@@ -44,6 +55,7 @@ class ExecutionLoop:
 class ExecutionBranch:
     branch_id: str
     body: ExecutionSequence
+    name: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -89,15 +101,7 @@ class ExecutionPlan:
 
     @classmethod
     def from_entries(cls, entries: Sequence[SequenceEntry]) -> ExecutionPlan:
-        return cls(
-            ExecutionSequence(
-                sequence_id="root",
-                children=tuple(
-                    _node_from_entry(entry, path=f"root/{index}")
-                    for index, entry in enumerate(entries)
-                ),
-            )
-        )
+        return cls(ExecutionSequence.from_entries(entries))
 
 
 @dataclass(frozen=True, slots=True)
@@ -110,6 +114,9 @@ class ExecutionStepIdentity:
     loop_iteration: int = 0
     parallel_id: str = ""
     branch_id: str = ""
+    # Runtime scope includes outer loops and nested forks. Branch IDs alone
+    # can repeat on the next iteration of the same parallel block.
+    branch_path: str = ""
 
     def to_event_data(self) -> dict[str, object]:
         return {
@@ -137,6 +144,7 @@ def iter_execution_steps(
         loop_iteration: int = 0,
         parallel_id: str = "",
         branch_id: str = "",
+        branch_path: str = "",
     ) -> Iterator[tuple[ExecutionStepIdentity, SequenceItem]]:
         nonlocal index
         for child_index, node in enumerate(sequence.children):
@@ -151,6 +159,7 @@ def iter_execution_steps(
                     loop_iteration=loop_iteration,
                     parallel_id=parallel_id,
                     branch_id=branch_id,
+                    branch_path=branch_path,
                 )
                 index += 1
                 yield identity, node.item
@@ -164,6 +173,7 @@ def iter_execution_steps(
                         loop_iteration=iteration,
                         parallel_id=parallel_id,
                         branch_id=branch_id,
+                        branch_path=branch_path,
                     )
                 continue
             if isinstance(node, ExecutionSubworkflow):
@@ -174,6 +184,7 @@ def iter_execution_steps(
                     loop_iteration=loop_iteration,
                     parallel_id=parallel_id,
                     branch_id=branch_id,
+                    branch_path=branch_path,
                 )
                 continue
             for branch in node.branches:
@@ -184,6 +195,7 @@ def iter_execution_steps(
                     loop_iteration=loop_iteration,
                     parallel_id=node.parallel_id,
                     branch_id=branch.branch_id,
+                    branch_path=f"{node_path}/branch/{branch.branch_id}",
                 )
 
     yield from visit(plan.root, path="root")
@@ -212,6 +224,7 @@ def _node_from_entry(entry: SequenceEntry, *, path: str) -> ExecutionNode:
             branches=tuple(
                 ExecutionBranch(
                     branch_id=branch.branch_id,
+                    name=branch.name,
                     body=ExecutionSequence(
                         sequence_id=f"{entry.uuid}.{branch.branch_id}",
                         children=tuple(

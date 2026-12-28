@@ -239,13 +239,14 @@ CLI 仅对支持的启动选项进行覆盖，不是任意 Settings 字段的通
 | `workflow.py` | `WorkflowDocument` 与 Sequence、Action、Loop、Parallel、Subworkflow 等树结构 |
 | `commands.py` | 面向编辑和执行的领域命令 |
 | `execution_plan.py`、`execution_context.py` | 编译后的执行计划和一次运行的上下文 |
+| `parallel_resources.py` | 收集整份计划的臂、工位和设备资源，复用于并行分支冲突校验和多任务准入 |
 | `arm_names.py` | 左/右机械臂等稳定名称规范 |
 
 ### 5.5 统一执行运行时：`execution/`
 
 | 文件/目录 | 功能 |
 |---|---|
-| `manager.py` | 单一执行状态机，管理启动、暂停、恢复、取消、事件和运行 ID |
+| `manager.py` | 统一的任务准入和资源租约，每个运行 ID 独立管理状态、线程、控制和结果 |
 | `engine.py` | 按 `ExecutionPlan` 调度步骤、循环、并行与终止语义 |
 | `handler_registry.py`、`handler_api.py` | 将 `ActionType` 映射为 Handler，并统一设备错误规范化 |
 | `handlers/` | `motion.py`、`manipulation.py`、`tooling.py`、`trajectory.py`、`vision.py`、`core.py` 等具体动作处理器 |
@@ -261,6 +262,11 @@ WorkflowDocument → WorkflowCompiler → ExecutionPlan → ExecutionManager
 
 Handler 不直接导入厂商 SDK；设备失败会统一转换为带 `device_id`、操作名称、错误类别和
 `run_id` 的诊断异常。
+
+通过 TCP 或 WebSocket 调用已保存任务时，可设置 `[server].max_concurrent_tasks` 允许多个独立运行。
+它们共用设备仲裁器，但不共用进度、视觉上下文、取放状态或输出。按运行 ID 的控制只影响对应任务；
+软件快停、急停对全部任务生效。即使某个阻塞调用超过停止等待时间，也必须等其退出后才能重新准入。
+GUI 编排、AI 与临时序列仍独占执行。单个任务内部的并行分支不会占用额外的独立任务名额。
 
 ### 5.6 设备层：`devices/`
 

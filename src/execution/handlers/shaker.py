@@ -326,14 +326,27 @@ class ShakerHandler:
         self._plan_locked = False
         self.current: _TransferState | None = None
 
+    def branch(self) -> ShakerHandler:
+        """The run owns the inventory lease; each branch owns its own transaction state."""
+        child = ShakerHandler(
+            self._runtime, self._stations,
+            velocity_percent=self._velocity_percent, inventory=self._inventory,
+        )
+        child._plan_locked = self._plan_locked
+        return child
+
     def begin_run(self, plan: ExecutionPlan) -> None:
         # Check under the same lease that protects the entire transfer, including
         # any earlier pickup from another device. Do not lock unrelated workflows.
-        if self._inventory is not None and any(
-            item.definition.type is ActionType.SHAKER_TRANSFER
+        if self._inventory is None:
+            return
+        stations = frozenset(
+            str(item.definition.parameters.get("station_id", "")).strip()
             for _, item in iter_execution_steps(plan)
-        ):
-            self._lease.enter_context(self._inventory.inventory_lease())
+            if item.definition.type is ActionType.SHAKER_TRANSFER
+        )
+        if stations:
+            self._lease.enter_context(self._inventory.transfer_lease(stations))
             self._plan_locked = True
             check_shaker_plan(plan, self._inventory)
 

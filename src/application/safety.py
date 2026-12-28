@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from threading import RLock
 from typing import Protocol
@@ -61,6 +62,8 @@ class SafetyStopReport:
                 "before": self.execution_before.state.value,
                 "after": self.execution_after.state.value,
                 "run_id": self.execution_after.run_id,
+                "requested_run_ids": list(self.execution_before.active_run_ids),
+                "remaining_run_ids": list(self.execution_after.active_run_ids),
                 "error": self.execution_after.error,
                 "error_code": self.execution_after.error_code,
                 "error_operation": (self.execution_after.error_operation),
@@ -104,6 +107,7 @@ class SafetyService:
         trajectory_teaching: _TrajectoryTeachingPort,
         *,
         wait_timeout_seconds: float,
+        block_submissions: Callable[[], AbstractContextManager[None]] = nullcontext,
     ) -> None:
         if wait_timeout_seconds <= 0:
             raise ValueError("safety stop wait timeout must be positive")
@@ -112,6 +116,7 @@ class SafetyService:
         self._teleoperation = teleoperation
         self._trajectory_teaching = trajectory_teaching
         self._wait_timeout_seconds = wait_timeout_seconds
+        self._block_submissions = block_submissions
         self._control_sessions: list[tuple[str, Callable[[], None]]] = []
         self._lock = RLock()
 
@@ -145,7 +150,7 @@ class SafetyService:
         if timeout <= 0:
             raise ValueError("safety stop wait timeout must be positive")
 
-        with self._lock:
+        with self._lock, self._block_submissions():
             before = self._execution.snapshot()
             errors: list[str] = []
             self._request_execution_cancel(before, errors)

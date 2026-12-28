@@ -86,6 +86,7 @@ def _register_simulated_devices(runtime: DeviceRuntime, settings: ApplicationSet
                 DeviceCapability.QUICK_STOP,
                 DeviceCapability.EMERGENCY_STOP,
                 DeviceCapability.ARM_MOTION,
+                DeviceCapability.PARALLEL_ARM_MOTION,
                 DeviceCapability.ARM_STATE,
                 DeviceCapability.ARM_TELEMETRY,
                 DeviceCapability.ROBOT_TELEOPERATION,
@@ -152,6 +153,7 @@ def _register_real_devices(
     settings: ApplicationSettings,
 ) -> None:
     robot_provider = resolve_robot_provider(settings.robot)
+    robot_config = settings.robot_configuration()
     camera_provider = resolve_camera_provider(settings.vision)
     display_settings = ExpressionDisplaySettings.from_mapping(
         settings.devices.expression_display_mapping(application_root())
@@ -160,8 +162,8 @@ def _register_real_devices(
     registrations = (
         _registration(
             ROBOT_SYSTEM,
-            set(robot_provider.capabilities),
-            lambda: robot_provider.create(settings.robot_configuration()),
+            robot_provider.capabilities_for(robot_config),
+            lambda: robot_provider.create(robot_config),
         ),
         _registration(
             BODY_AXIS,

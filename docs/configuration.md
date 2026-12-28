@@ -271,6 +271,7 @@ distortion_coefficients = [0.0, 0.0, 0.0, 0.0, 0.0]
 | 字段 | 默认 | 功能与使用建议 |
 |---|---:|---|
 | `security_enabled` | 未设置 | 设置后统一控制 WS/TCP 认证；否则沿用 `websocket_security_enabled`。`.env` 的 `SERVER_AUTH_TOKEN` 非空时优先于旧 `WEBSOCKET_AUTH_TOKEN`。 |
+| `max_concurrent_tasks` | `1` | 同一应用内 TCP 和 WebSocket 可同时执行的独立已保存任务总数，正整数。设为 `2` 可并发运行资源互不冲突的两个任务；冲突立即返回 `busy`，不排队。环境变量 `SERVER_MAX_CONCURRENT_TASKS`。与请求并发数、流程内并行分支数无关。 |
 | `tcp_enabled` | `false` | 独立启用 TCP；两个协议可同时启用或全部关闭。 |
 | `tcp_host` / `tcp_port` | `127.0.0.1` / `8766` | TCP 监听地址和端口；支持 `0.0.0.0` 无认证/无 TLS 监听，但会警告风险，应限制防火墙来源。认证由 `security_enabled` 控制，TLS 独立可选。 |
 | `tcp_max_message_size_bytes` | `65536` | 换行分隔 JSON 消息字节上限。 |
@@ -359,6 +360,7 @@ distortion_coefficients = [0.0, 0.0, 0.0, 0.0, 0.0]
 | `robot_providers.tianji.kind` / `.model` | `tianji` / `tianji-dual` | 天机适配器类型和型号，决定七轴能力与默认 Profile。 |
 | `controller_ip` | `192.168.1.190` | 天机控制系统地址。 |
 | `subscription_interval_seconds` | `0.01` 秒 | SDK 状态订阅周期；过小会增加通信与 CPU 压力。 |
+| `parallel_arm_motion` | `false` | 天机真机在同一工作流的不同分支中允许左右臂并发阻塞调用，要求 `[robot].move_block = 1`。仿真默认支持。详见[并行工作流与双臂执行](workflow-parallel.md)。 |
 | `movej_tolerance` | `0.01` rad | 七关节目标运动的每关节到位误差阈值；项目的关节增量运动也使用它。 |
 | `movej_p_tolerance` | `0.01` rad | 笛卡尔目标 `move_j` 经 SDK 转为关节目标后，使用的每关节到位误差阈值。 |
 | `movel_tolerance` | `0.02` | 直线运动的位姿误差各分量阈值；旋转分量单位 rad、平移分量单位 m，共用一个数值。 |

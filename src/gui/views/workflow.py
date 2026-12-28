@@ -9,6 +9,7 @@ from PySide6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QMenu,
+    QToolTip,
     QVBoxLayout,
     QWidget,
 )
@@ -17,7 +18,8 @@ from ...domain.models import ActionDefinition, ActionType
 from ...devices import StopMode
 from .action_tree import ACTION_LIBRARY_CATEGORIES, ActionCategoryTree
 from .control_panel import ControlPanel
-from .workflow_canvas import WorkflowCanvasWidget
+from .node_insertion import NodeInsertionMenu
+from .workflow_canvas import InsertionTarget, WorkflowCanvasWidget
 from ..icons import IconName, themed_icon
 from ..drag_preview import create_drag_card_preview, execute_library_drag
 from ..toolbars import PaneHeader
@@ -86,6 +88,27 @@ class TaskLibraryListWidget(QListWidget):
         execute_library_drag(drag, self, preview)
 
 
+class _ActionCategoryMenu(QMenu):
+    """Offer the same creation categories from either toolbar."""
+
+    category_selected = Signal(object)
+
+    def __init__(self, button: QWidget) -> None:
+        super().__init__(button)
+        for category, title in ACTION_LIBRARY_CATEGORIES:
+            command = QAction(title, self)
+            command.setData(category)
+            self.addAction(command)
+        self.triggered.connect(self._select_category)
+
+    def _select_category(self, command: QAction) -> None:
+        self.category_selected.emit(command.data())
+
+    def popup_below_button(self) -> None:
+        button = self.parentWidget()
+        self.popup(button.mapToGlobal(QPoint(0, button.height())))
+
+
 class ActionLibraryView(QWidget):
     create_requested = Signal()
     edit_requested = Signal()
@@ -122,21 +145,14 @@ class ActionLibraryView(QWidget):
         self.action_tree.itemSelectionChanged.connect(self._update_commands)
         self.action_tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.action_tree.customContextMenuRequested.connect(self._show_action_context_menu)
-        self.category_menu = QMenu(self)
-        for action_type, title in ACTION_LIBRARY_CATEGORIES:
-            command = QAction(title, self.category_menu)
-            self.category_menu.addAction(command)
-            command.triggered.connect(
-                lambda _checked=False, category=action_type: self._create_in_category(category)
-            )
+        self.category_menu = _ActionCategoryMenu(self.create_button)
+        self.category_menu.category_selected.connect(self._create_in_category)
         layout.addWidget(self.action_tree, stretch=1)
         self._update_commands()
 
     def _request_create(self) -> None:
         if self.current_category_type() is None:
-            self.category_menu.popup(
-                self.create_button.mapToGlobal(QPoint(0, self.create_button.height()))
-            )
+            self.category_menu.popup_below_button()
             return
         self.create_requested.emit()
 
@@ -268,6 +284,7 @@ class TaskLibraryView(QWidget):
 
 class WorkflowEditorView(QWidget):
     save_requested = Signal()
+    create_action_requested = Signal(object)
     clear_requested = Signal()
     start_requested = Signal()
     start_from_selected_requested = Signal()
@@ -279,12 +296,11 @@ class WorkflowEditorView(QWidget):
     edit_requested = Signal()
     repeat_requested = Signal()
     delete_requested = Signal()
-    insert_action_at_requested = Signal(int)
-    insert_action_in_loop_requested = Signal(str, int)
-    insert_action_in_parallel_requested = Signal(str, str, int)
+    insert_node_requested = Signal(object, object)
     add_parallel_branch_requested = Signal(str)
     insert_subworkflow_requested = Signal(str, int)
     insert_subworkflow_in_loop_requested = Signal(str, str, int)
+    insert_subworkflow_in_parallel_requested = Signal(str, str, str, int)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -299,15 +315,12 @@ class WorkflowEditorView(QWidget):
         layout.addWidget(self.sequence_list, stretch=1)
         self.sequence_list.edit_requested.connect(self.edit_requested)
         self.sequence_list.start_from_selected_requested.connect(self.start_from_selected_requested)
-        self.sequence_list.insert_action_requested.connect(
-            self.insert_action_at_requested.emit
-        )
-        self.sequence_list.insert_loop_action_requested.connect(
-            self.insert_action_in_loop_requested.emit
-        )
-        self.sequence_list.insert_parallel_action_requested.connect(
-            self.insert_action_in_parallel_requested.emit
-        )
+        self.insertion_menu = NodeInsertionMenu(self)
+        self.insertion_menu.kind_selected.connect(self.insert_node_requested)
+        self.sequence_list.insertion_invalidated.connect(self.insertion_menu.invalidate)
+        self.sequence_list.insert_action_requested.connect(self._insert_at_root)
+        self.sequence_list.insert_loop_action_requested.connect(self._insert_in_loop)
+        self.sequence_list.insert_parallel_action_requested.connect(self._insert_in_branch)
         self.sequence_list.add_parallel_branch_requested.connect(
             self.add_parallel_branch_requested.emit
         )
@@ -317,12 +330,44 @@ class WorkflowEditorView(QWidget):
         self.sequence_list.insert_subworkflow_in_loop_requested.connect(
             self.insert_subworkflow_in_loop_requested.emit
         )
+        self.sequence_list.insert_subworkflow_in_parallel_requested.connect(
+            self.insert_subworkflow_in_parallel_requested.emit
+        )
         self.sequence_list.wrap_selection_requested.connect(
             self.repeat_requested.emit
         )
 
+    def show_action_created(self) -> None:
+        button = self.control_panel.create_action_btn
+        if button.isVisible():
+            QToolTip.showText(
+                button.mapToGlobal(button.rect().bottomLeft()),
+                "已添加到基础动作库", button, button.rect(), 2000,
+            )
+
+    def _insert_at_root(self, index: int) -> None:
+        self._show_insertion_menu(InsertionTarget(index))
+
+    def _insert_in_loop(self, loop: str, index: int) -> None:
+        self._show_insertion_menu(InsertionTarget(index, loop))
+
+    def _insert_in_branch(self, block: str, branch: str, index: int) -> None:
+        self._show_insertion_menu(InsertionTarget(index, block, branch))
+
+    def _show_insertion_menu(self, target: InsertionTarget) -> None:
+        self.insertion_menu.show_at(target, self.sequence_list)
+
+    def _request_quick_stop(self) -> None:
+        self.safety_stop_requested.emit(StopMode.QUICK)
+
+    def _request_emergency_stop(self) -> None:
+        self.safety_stop_requested.emit(StopMode.EMERGENCY)
+
     def _connect_control_panel(self) -> None:
         controls = self.control_panel
+        self.create_action_menu = _ActionCategoryMenu(controls.create_action_btn)
+        controls.create_action_clicked.connect(self.create_action_menu.popup_below_button)
+        self.create_action_menu.category_selected.connect(self.create_action_requested)
         for source, target in (
             (controls.save_clicked, self.save_requested),
             (controls.clear_clicked, self.clear_requested),
@@ -336,26 +381,16 @@ class WorkflowEditorView(QWidget):
             (controls.delete_clicked, self.delete_requested),
         ):
             source.connect(target.emit)
-        controls.quick_stop_clicked.connect(lambda: self.safety_stop_requested.emit(StopMode.QUICK))
-        controls.emergency_stop_clicked.connect(
-            lambda: self.safety_stop_requested.emit(StopMode.EMERGENCY)
-        )
+        controls.quick_stop_clicked.connect(self._request_quick_stop)
+        controls.emergency_stop_clicked.connect(self._request_emergency_stop)
         controls.undo_clicked.connect(self.sequence_list.undo)
         controls.redo_clicked.connect(self.sequence_list.redo)
+        controls.parallel_clicked.connect(self.sequence_list.wrap_selected_in_parallel)
+        self.sequence_list.parallel_available_changed.connect(controls.parallel_btn.setEnabled)
         controls.fit_clicked.connect(self.sequence_list.fit_workflow)
         controls.reset_zoom_clicked.connect(self.sequence_list.reset_zoom)
-        self.sequence_list.can_undo_changed.connect(
-            lambda enabled: controls.set_undo_redo_enabled(
-                enabled,
-                controls.redo_btn.isEnabled(),
-            )
-        )
-        self.sequence_list.can_redo_changed.connect(
-            lambda enabled: controls.set_undo_redo_enabled(
-                controls.undo_btn.isEnabled(),
-                enabled,
-            )
-        )
+        self.sequence_list.can_undo_changed.connect(controls.undo_btn.setEnabled)
+        self.sequence_list.can_redo_changed.connect(controls.redo_btn.setEnabled)
 
     def render_execution_controls(self, text: str, can_toggle: bool, can_cancel: bool) -> None:
         self.control_panel.render_execution_state(text, can_toggle, can_cancel)

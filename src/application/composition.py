@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
 from dataclasses import replace
@@ -24,6 +24,8 @@ from ..domain.models import (
     sequence_entry_from_dict,
 )
 from ..domain.workflow import WorkflowDocument
+from ..domain.parallel_resources import ParallelConflict, ParallelResourceValidator
+from .workflow_validation import empty_container_issues
 
 
 logger = logging.getLogger(__name__)
@@ -107,8 +109,12 @@ Unsubscribe = Callable[[], None]
 class CompositionService:
     """Own actions, tasks, and the shared in-memory composition sequence."""
 
-    def __init__(self, repository: CompositionRepository) -> None:
+    def __init__(
+        self, repository: CompositionRepository, *,
+        rack_arms_reader: Callable[[], Mapping[str, str]] | None = None,
+    ) -> None:
         self._repository = repository
+        self._rack_arms_reader = rack_arms_reader
         self._robot_profile_id = repository.robot_profile_id
         self._lock = RLock()
         self._actions = [
@@ -134,6 +140,17 @@ class CompositionService:
     def scope_workflow(self, document: WorkflowDocument) -> WorkflowDocument:
         """Bind unscoped editor nodes to this repository's Robot Profile."""
         return _profiled_workflow(document, self._robot_profile_id)
+
+    def parallel_conflicts(self, entries: Sequence[SequenceEntry]) -> tuple[ParallelConflict, ...]:
+        return ParallelResourceValidator(rack_arms_reader=self._rack_arms_reader).check_entries(entries)
+
+    def _check_saved_containers(self, document: WorkflowDocument) -> None:
+        empty = next(empty_container_issues(document.root), None)
+        if empty is not None:
+            raise ValueError(empty.message)
+        conflicts = self.parallel_conflicts(document.to_entries())
+        if conflicts:
+            raise ValueError(conflicts[0].message)
 
     @property
     def revision(self) -> int:
@@ -532,6 +549,7 @@ class CompositionService:
                 raise CompositionRevisionConflict("任务已被其他入口修改，请重新打开属性")
             updated = replace(current, name=normalized, allow_remote=allow_remote,
                               revision=current.revision + 1)
+            self._check_saved_containers(updated)
             stored_name = self._repository.update_workflow_properties(task_name, normalized, updated)
             event = self._next_event_unlocked(CompositionChangeType.TASKS, origin)
         self._notify(event)
@@ -573,6 +591,7 @@ class CompositionService:
                 profiled,
                 revision=current_revision + 1,
             )
+            self._check_saved_containers(stored)
             stored_name = self._repository.save_workflow(
                 workflow_name,
                 stored,
@@ -742,6 +761,7 @@ class CompositionService:
             robot_profile_id=self._robot_profile_id,
             allow_remote=current.allow_remote if current is not None else False,
         )
+        self._check_saved_containers(document)
         return self._repository.save_workflow(task_name, document)
 
     def _next_event_unlocked(

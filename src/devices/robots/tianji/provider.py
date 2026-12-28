@@ -137,6 +137,9 @@ TIANJI_PROVIDER = RobotProviderDefinition(
         }
     ),
     create=_create_tianji_robot,
+    parallel_arms_enabled=lambda config: (
+        config.tianji.parallel_arm_motion and config.common.move_block == 1
+    ),
 )
 
 

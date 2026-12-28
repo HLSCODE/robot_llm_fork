@@ -423,7 +423,7 @@ ws.onerror = (err) => {
 | 级别 | action |
 |---|---|
 | 公开只读 | `status`、动作/序列/任务查询、`ai_status`、`list_skills`、`camera_status`、`minicpm_status`、`control_status` |
-| 仅需认证 | `server_metrics`、相机帧订阅、LLM 聊天会话 |
+| 仅需认证 | `server_metrics`、`run_status`（同一身份）、相机帧订阅、LLM 聊天会话 |
 | 认证并持有控制权 | 其余执行、设备、编排、AI 规划、遥操作和数据采集 action |
 
 权限表描述的是路由所需的逻辑访问级别。安全策略关闭时连接会自动满足“已认证”
@@ -589,11 +589,12 @@ ws.onmessage = (event) => {
 |---|---|
 | `execute` | 执行动作序列 |
 | `execute_task` | 直接执行已保存任务 |
-| `stop` | 停止当前执行 |
+| `run_status` | 按 `run_id` 查询已保存任务的运行回执 |
+| `stop` | 请求取消单个任务，多个活动任务时必须指定 `run_id` |
 | `quick_stop` | 向支持的设备发送软件快停 |
 | `emergency_stop` | 向支持的设备发送软件急停 |
-| `pause` | 暂停当前执行 |
-| `resume` | 恢复当前执行 |
+| `pause` | 暂停单个任务，多个活动任务时必须指定 `run_id` |
+| `resume` | 恢复单个任务，多个活动任务时必须指定 `run_id` |
 
 ### 4.2 动作库管理
 
@@ -926,7 +927,7 @@ ws.onmessage = (event) => {
 | `devices.<device_id>.error` | `string` | 最近一次初始化或关闭错误；无错误时为空字符串 |
 | `devices.<device_id>.error_category` | `string` | 稳定设备错误分类；无错误时为空字符串 |
 | `devices.<device_id>.raw_error_code` | `string` | 可用的供应商或传输原始码；无原始码时为空字符串 |
-| `executor.run_id` | `string \| null` | 当前或最近一次执行的唯一 ID |
+| `executor.run_id` | `string \| null` | 当前或最近一次执行的唯一 ID。多任务运行时为 `null`，此时 `running` 仍为 `true`，各任务详情用 `run_status` 查询 |
 | `executor.state` | `string` | 统一执行状态 |
 | `executor.running` | `boolean` | 是否正在执行 |
 | `executor.paused` | `boolean` | 是否处于暂停状态 |
@@ -1305,8 +1306,21 @@ WebSocket 返回；服务端内部日志仍记录诊断上下文。
 
 说明：
 
-- 该接口会先加载任务，再立刻执行
-- 后续事件与 `execute` 基本一致
+- 只可启动当前 Profile 允许远程调用的已保存任务。使用不同的 `request_id` 发起独立执行，重试则保留原 ID 和任务名。
+- 默认只允许一个任务。设置 `[server].max_concurrent_tasks = 2` 后，可在同一控制连接上分别提交两个资源互不冲突的任务。与 TCP 共用总上限，冲突或超限返回 `busy`，不排队；临时序列 `execute` 仍独占。
+- 按 `accepted` 返回的 `run_id` 区分交错的执行事件和最终 `execution_finished`，不依赖完成顺序。具体示例见[独立任务并发](remote-task-service.md#独立任务并发)。
+
+#### 查询运行回执 `run_status`
+
+```json
+{"api_version":"2.0","action":"run_status","request_id":"query-001","run_id":"abc123"}
+```
+
+同一操作身份可查询，无需控制权。响应中 `event="run_status"`、`request_id` 是本次查询 ID，
+`execution_request_id` 是启动请求 ID，`status` 表示该次执行的状态，终态可读取 `result.outputs` 和 `result.outputs_complete`。
+指定任务控制使用 `{"action":"pause","run_id":"abc123"}`、`resume` 或 `stop`，
+需持有控制权。多个活动任务下省略 ID 将返回 `invalid_execution_state`。
+控制响应中的 `pause_requested`、`resume_requested`、`cancel_requested` 是请求回执，不表示设备已停稳。
 
 ### 7.3 停止执行 `stop`
 
@@ -1331,7 +1345,7 @@ WebSocket 返回；服务端内部日志仍记录诊断上下文。
 
 ### 7.4 软件快停与设备急停
 
-两个接口都会先请求取消当前统一执行，再绕过普通资源租约，向所有“已就绪且声明相应能力”的运动设备发送停止命令，并释放遥操作和轨迹教学会话：
+两个接口都会先请求取消全部活动任务，再绕过普通资源租约，向所有“已就绪且声明相应能力”的运动设备发送停止命令，并释放遥操作和轨迹教学会话：
 
 ```json
 {"action": "quick_stop"}
@@ -1383,8 +1397,8 @@ WebSocket 返回；服务端内部日志仍记录诊断上下文。
 | `failed` | 设备声明了能力，但契约校验或停止调用失败 |
 
 只要仍有 active execution、会话错误、已就绪设备不支持或停止失败，
-`complete` 就是 `false`。当前只有 RealMan 双臂机械臂实现了这两个软件停止能力，
-且真实硬件验收尚未完成。等待统一执行退出的上限由
+`complete` 就是 `false`。具体设备的停止支持以当前 Provider 声明的能力和报告为准。
+用 `report.execution.requested_run_ids`、`report.execution.remaining_run_ids` 核对本次请求停止和仍未退出的任务。等待统一执行退出的上限由
 `SAFETY_STOP_WAIT_TIMEOUT_SECONDS` 配置，默认 2 秒；该值不是设备 SDK 调用超时。
 
 > `emergency_stop` 是软件命令入口，不能替代安全等级合规的独立物理急停按钮、
@@ -1405,7 +1419,8 @@ WebSocket 返回；服务端内部日志仍记录诊断上下文。
 ```json
 {
   "event": "paused",
-  "message": "执行已暂停"
+  "run_id": "abc123",
+  "message": "已发送暂停请求"
 }
 ```
 
@@ -1424,7 +1439,8 @@ WebSocket 返回；服务端内部日志仍记录诊断上下文。
 ```json
 {
   "event": "resumed",
-  "message": "执行已恢复"
+  "run_id": "abc123",
+  "message": "已发送恢复请求"
 }
 ```
 

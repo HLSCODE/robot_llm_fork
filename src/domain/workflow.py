@@ -165,14 +165,21 @@ class WorkflowLoopNode:
 class WorkflowParallelBranch:
     branch_id: str
     body: WorkflowSequence
+    name: str = ""
 
     def __post_init__(self) -> None:
         _require_text(self.branch_id, "parallel branch_id")
+        if not isinstance(self.name, str):
+            raise WorkflowDocumentError("parallel branch name must be text")
         if not isinstance(self.body, WorkflowSequence):
             raise TypeError("parallel branch body must be a workflow sequence")
 
     def to_dict(self) -> dict[str, Any]:
-        return {"branch_id": self.branch_id, "body": self.body.to_dict()}
+        return {
+            "branch_id": self.branch_id,
+            **({"name": self.name} if self.name else {}),
+            "body": self.body.to_dict(),
+        }
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> WorkflowParallelBranch:
@@ -183,6 +190,7 @@ class WorkflowParallelBranch:
             return cls(
                 branch_id=data["branch_id"],
                 body=WorkflowSequence.from_dict(raw_body),
+                name=data.get("name", ""),
             )
         except KeyError as exc:
             raise WorkflowDocumentError(
@@ -473,6 +481,7 @@ class WorkflowDocument:
                             WorkflowParallelBranch(
                                 branch.branch_id,
                                 _sequence_from_entries(branch.items),
+                                branch.name,
                             )
                             for branch in entry.branches
                         ),
@@ -530,6 +539,7 @@ class WorkflowDocument:
                             ParallelBranch(
                                 branch.branch_id,
                                 list(_entries_from_sequence(branch.body)),
+                                branch.name,
                             )
                             for branch in node.branches
                         ],
@@ -569,6 +579,7 @@ def clone_sequence_entry(entry: SequenceEntry) -> SequenceEntry:
                 ParallelBranch(
                     branch.branch_id,
                     [clone_sequence_entry(item) for item in branch.items],
+                    branch.name,
                 )
                 for branch in entry.branches
             ],
@@ -642,6 +653,7 @@ def _clone_entry_with_new_ids(
                         _clone_entry_with_new_ids(item, create_id)
                         for item in branch.items
                     ],
+                    branch.name,
                 )
                 for branch in entry.branches
             ],

@@ -33,6 +33,31 @@ class RackTeachingUpdate:
     catalog: bytes
 
 
+def _read_catalog(directory: Path) -> dict:
+    with (directory / "stations.toml").open("rb") as stream:
+        return tomllib.load(stream)
+
+
+def _read_station_metadata(directory: Path) -> dict[str, dict]:
+    """Read configured bindings without loading taught actions or inventory."""
+    try:
+        stations = _read_catalog(directory).get("stations", {})
+    except FileNotFoundError:
+        return {}
+    except OSError as exc:
+        raise ValueError(f"无法读取试管架工位配置：{exc}") from exc
+    if not isinstance(stations, dict):
+        raise ValueError("stations must be a TOML table")
+    for key, station in stations.items():
+        if not isinstance(station, dict) or station.get("arm") not in ("left", "right"):
+            raise ValueError(f"stations.{key}.arm must be left or right")
+    return stations
+
+
+def read_station_arms(directory: Path) -> dict[str, str]:
+    return {key: station["arm"] for key, station in _read_station_metadata(directory).items()}
+
+
 class TubeRacks(StationInventory[FourCornerRackGeometry]):
     """Profile-local rack catalog and inventory for four-corner stations."""
 
@@ -52,8 +77,7 @@ class TubeRacks(StationInventory[FourCornerRackGeometry]):
         self._teaching_catalog = b""
 
     def _catalog(self) -> dict:
-        with (self.directory / "stations.toml").open("rb") as stream:
-            return tomllib.load(stream)
+        return _read_catalog(self.directory)
 
     def teaching_station(self, action_name: str) -> str | None:
         """Only an existing, unambiguous hardware KeepJA corner can be re-taught."""
@@ -148,21 +172,14 @@ class TubeRacks(StationInventory[FourCornerRackGeometry]):
             self._teaching_catalog = content
             return backup
 
+    def station_arms(self) -> dict[str, str]:
+        return read_station_arms(self.directory)
+
     def station_choices(self) -> list[tuple[str, str]]:
         """Read station display metadata without teaching points or inventory."""
-        try:
-            stations = self._catalog().get("stations", {})
-        except FileNotFoundError:
-            return []
-        if not isinstance(stations, dict):
-            raise ValueError("stations must be a TOML table")
         choices: list[tuple[str, str]] = []
-        for key, station in stations.items():
-            if not isinstance(station, dict):
-                raise ValueError(f"stations.{key} must be a TOML table")
-            arm = station.get("arm")
-            if arm not in ("left", "right"):
-                raise ValueError(f"stations.{key}.arm must be left or right")
+        for key, station in _read_station_metadata(self.directory).items():
+            arm = station["arm"]
             label = station.get("label", key)
             if not isinstance(label, str):
                 raise ValueError(f"stations.{key}.label must be text")

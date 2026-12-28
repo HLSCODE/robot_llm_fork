@@ -9,7 +9,7 @@ import threading
 from typing import Any
 from uuid import uuid4
 
-from ...application.saved_tasks import TaskRequestContext
+from ...application.saved_tasks import TaskRequestContext, TaskServiceError
 
 from ...domain.models import (
     ActionDefinition,
@@ -26,6 +26,7 @@ from ...execution import (
     ExecutionEvent,
     ExecutionEventType,
     ExecutionState,
+    ExecutionStateError,
 )
 from ..protocol import CURRENT_WEBSOCKET_REQUEST, WebSocketRequest
 from .base import WebSocketHandlerHost
@@ -112,12 +113,43 @@ class ExecutionWebSocketHandler:
             task_name=task_name,
         )
 
+    async def _handle_run_status(self, websocket: Any, data: WebSocketRequest) -> None:
+        await self._saved_run_request(websocket, data["run_id"], "status")
+
+    async def _saved_run_request(self, websocket: Any, run_id: str, operation: str) -> None:
+        context = CURRENT_WEBSOCKET_REQUEST.get()
+        principal = (
+            context.correlation.principal or context.correlation.client_id
+            if context is not None else "local-websocket"
+        )
+        tasks = self._server._services.saved_tasks
+        try:
+            if operation == "status":
+                result = await asyncio.to_thread(tasks.get_run, run_id, principal)
+                event = "run_status"
+            else:
+                result = await asyncio.to_thread(tasks.control_run, run_id, principal, operation)
+                event = {"cancel": "stopped", "pause": "paused", "resume": "resumed"}[operation]
+        except TaskServiceError as exc:
+            await websocket.send(self._server._json_msg(
+                {"event": "error", "code": exc.code, "message": str(exc)},
+            ))
+            return
+        await websocket.send(self._server._json_msg({"event": event, **result}))
+
     async def _handle_stop(self, websocket: Any, data: WebSocketRequest) -> None:
         """请求协作式停止任务；该接口不会触发设备硬件急停。"""
+        if "run_id" in data:
+            await self._saved_run_request(websocket, data["run_id"], "cancel")
+            return
         if self._server._services.execution.snapshot().active:
             if self._server._ai_execution_pending:
                 self._server._execution_had_failure = True  # 人工停止视为未成功完成
-            self._server._services.execution.cancel()
+            try:
+                self._server._services.execution.cancel_one()
+            except ExecutionStateError as exc:
+                await self._send_control_error(websocket, exc)
+                return
             await websocket.send(
                 self._server._json_msg(
                     {
@@ -166,35 +198,45 @@ class ExecutionWebSocketHandler:
             )
         )
 
+    async def _send_control_error(self, websocket: Any, error: ExecutionStateError) -> None:
+        await websocket.send(self._server._json_msg(
+            {"event": "error", "code": "invalid_execution_state", "message": str(error)},
+        ))
+
     async def _handle_pause(self, websocket: Any, data: WebSocketRequest) -> None:
-        """暂停执行"""
-        snapshot = self._server._services.execution.snapshot()
-        if snapshot.state is ExecutionState.RUNNING:
-            self._server._services.execution.pause()
-            await websocket.send(
-                self._server._json_msg({"event": "paused", "message": "执行已暂停"})
-            )
-        else:
-            await websocket.send(
-                self._server._json_msg(
-                    {"event": "error", "message": "无法暂停：未在执行或已暂停"}
-                )
-            )
+        await self._pause_or_resume(websocket, data, pause=True)
 
     async def _handle_resume(self, websocket: Any, data: WebSocketRequest) -> None:
-        """恢复执行"""
-        snapshot = self._server._services.execution.snapshot()
-        if snapshot.state is ExecutionState.PAUSED:
-            self._server._services.execution.resume()
-            await websocket.send(
-                self._server._json_msg({"event": "resumed", "message": "执行已恢复"})
-            )
-        else:
-            await websocket.send(
-                self._server._json_msg(
-                    {"event": "error", "message": "无法恢复：未处于暂停状态"}
-                )
-            )
+        await self._pause_or_resume(websocket, data, pause=False)
+
+    async def _pause_or_resume(
+        self, websocket: Any, data: WebSocketRequest, *, pause: bool,
+    ) -> None:
+        if "run_id" in data:
+            await self._saved_run_request(websocket, data["run_id"], "pause" if pause else "resume")
+            return
+        execution = self._server._services.execution
+        snapshot = execution.snapshot()
+        if len(snapshot.active_run_ids) > 1:
+            await self._send_control_error(websocket, ExecutionStateError("多个任务正在执行，请指定 run_id"))
+            return
+        expected = ExecutionState.RUNNING if pause else ExecutionState.PAUSED
+        if snapshot.state is not expected:
+            message = "无法暂停：未在执行或已暂停" if pause else "无法恢复：未处于暂停状态"
+            await websocket.send(self._server._json_msg({"event": "error", "message": message}))
+            return
+        try:
+            run_id = execution.pause() if pause else execution.resume()
+        except ExecutionStateError as exc:
+            await self._send_control_error(websocket, exc)
+            return
+        await websocket.send(self._server._json_msg(
+            {
+                "event": "paused" if pause else "resumed",
+                "message": "已发送暂停请求" if pause else "已发送恢复请求",
+                "run_id": run_id,
+            },
+        ))
 
     async def _submit_execution(
         self,

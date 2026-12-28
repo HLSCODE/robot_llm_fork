@@ -30,6 +30,9 @@ class ShortcutDefinition:
     default_sequence: str
 
 
+WORKFLOW_UP = ShortcutDefinition("view.workflow_up", "返回上一级流程", "Alt+Left")
+
+
 DEFAULT_SHORTCUTS: tuple[ShortcutDefinition, ...] = (
     ShortcutDefinition("file.save", "另存为流程", "Ctrl+S"),
     ShortcutDefinition("file.open", "加载任务", "Ctrl+O"),
@@ -40,6 +43,7 @@ DEFAULT_SHORTCUTS: tuple[ShortcutDefinition, ...] = (
     ShortcutDefinition("edit.delete", "删除节点", "Delete"),
     ShortcutDefinition("edit.clear", "清空工作流", "Ctrl+Shift+Delete"),
     ShortcutDefinition("view.sidebar", "切换资源侧栏", "Ctrl+B"),
+    WORKFLOW_UP,
     ShortcutDefinition("view.devices", "设备详情", "Ctrl+Alt+D"),
     ShortcutDefinition("view.poses", "机械臂位姿", "Ctrl+Alt+P"),
     ShortcutDefinition("view.controls", "基础控制", "Ctrl+Alt+C"),
