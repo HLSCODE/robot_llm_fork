@@ -5,11 +5,12 @@ from __future__ import annotations
 from typing import TypeGuard
 from shiboken6 import isValid
 
-from PySide6.QtCore import QEvent, QObject, QPoint, QRectF
+from PySide6.QtCore import QEvent, QObject, QPoint, QRectF, Qt
 from PySide6.QtGui import QPainterPath, QRegion
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
+    QMenu,
     QProxyStyle,
     QStyle,
     QStyleFactory,
@@ -31,6 +32,15 @@ COMBO_POPUP_COORDINATOR_OBJECT_NAME = "comboBoxPopupCoordinator"
 # QApplication for the lifetime of the process.
 _APPLICATION_STYLES: dict[int, ConsistentWidgetStyle] = {}
 _APPLICATION_POPUP_COORDINATORS: dict[int, ComboBoxPopupCoordinator] = {}
+
+
+class RoundedMenu(QMenu):
+    """Leave the area outside the theme's rounded border transparent."""
+
+    def __init__(self, parent: QWidget) -> None:
+        super().__init__(parent)
+        self.setWindowFlag(Qt.WindowType.FramelessWindowHint)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
 
 
 class ConsistentWidgetStyle(QProxyStyle):

@@ -23,6 +23,7 @@ from .workflow_canvas import InsertionTarget, WorkflowCanvasWidget
 from ..icons import IconName, themed_icon
 from ..drag_preview import create_drag_card_preview, execute_library_drag
 from ..toolbars import PaneHeader
+from ..widget_style import RoundedMenu
 
 
 class TaskLibraryListWidget(QListWidget):
@@ -88,7 +89,7 @@ class TaskLibraryListWidget(QListWidget):
         execute_library_drag(drag, self, preview)
 
 
-class _ActionCategoryMenu(QMenu):
+class _ActionCategoryMenu(RoundedMenu):
     """Offer the same creation categories from either toolbar."""
 
     category_selected = Signal(object)
@@ -210,7 +211,7 @@ class ActionLibraryView(QWidget):
         menu.exec(self.action_tree.viewport().mapToGlobal(position))
 
     def _create_action_context_menu(self, action: ActionDefinition) -> QMenu:
-        menu = QMenu(self)
+        menu = RoundedMenu(self)
         insert = menu.addAction(
             themed_icon(self, IconName.INSERT, size=16), "插入到画布",
         )

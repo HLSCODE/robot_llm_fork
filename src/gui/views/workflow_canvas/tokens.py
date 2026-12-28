@@ -55,10 +55,15 @@ TOUCH_TARGET_SIZE = 44
 TOOLBAR_SPACING = 8
 NODE_RADIUS = 10.0
 NODE_DRAG_THRESHOLD = 8.0
+MOVE_PREVIEW_DELAY_MS = 90
+MOVE_RETARGET_DELAY_MS = 32
+MOVE_REFLOW_MS = 170
+MOVE_HIGHLIGHT_MS = 320
 INSERT_TARGET_ACTIVATION_DISTANCE = 88.0
 INSERT_TARGET_HINT_WIDTH = 142.0
 INSERT_TARGET_PULSE_DURATION_MS = 840
-INSERT_HOVER_TRANSITION_MS = 140
+HOVER_TRANSITION_MS = 140
+INSERT_HOVER_TRANSITION_MS = HOVER_TRANSITION_MS
 EXECUTION_PULSE_DURATION_MS = 1100
 
 
@@ -71,6 +76,21 @@ class CanvasColors:
     border: QColor
     accent: QColor
     edge: QColor
+
+
+@dataclass(frozen=True, slots=True)
+class SubworkflowColors:
+    surface: QColor
+    border: QColor
+    accent: QColor
+
+
+def subworkflow_colors(palette: QPalette | None = None) -> SubworkflowColors:
+    """Cyan identifies a task snapshot; blue remains reserved for selection."""
+    active = QApplication.palette() if palette is None else palette
+    if active.color(QPalette.ColorRole.Window).lightnessF() < 0.5:
+        return SubworkflowColors(QColor("#102d3b"), QColor("#26778d"), QColor("#67d9ed"))
+    return SubworkflowColors(QColor("#ecfafd"), QColor("#4296ad"), QColor("#075e74"))
 
 
 class ControlFlowKind(str, Enum):

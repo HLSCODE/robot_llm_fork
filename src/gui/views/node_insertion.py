@@ -7,12 +7,13 @@ from uuid import uuid4
 
 from PySide6.QtCore import Signal
 from PySide6.QtGui import QAction
-from PySide6.QtWidgets import QDialog, QFormLayout, QLabel, QMenu, QSpinBox, QWidget
+from PySide6.QtWidgets import QDialog, QFormLayout, QLabel, QSpinBox, QWidget
 
 from ...application.workflow_validation import DEFAULT_MAX_PARALLEL_BRANCHES
 from ...domain.models import LoopBlock, ParallelBlock, ParallelBranch
 from ..app_dialogs import AppDialog, create_dialog_button_box
 from ..icons import IconName, themed_icon
+from ..widget_style import RoundedMenu
 from .workflow_canvas import InsertionTarget, WorkflowCanvasWidget
 
 
@@ -29,7 +30,7 @@ class InsertKind(Enum):
         self.icon = icon
 
 
-class NodeInsertionMenu(QMenu):
+class NodeInsertionMenu(RoundedMenu):
     """One lightweight popup for root, loop and branch insertion points."""
 
     kind_selected = Signal(object, object)

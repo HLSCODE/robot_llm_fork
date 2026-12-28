@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Set
+from collections.abc import Callable, Sequence, Set
 from dataclasses import dataclass
 
 from PySide6.QtCore import QPointF, QRectF
@@ -10,12 +10,14 @@ from PySide6.QtCore import QPointF, QRectF
 from ....domain.models import LoopBlock, ParallelBlock, SequenceEntry
 from .placements import InsertionTarget
 from .tokens import (
+    CANVAS_MARGIN,
     LOOP_CHILD_GAP,
     LOOP_FOOTER_HEIGHT,
     LOOP_FOOTER_WIDTH,
     LOOP_HEADER_HEIGHT,
     LOOP_NODE_WIDTH,
     LOOP_SECTION_GAP,
+    NODE_GAP,
     NODE_HEIGHT,
     NODE_WIDTH,
     PARALLEL_BODY_TOP,
@@ -129,6 +131,17 @@ class ParallelLayout(CardLayout):
 
 def _centered(x: float, y: float, width: float, height: float) -> QRectF:
     return QRectF(x - width / 2, y, width, height)
+
+
+def stack_rows(bounds: Sequence[QRectF]) -> list[QRectF]:
+    """Place start, root cards and end identically for the live and proposed flow."""
+    center = max(LOOP_NODE_WIDTH, max(rect.width() for rect in bounds)) / 2
+    top = CANVAS_MARGIN
+    rows = []
+    for rect in bounds:
+        rows.append(_centered(center, top, rect.width(), rect.height()))
+        top += rect.height() + NODE_GAP
+    return rows
 
 
 def _index_at(rows: tuple[QRectF, ...], y: float) -> int:

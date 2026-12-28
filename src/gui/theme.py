@@ -736,7 +736,7 @@ QToolButton#applicationMenuButton:hover,
 QToolButton#applicationMenuButton:checked {{
     background: {colors.selection}; color: {colors.text};
 }}
-QFrame#applicationMenuPanel {{
+RoundedMenu, QFrame#applicationMenuPanel {{
     background: {colors.surface}; color: {colors.text};
     border: 1px solid {colors.border}; border-radius: 9px;
 }}

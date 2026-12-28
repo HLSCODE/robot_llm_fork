@@ -22,7 +22,6 @@ from PySide6.QtWidgets import (
 
 from ....application import CompiledWorkflow
 from ....application.workflow_validation import DEFAULT_MAX_PARALLEL_BRANCHES
-from ...app_dialogs import ask_text
 from ....domain.models import (
     ActionDefinition,
     LoopBlock,
@@ -37,16 +36,17 @@ from ....domain.workflow import (
     CanvasPosition,
     WorkflowDocument,
 )
+from ...app_dialogs import ask_confirmation, ask_text
+from ...widget_style import RoundedMenu
 from .breadcrumbs import WorkflowBreadcrumb
 from .items import InsertionItem, StartEndItem, WorkflowNodeItem
+from .layout import stack_rows
 from .placements import InsertionTarget, SiblingSelection
 from .scopes import Scope, ScopePath, scope_chain, subworkflow_path
 from .tokens import (
     CANVAS_MARGIN,
     INSERT_TARGET_ACTIVATION_DISTANCE,
     INSERT_TARGET_SIZE,
-    NODE_GAP,
-    LOOP_NODE_WIDTH,
     TOOLBAR_SPACING,
     canvas_colors,
 )
@@ -161,6 +161,7 @@ class WorkflowCanvasWidget(QWidget):
         self.view.external_drag_finished.connect(self._clear_insertion_target)
         self.view.drag_cancel_requested.connect(self._cancel_active_node_drag)
         self.view.drag_scrolled.connect(self._on_drag_scrolled)
+        self.view.move_preview.delay.timeout.connect(self._show_move_preview)
         self.view.delete_requested.connect(self.delete_selected)
         self.view.undo_requested.connect(self.undo)
         self.view.redo_requested.connect(self.redo)
@@ -197,23 +198,21 @@ class WorkflowCanvasWidget(QWidget):
         self, checker: Callable[[Sequence[SequenceEntry]], tuple[ParallelConflict, ...]]
     ) -> None:
         self._check_parallel = checker
-        self._refresh_conflicts()
+        self._conflict_hints = self._conflicts_for(self._root_entries)
         self._rebuild_scene()
 
-    def _refresh_conflicts(self) -> None:
-        self._conflict_hints = {}
+    def _conflicts_for(self, entries: Sequence[SequenceEntry]) -> dict[str, str]:
+        hints: dict[str, str] = {}
         try:
-            conflicts = self._check_parallel(self._root_entries)
+            conflicts = self._check_parallel(entries)
         except ValueError as error:
             # Keep the document repairable even when a local rack catalog is invalid.
-            for entry in self._root_entries:
-                if not isinstance(entry, SequenceItem):
-                    self._conflict_hints[entry.uuid] = str(error)
-            return
+            return {e.uuid: str(error) for e in entries if not isinstance(e, SequenceItem)}
         for conflict in conflicts:
             for use in (conflict.first, conflict.second):
                 for uid in use.node_ids:
-                    self._conflict_hints.setdefault(uid, conflict.message)
+                    hints.setdefault(uid, conflict.message)
+        return hints
 
     def render_entries(
         self,
@@ -222,7 +221,7 @@ class WorkflowCanvasWidget(QWidget):
         clear_history: bool = True,
     ) -> None:
         self._root_entries = _clone_entries(entries)
-        self._refresh_conflicts()
+        self._conflict_hints = self._conflicts_for(self._root_entries)
         self._reset_scope()
         self._compiled = None
         self._skipped_node_ids.clear()
@@ -286,15 +285,17 @@ class WorkflowCanvasWidget(QWidget):
         self._insertion_revision += 1
         self.insertion_invalidated.emit()
 
+    def _insertion_center(self, target: InsertionTarget) -> QPointF:
+        if target.container_id is None:
+            return self._insertion_items[target.index].sceneBoundingRect().center()
+        owner = self._container_item(target.container_id)
+        if owner is None:
+            raise ValueError("Insertion container is not visible")
+        return owner.insertion_center(target)
+
     def insertion_anchor(self, target: InsertionTarget, menu_size: QSize) -> QPoint:
         """Anchor popups beside the marker, including after zooming or scrolling."""
-        if target.container_id is None:
-            center = self._insertion_items[target.index].sceneBoundingRect().center()
-        else:
-            owner = self._container_item(target.container_id)
-            if owner is None:
-                raise ValueError("Insertion container is not visible")
-            center = owner.insertion_center(target)
+        center = self._insertion_center(target)
         viewport = self.view.viewport()
         point = self.view.mapFromScene(center)
         offset = round(INSERT_TARGET_SIZE / 2 * self.view.transform().m11())
@@ -473,16 +474,21 @@ class WorkflowCanvasWidget(QWidget):
 
     def rename_current_parallel_branch(self) -> bool:
         target = self._current_parallel_child()
-        if target is None or not self._editing_enabled:
+        return target is not None and self._rename_parallel_branch(target[0], target[1])
+
+    def _rename_parallel_branch(self, uid: str, branch_id: str) -> bool:
+        if not self._editing_enabled:
             return False
-        uid, branch_id, _ = target
-        updated = list(_clone_entries(self._entries))
+        updated = self.current_scope_entries()
         parallel = _find_parallel(updated, uid)
         if parallel is None:
             return False
-        branch = next(item for item in parallel.branches if item.branch_id == branch_id)
+        branch = next((item for item in parallel.branches if item.branch_id == branch_id), None)
+        if branch is None:
+            return False
+        revision = self.insertion_revision
         name, accepted = ask_text(self, "重命名分支", "分支名称（留空恢复编号）：", text=branch.name)
-        if not accepted or name.strip() == branch.name:
+        if not accepted or revision != self.insertion_revision or name.strip() == branch.name:
             return False
         branch.name = name.strip()
         self._push(updated, "重命名并行分支", self.selected_entry_ids())
@@ -490,16 +496,18 @@ class WorkflowCanvasWidget(QWidget):
 
     def move_current_parallel_branch(self, offset: int) -> bool:
         target = self._current_parallel_child()
-        if target is None:
+        return target is not None and self._move_parallel_branch(target[0], target[1], offset)
+
+    def _move_parallel_branch(self, parallel_uuid: str, branch_id: str, offset: int) -> bool:
+        if not self._editing_enabled:
             return False
-        parallel_uuid, branch_id, _item_uuid = target
-        updated = list(_clone_entries(self._entries))
+        updated = self.current_scope_entries()
         parallel = _find_parallel(updated, parallel_uuid)
         if parallel is None:
             return False
-        source = next(
-            index for index, branch in enumerate(parallel.branches) if branch.branch_id == branch_id
-        )
+        source = _branch_index(parallel, branch_id)
+        if source is None:
+            return False
         destination = source + offset
         if not 0 <= destination < len(parallel.branches):
             return False
@@ -517,9 +525,9 @@ class WorkflowCanvasWidget(QWidget):
         parallel = _find_parallel(updated, parallel_uuid)
         if parallel is None:
             return False
-        source_index = next(
-            index for index, branch in enumerate(parallel.branches) if branch.branch_id == branch_id
-        )
+        source_index = _branch_index(parallel, branch_id)
+        if source_index is None:
+            return False
         destination_index = source_index + branch_offset
         if not 0 <= destination_index < len(parallel.branches):
             return False
@@ -545,16 +553,30 @@ class WorkflowCanvasWidget(QWidget):
         return self._remove_parallel_branch(parallel_uuid, branch_id)
 
     def _remove_parallel_branch(self, parallel_uuid: str, branch_id: str) -> bool:
-        updated = list(_clone_entries(self._entries))
-        parallel = _find_parallel(updated, parallel_uuid)
-        if parallel is None:
+        if not self._editing_enabled or self._drag_source is not None:
             return False
-        if len(parallel.branches) <= 2:
-            raise ValueError("并行节点至少需要保留两个分支")
-        parallel.branches = [
-            branch for branch in parallel.branches if branch.branch_id != branch_id
-        ]
-        self._push(updated, "删除并行分支", (parallel_uuid,))
+        updated = self.current_scope_entries()
+        selection = SiblingSelection.find(updated, (parallel_uuid,))
+        if selection is None:
+            return False
+        slot = selection.first
+        siblings = slot.resolve(updated)
+        if siblings is None:
+            return False
+        parallel = siblings[slot.index]
+        if not isinstance(parallel, ParallelBlock) or len(parallel.branches) < 2:
+            return False
+        index = _branch_index(parallel, branch_id)
+        if index is None:
+            return False
+        parallel.branches.pop(index)
+        selected_ids: tuple[str, ...] = (parallel_uuid,)
+        if len(parallel.branches) == 1:
+            # A one-lane parallel is invalid. Splice only the surviving lane in place.
+            remaining = parallel.branches[0].items
+            siblings[slot.index : slot.index + 1] = remaining
+            selected_ids = (remaining[0].uuid,) if remaining else ()
+        self._push(updated, "删除并行分支", selected_ids)
         return True
 
     def _selected_slot(self) -> InsertionTarget | None:
@@ -875,7 +897,7 @@ class WorkflowCanvasWidget(QWidget):
         publish: bool,
     ) -> None:
         self._root_entries = _clone_entries(entries)
-        self._refresh_conflicts()
+        self._conflict_hints = self._conflicts_for(self._root_entries)
         self._refresh_scope()
         self._compiled = None
         self._skipped_node_ids.clear()
@@ -911,11 +933,20 @@ class WorkflowCanvasWidget(QWidget):
         node.set_collapsed(collapse, node_id)
         self._layout_scene()
         # Keep the header under the pointer when the new scroll range allows it.
-        delta = self.view.mapFromScene(node.mapToScene(node.fold_toggle_rect(node_id).center())) - anchor
-        horizontal, vertical = self.view.horizontalScrollBar(), self.view.verticalScrollBar()
-        horizontal.setValue(horizontal.value() + delta.x())
-        vertical.setValue(vertical.value() + delta.y())
+        self.view.keep_anchor(node.mapToScene(node.fold_toggle_rect(node_id).center()), anchor)
         return True
+
+    def _make_node(self, entry: SequenceEntry, hints: dict[str, str]) -> WorkflowNodeItem:
+        return WorkflowNodeItem(
+            entry.uuid,
+            entry,
+            editing_enabled=self._editing_enabled,
+            collapsed=entry.uuid in self._collapsed_node_ids,
+            collapsed_children=self._collapsed_node_ids,
+            execution_skipped=entry.uuid in self._skipped_node_ids,
+            conflict_hints=hints if self._editing_enabled else None,
+            parallel_branch_states=self._parallel_branch_states,
+        )
 
     def _rebuild_scene(
         self,
@@ -940,16 +971,7 @@ class WorkflowCanvasWidget(QWidget):
         self.scene.addItem(end)
         self._endpoint_items = (start, end)
         for entry in self._entries:
-            node = WorkflowNodeItem(
-                entry.uuid,
-                _clone_canvas_entry(entry),
-                editing_enabled=self._editing_enabled,
-                collapsed=entry.uuid in self._collapsed_node_ids,
-                collapsed_children=self._collapsed_node_ids,
-                execution_skipped=entry.uuid in self._skipped_node_ids,
-                conflict_hints=self._conflict_hints if self._editing_enabled else None,
-                parallel_branch_states=self._parallel_branch_states,
-            )
+            node = self._make_node(_clone_canvas_entry(entry), self._conflict_hints)
             node.fold_requested.connect(self.toggle_container)
             node.focused.connect(self._on_node_focused)
             node.edit_requested.connect(self._on_node_edit_requested)
@@ -980,22 +1002,21 @@ class WorkflowCanvasWidget(QWidget):
 
     def _layout_scene(self) -> None:
         start, end = self._endpoint_items
-        nodes = tuple(self._node_items.values())
-        center_x = max((LOOP_NODE_WIDTH, *(node.node_width for node in nodes))) / 2.0
-        start.setPos(center_x - start.boundingRect().width() / 2, CANVAS_MARGIN)
-        previous_bottom = CANVAS_MARGIN + start.boundingRect().height()
-        for index, item in enumerate((*nodes, end)):
-            top = previous_bottom + NODE_GAP
-            midpoint = previous_bottom + NODE_GAP / 2
-            item.setPos(center_x - item.boundingRect().width() / 2, top)
+        items = (start, *self._node_items.values(), end)
+        rows = stack_rows([item.boundingRect() for item in items])
+        for item, row in zip(items, rows, strict=True):
+            item.setPos(row.topLeft())
+        for index, row in enumerate(rows[1:]):
+            center_x = row.center().x()
+            previous_bottom = rows[index].bottom()
+            midpoint = (previous_bottom + row.top()) / 2
             path = QPainterPath(QPointF(center_x, previous_bottom))
-            path.lineTo(center_x, top)
+            path.lineTo(center_x, row.top())
             self._edges[index].setPath(path)
             if self._editing_enabled:
                 self._insertion_items[index].setPos(
                     center_x - INSERT_TARGET_SIZE / 2, midpoint - INSERT_TARGET_SIZE / 2,
                 )
-            previous_bottom = top + item.boundingRect().height()
         bounds = self.scene.itemsBoundingRect().adjusted(
             -CANVAS_MARGIN,
             -CANVAS_MARGIN,
@@ -1025,6 +1046,13 @@ class WorkflowCanvasWidget(QWidget):
         if self._drag_source is None:
             self._on_external_action_drag_moved(position.x(), position.y())
         else:
+            # A long empty lane can map to the same slot for many scroll ticks.
+            # Wait until the view settles before projecting a new layout.
+            preview = self.view.move_preview
+            if preview.has_layout:
+                self._clear_insertion_target()
+            elif preview.delay.isActive():
+                preview.delay.start()
             self._node_items[self._drag_source[0]].update_drag_position(position)
 
     def _on_node_drag_position(
@@ -1039,53 +1067,129 @@ class WorkflowCanvasWidget(QWidget):
             return
         item_id = node.dragged_item_uuid
         self._drag_source = (node_id, item_id)
-        if not self.view.track_drag(QPointF(scene_x, scene_y)):
+        pointer = QPointF(scene_x, scene_y)
+        if node.drag_preview is not None:
+            visible = self.view.mapToScene(self.view.viewport().rect()).boundingRect()
+            node.drag_preview.follow(pointer, visible)
+        if not self.view.track_drag(pointer):
             self._clear_insertion_target()
             return
         target = self._drop_target_at(scene_x, scene_y)
         selected = self._drag_selection(item_id)
         if target is None or selected is None:
-            self._clear_insertion_target()
+            self._leave_move_target()
             return
         if target.container_id is not None:
             owner = self._container_item(target.container_id)
             path = owner.visible_path(target.container_id) if owner is not None else None
             if path is None or any(uid == target.container_id or uid in path for uid in selected.ids):
-                self._clear_insertion_target()
+                self._leave_move_target()
                 return
+        final_index = selected.drop_index(target)
+        if final_index is None:
+            self._leave_move_target()
+            return
         label = ""
         if target.container_id is None:
-            final_index = target.index
             if selected.first.container_id is None:
-                final_index -= sum(row < target.index for row in selected.rows)
                 label = f"移动到第 {final_index + 1} 位"
             else:
                 parent = "并行" if selected.first.branch_id is not None else "循环"
                 label = f"移出{parent}至第 {final_index + 1} 位"
-        self._set_drop_target(target, label)
+        if self._drop_target != target:
+            self._set_drop_target(target, label)
+            self.view.move_preview.retarget()
+
+    def _leave_move_target(self) -> None:
+        if self._drop_target is None:
+            return
+        # Crossing a narrow gutter should not reset all the lanes for one frame.
+        # Invalidate the drop immediately, even while retaining that frame.
+        if self.view.move_preview.has_layout:
+            self._stop_drop_marker(self._drop_target)
+            self._drop_target = None
+            self.view.move_preview.retarget()
+        else:
+            self._clear_insertion_target()
+
+    def _show_move_preview(self) -> None:
+        if self._drag_source is None or self._drop_target is None:
+            self.view.move_preview.clear()
+            return
+        proposal = self._proposed_move(self._drag_source[1], self._drop_target)
+        if proposal is None:
+            self._clear_insertion_target()
+            return
+        entries, selection = proposal
+        # Reordering siblings does not change resource ownership. Only check
+        # a new branch assignment once, not on every animation frame.
+        hints = self._conflict_hints
+        if not self._drop_target.same_sequence(selection.first):
+            root = (
+                _replace_scope(self._root_entries, self._scope_path, entries)
+                if self._scopes else entries
+            )
+            hints = self._conflicts_for(root)
+        # Only changed rows need a separate renderer. Never remove or move
+        # the actual mouse grabber while it is delivering drag events.
+        container = self._drop_target.container_id
+        receiver = self._container_item(container) if container is not None else None
+        changed = {self._drag_source[0], *selection.ids}
+        if receiver is not None:
+            changed.add(receiver.node_id)
+        rows = [
+            self._make_node(entry, hints) if entry.uuid in changed else self._node_items[entry.uuid]
+            for entry in entries
+        ]
+        start, end = self._endpoint_items
+        self.view.move_preview.show_move(
+            self._node_items, rows, (start, end), selection.ids,
+            self._insertion_center(self._drop_target),
+            self.view,
+        )
+        # The foreground has taken over. Do not keep a hidden marker animating
+        # indefinitely (it would invalidate the entire loop/parallel row).
+        self._stop_drop_marker(self._drop_target)
 
     def _on_node_drag_ended(self, node_id: str, committed: bool) -> None:
         self.view.stop_drag_scroll()
         source, target = self._drag_source, self._drop_target
+        destination = self.view.move_preview.destinations.get(source[1]) if source else None
+        anchor = self.view.mapFromScene(destination.header.center()) if destination else None
         self._drag_source = None
         self._clear_insertion_target()
         if not committed or source is None or source[0] != node_id or target is None:
             return
-        self._move_entry(source[1], target)
+        if self._move_entry(source[1], target) and anchor is not None:
+            # The preview may have revealed a short lane above the viewport.
+            # Only a committed edit may move the actual scrollbars.
+            for node in self._node_items.values():
+                if card := node.card_layouts.get(source[1]):
+                    self.view.keep_anchor(node.mapToScene(card.header.center()), anchor)
+                    break
 
     def _drag_selection(self, item_id: str) -> SiblingSelection | None:
         if self._selection is not None and item_id in self._selection.ids:
             return self._selection
         return SiblingSelection.find(self._entries, (item_id,))
 
-    def _move_entry(self, item_id: str, target: InsertionTarget, *, text: str = "拖动节点") -> bool:
+    def _proposed_move(
+        self, item_id: str, target: InsertionTarget,
+    ) -> tuple[list[SequenceEntry], SiblingSelection] | None:
         if not self._editing_enabled:
-            return False
+            return None
         selected = self._drag_selection(item_id)
-        updated = list(_clone_entries(self._entries))
+        updated = self.current_scope_entries()
         if selected is None or not selected.move_to(updated, target):
+            return None
+        return updated, selected
+
+    def _move_entry(self, item_id: str, target: InsertionTarget, *, text: str = "拖动节点") -> bool:
+        proposal = self._proposed_move(item_id, target)
+        if proposal is None:
             return False
-        self._push(updated, text, selected.ids)
+        updated, selection = proposal
+        self._push(updated, text, selection.ids)
         return True
 
     def _cancel_active_node_drag(self) -> None:
@@ -1148,7 +1252,8 @@ class WorkflowCanvasWidget(QWidget):
     def _set_drop_target(self, target: InsertionTarget, label: str) -> None:
         if self._drop_target == target:
             return
-        self._clear_insertion_target()
+        if self._drop_target is not None:
+            self._stop_drop_marker(self._drop_target)
         self._drop_target = target
         if target.container_id is None:
             self._insertion_items[target.index].set_drop_target_active(True, label)
@@ -1156,9 +1261,12 @@ class WorkflowCanvasWidget(QWidget):
             node.set_drop_target(target)
 
     def _clear_insertion_target(self) -> None:
+        self.view.move_preview.clear()
         target, self._drop_target = self._drop_target, None
-        if target is None:
-            return
+        if target is not None:
+            self._stop_drop_marker(target)
+
+    def _stop_drop_marker(self, target: InsertionTarget) -> None:
         if target.container_id is None:
             self._insertion_items[target.index].set_drop_target_active(False)
         elif node := self._container_item(target.container_id):
@@ -1279,21 +1387,30 @@ class WorkflowCanvasWidget(QWidget):
         self.set_selected_entry_rows(range(len(self._entries)))
 
     def _show_context_menu(self, view_position: QPoint) -> None:
+        menu = self._context_menu_at(view_position)
+        if menu is not None:
+            menu.exec(self.view.viewport().mapToGlobal(view_position))
+
+    def _context_menu_at(self, view_position: QPoint) -> QMenu | None:
         pointed_item = self.view.itemAt(view_position)
-        if not isinstance(pointed_item, WorkflowNodeItem):
-            return
+        if not isinstance(pointed_item, WorkflowNodeItem) or self._drag_source is not None:
+            return None
         local_position = pointed_item.mapFromScene(self.view.mapToScene(view_position))
+        if label := pointed_item.branch_label_at(local_position):
+            if not self._editing_enabled:
+                return None
+            layout, index = label
+            menu = RoundedMenu(self.view)
+            self._add_branch_context_actions(menu, layout.entry, index)
+            return menu
         item_uuid = pointed_item.context_item_uuid_at(local_position)
         if item_uuid is None:
-            return
+            return None
         if not self._editing_enabled and pointed_item.foldable_entry(item_uuid) is None:
-            return
+            return None
         if item_uuid not in self.selected_entry_ids():
             self._on_node_focused(pointed_item.node_id, item_uuid, False)
-        menu = self._create_context_menu()
-        if menu is None:
-            return
-        menu.exec(self.view.viewport().mapToGlobal(view_position))
+        return self._create_context_menu()
 
     def _create_context_menu(self) -> QMenu | None:
         selected_rows = self.selected_entry_rows()
@@ -1303,7 +1420,7 @@ class WorkflowCanvasWidget(QWidget):
         foldable = self._container_item(entry.uuid) if isinstance(entry, (LoopBlock, ParallelBlock)) else None
         if not self._editing_enabled and foldable is None:
             return None
-        menu = QMenu(self.view)
+        menu = RoundedMenu(self.view)
         if self._editing_enabled:
             start_action = QAction("从此节点执行", menu)
             menu.addAction(start_action)
@@ -1337,8 +1454,8 @@ class WorkflowCanvasWidget(QWidget):
                 self._add_parallel_context_actions(menu, entry)
             if child := self._current_parallel_child():
                 owner = _find_parallel(self._entries, child[0])
-                if owner is not None:
-                    self._add_parallel_context_actions(menu, owner, child[1])
+                if owner is not None and (index := _branch_index(owner, child[1])) is not None:
+                    self._add_branch_context_actions(menu, owner, index, include_node_moves=True)
         contiguous = selected_rows[-1] - selected_rows[0] + 1 == len(selected_rows)
         if contiguous and not isinstance(entry, LoopBlock):
             self._add_menu_action(
@@ -1358,69 +1475,62 @@ class WorkflowCanvasWidget(QWidget):
         )
         return menu
 
-    def _add_parallel_context_actions(
-        self,
-        menu: QMenu,
-        parallel: ParallelBlock,
-        branch_id: str | None = None,
+    def _add_parallel_context_actions(self, menu: QMenu, parallel: ParallelBlock) -> None:
+        self._add_menu_action(
+            menu,
+            "新增并行分支",
+            partial(self.add_parallel_branch_requested.emit, parallel.uuid),
+            enabled=len(parallel.branches) < DEFAULT_MAX_PARALLEL_BRANCHES,
+        )
+        if len(parallel.branches) < 2:
+            return
+        submenu = RoundedMenu(menu)
+        submenu.setTitle("删除分支")
+        menu.addMenu(submenu)
+        for index, branch in enumerate(parallel.branches):
+            count = f"{len(branch.items)} 个节点" if branch.items else "空"
+            label = f"{_branch_label(branch, index)} · {count}"
+            self._add_branch_removal(submenu, label, parallel, index)
+
+    def _add_branch_context_actions(
+        self, menu: QMenu, parallel: ParallelBlock, index: int, *, include_node_moves: bool = False,
     ) -> None:
-        if branch_id is None and len(parallel.branches) < DEFAULT_MAX_PARALLEL_BRANCHES:
+        branch = parallel.branches[index]
+        ids = parallel.uuid, branch.branch_id
+        self._add_menu_action(menu, "进入并行分支", partial(self.enter_parallel_branch, *ids))
+        self._add_menu_action(menu, "重命名分支", partial(self._rename_parallel_branch, *ids))
+        for offset, side in ((-1, "左"), (1, "右")):
+            if not 0 <= index + offset < len(parallel.branches):
+                continue
             self._add_menu_action(
-                menu,
-                "新增并行分支",
-                lambda: self.add_parallel_branch_requested.emit(parallel.uuid),
+                menu, f"分支{side}移", partial(self._move_parallel_branch, *ids, offset),
             )
-        if branch_id is not None:
-            branch_index = next(
-                index
-                for index, branch in enumerate(parallel.branches)
-                if branch.branch_id == branch_id
-            )
-            branch = parallel.branches[branch_index]
-            self._add_menu_action(
-                menu, "进入并行分支",
-                lambda: self.enter_parallel_branch(parallel.uuid, branch_id),
-            )
-            self._add_menu_action(menu, "重命名分支", self.rename_current_parallel_branch)
-            if branch_index > 0:
+            if include_node_moves and len(branch.items) > 1:
                 self._add_menu_action(
-                    menu,
-                    "分支左移",
-                    lambda: self.move_current_parallel_branch(-1),
+                    menu, f"节点移至{side}侧分支", partial(self.move_current_parallel_item, offset),
                 )
-                if len(branch.items) > 1:
-                    self._add_menu_action(
-                        menu,
-                        "节点移至左侧分支",
-                        lambda: self.move_current_parallel_item(-1),
-                    )
-            if branch_index < len(parallel.branches) - 1:
-                self._add_menu_action(
-                    menu,
-                    "分支右移",
-                    lambda: self.move_current_parallel_branch(1),
-                )
-                if len(branch.items) > 1:
-                    self._add_menu_action(
-                        menu,
-                        "节点移至右侧分支",
-                        lambda: self.move_current_parallel_item(1),
-                    )
-            if len(parallel.branches) > 2:
-                self._add_menu_action(
-                    menu,
-                    "删除当前分支",
-                    self.remove_current_parallel_branch,
-                )
-        elif len(parallel.branches) > 2:
-            # A lane emptied by dragging has no child to right-click.
-            for number, empty in enumerate(parallel.branches, 1):
-                if not empty.items:
-                    label = empty.name or f"分支 {number}"
-                    self._add_menu_action(
-                        menu, f"删除空分支：{label}",
-                        partial(self._remove_parallel_branch, parallel.uuid, empty.branch_id),
-                    )
+        if len(parallel.branches) >= 2:
+            menu.addSeparator()
+            self._add_branch_removal(menu, "删除当前分支", parallel, index)
+
+    def _add_branch_removal(
+        self, menu: QMenu, label: str, parallel: ParallelBlock, index: int,
+    ) -> None:
+        parallel_id = parallel.uuid
+        branch_id = parallel.branches[index].branch_id
+        revision = self.insertion_revision
+        message = _branch_removal_message(parallel, index)
+
+        def remove() -> None:
+            if revision != self.insertion_revision or not self._editing_enabled:
+                return
+            if message and not ask_confirmation(self, "删除并行分支", message):
+                return
+            # The menu and confirmation both run nested event loops.
+            if revision == self.insertion_revision:
+                self._remove_parallel_branch(parallel_id, branch_id)
+
+        self._add_menu_action(menu, label.replace("&", "&&"), remove)
 
     @staticmethod
     def _add_menu_action(
@@ -1574,6 +1684,35 @@ def _find_loop(entry: SequenceEntry, loop_uuid: str) -> LoopBlock | None:
         (found for child in children if (found := _find_loop(child, loop_uuid)) is not None),
         None,
     )
+
+
+def _branch_index(parallel: ParallelBlock, branch_id: str) -> int | None:
+    return next(
+        (i for i, branch in enumerate(parallel.branches) if branch.branch_id == branch_id),
+        None,
+    )
+
+
+def _branch_label(branch: ParallelBranch, index: int) -> str:
+    return f"分支 {index + 1}" + (f"「{branch.name}」" if branch.name else "")
+
+
+def _branch_removal_message(parallel: ParallelBlock, index: int) -> str:
+    branch = parallel.branches[index]
+    if not branch.items and len(parallel.branches) > 2:
+        return ""
+    target = _branch_label(branch, index)
+    if branch.items:
+        message = f"确定删除{target}吗？\n其中的 {len(branch.items)} 个节点及其内容将一并删除。"
+    else:
+        message = f"确定删除空{target}吗？"
+    if len(parallel.branches) == 2:
+        other = parallel.branches[1 - index]
+        if other.items:
+            message += f"\n{_branch_label(other, 1 - index)}的节点将按原顺序替代并行块。"
+        else:
+            message += "\n另一条分支为空，整个并行块也将移除。"
+    return message
 
 
 def _find_parallel(

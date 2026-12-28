@@ -43,6 +43,7 @@ from src.domain.models import (
 from src.domain.workflow import WorkflowDocument
 from src.gui.drag_preview_style import DRAG_CARD_OPACITY, DRAG_CARD_RELATIVE_SCALE
 from src.gui.theme import DARK_COLORS, LIGHT_COLORS, build_palette
+from src.gui.widget_style import RoundedMenu
 from src.gui.views import WorkflowCanvasWidget
 from src.gui.tooltips import install_tooltip_service
 from src.gui.views.workflow_canvas.items import (
@@ -253,6 +254,7 @@ class WorkflowCanvasTests(unittest.TestCase):
             _item("hover-action"),
             LoopBlock(uuid="hover-loop", items=[_item("inside")], repeat_count=2),
             SubworkflowBlock(uuid="hover-sub", name="Task", items=[_item("child")]),
+            _parallel(),
         )
         for entry in entries:
             with self.subTest(entry=type(entry).__name__):
@@ -272,10 +274,14 @@ class WorkflowCanvasTests(unittest.TestCase):
                 with patch.object(WorkflowNodeItem, "isUnderMouse",
                                   side_effect=AssertionError("unsafe global mouse query")):
                     normal = render()
-                    node.hoverEnterEvent(QGraphicsSceneHoverEvent(QEvent.Type.GraphicsSceneHoverEnter))
+                    enter = QGraphicsSceneHoverEvent(QEvent.Type.GraphicsSceneHoverEnter)
+                    enter.setPos(node._header_rect().center())
+                    node.hoverEnterEvent(enter)
+                    node._hover.setCurrentTime(node._hover.duration())
                     hovered = render()
                     self.assertNotEqual(normal, hovered)
                     node.hoverLeaveEvent(QGraphicsSceneHoverEvent(QEvent.Type.GraphicsSceneHoverLeave))
+                    node._hover.setCurrentTime(node._hover.duration())
                     self.assertEqual(normal, render())
                     node.setSelected(True)
                     self.assertNotEqual(normal, render())
@@ -375,7 +381,9 @@ class WorkflowCanvasTests(unittest.TestCase):
             QApplication.processEvents()
             rendered = self.canvas.view.viewport().grab().toImage()
             self.assertTrue(endpoint.isVisible())
-            self.assertNotEqual(background, rendered.pixelColor(position))
+            # View coordinates are logical; the grabbed image stores physical pixels.
+            sample = position * rendered.devicePixelRatio()
+            self.assertNotEqual(background, rendered.pixelColor(sample))
 
     def test_insert_move_and_undo_redo_publish_canonical_entries(self) -> None:
         changes = []
@@ -889,6 +897,11 @@ class WorkflowCanvasTests(unittest.TestCase):
         )
 
         QTest.mouseDClick(
+            self.canvas.view.viewport(),
+            Qt.MouseButton.LeftButton,
+            pos=subworkflow_position,
+        )
+        QTest.mouseRelease(
             self.canvas.view.viewport(),
             Qt.MouseButton.LeftButton,
             pos=subworkflow_position,
@@ -2188,11 +2201,11 @@ class WorkflowCanvasTests(unittest.TestCase):
         viewport = self.canvas.view.viewport()
         menus: list[QMenu] = []
 
-        class RecordingMenu(QMenu):
+        class RecordingMenu(RoundedMenu):
             def exec(self, *args: object) -> None:
                 menus.append(self)
 
-        with patch("src.gui.views.workflow_canvas.widget.QMenu", RecordingMenu):
+        with patch("src.gui.views.workflow_canvas.widget.RoundedMenu", RecordingMenu):
             QTest.mouseClick(viewport, Qt.MouseButton.RightButton, pos=position)
             if not menus:
                 # Offscreen Qt does not synthesize the platform's context-menu event.
@@ -2212,6 +2225,19 @@ class WorkflowCanvasTests(unittest.TestCase):
     def _branch_menu(self, column: int, row: int) -> dict[str, QAction]:
         menu = self._right_click_menu(self._branch_point(column, row))
         return {a.text(): a for a in menu.actions()}
+
+    def _branch_badge_menu(
+        self, column: int, *, root: str = "parallel", uid: str = "parallel",
+    ) -> dict[str, QAction]:
+        node = self.canvas._node_items[root]
+        layout = node._parallels[uid]
+        branch = layout.entry.branches[column]
+        badge, _, _ = node._parallel_branch_label(column, branch, layout)
+        point = node.mapToScene(badge.center())
+        self.canvas.view.centerOn(point)
+        QApplication.processEvents()
+        menu = self._right_click_menu(self.canvas.view.mapFromScene(point))
+        return {a.text(): a for a in menu.actions() if not a.isSeparator()}
 
     def _click_fold_arrow(self, node_id: str) -> None:
         node = self.canvas._node_items[node_id]
@@ -2486,14 +2512,165 @@ class WorkflowCanvasTests(unittest.TestCase):
         self.assertEqual(2, self.canvas._node_items["loop"].entry.current_iteration)
         self._click_fold_arrow("parallel")
         node = self.canvas._node_items["parallel"]
-        _, label, _ = node._parallel_branch_label(0, node.entry.branches[0])
+        badge, label, _ = node._parallel_branch_label(0, node.entry.branches[0])
         self.assertEqual("分支 1 · 执行中", label)
+        point = self.canvas.view.mapFromScene(node.mapToScene(badge.center()))
+        self.assertIsNone(self.canvas._context_menu_at(point))
+        self.assertNotIn("右键管理分支", node.tooltip_at(badge.center()))
+        self.assertFalse(self.canvas._remove_parallel_branch("parallel", "left-branch"))
         self.assertEqual([], self.canvas._insertion_items)
         self._header_menu("parallel")["折叠"].trigger()
         self.canvas.finish_execution()
         self.assertTrue(self.canvas._node_items["parallel"].collapsed)
         self.canvas.render_entries(entries)
         self.assertFalse(self.canvas._node_items["parallel"].collapsed)
+
+    def test_right_click_badge_removes_only_that_branch_despite_another_selection(self) -> None:
+        block = _parallel()
+        block.branches.insert(1, ParallelBranch(
+            "middle", [_item("one"), LoopBlock("loop", [_item("inside")], 3)], "上料",
+        ))
+        self.canvas.resize(900, 900)
+        self.canvas.render_entries([block])
+        self.canvas.show()
+        self.addCleanup(self.canvas.close)
+        self.canvas._current_item_uuid = "left"
+        menu = self._branch_badge_menu(1)
+        self.assertNotIn("删除所选", menu)
+        self.assertNotIn("解除并行（转为串行）", menu)
+        self.assertNotIn("节点移至左侧分支", menu)
+        with patch("src.gui.views.workflow_canvas.widget.ask_confirmation", return_value=False) as ask:
+            menu["删除当前分支"].trigger()
+        self.assertIn("上料", ask.call_args.args[2])
+        self.assertIn("2 个节点", ask.call_args.args[2])
+        self.assertEqual([block], self.canvas.get_entries())
+        self.assertFalse(self.canvas._undo_stack.canUndo())
+        with patch("src.gui.views.workflow_canvas.widget.ask_confirmation", return_value=True):
+            self._branch_badge_menu(1)["删除当前分支"].trigger()
+        self.assertEqual([_parallel()], self.canvas.get_entries())
+        self.canvas.undo()
+        self.assertEqual([block], self.canvas.get_entries())
+        self.canvas.redo()
+        self.assertEqual([_parallel()], self.canvas.get_entries())
+
+    def test_empty_branch_menu_uses_the_badge_for_rename_reorder_and_delete(self) -> None:
+        block = _parallel()
+        block.branches.append(ParallelBranch("third", []))
+        self.canvas.resize(780, 720)
+        self.canvas.render_entries([block])
+        self.canvas.show()
+        self.addCleanup(self.canvas.close)
+        self.canvas._current_item_uuid = "left"
+        with patch("src.gui.views.workflow_canvas.widget.ask_text", return_value=("取管", True)):
+            self._branch_badge_menu(2)["重命名分支"].trigger()
+        self._branch_badge_menu(2)["分支左移"].trigger()
+        self.assertEqual(
+            ParallelBranch("third", [], "取管"), self.canvas.get_entries()[0].branches[1],
+        )
+        with patch("src.gui.views.workflow_canvas.widget.ask_confirmation") as ask:
+            self._branch_badge_menu(1)["删除当前分支"].trigger()
+            ask.assert_not_called()
+        self.assertEqual([_parallel()], self.canvas.get_entries())
+
+    def test_deleting_one_of_two_branches_inlines_only_the_survivor_in_place(self) -> None:
+        block = _parallel()
+        block.branches[1].name = "右臂"
+        block.branches[1].items.append(SubworkflowBlock("task", "回位", [_item("inside")]))
+        before, after = _item("before"), _item("after")
+        original = [before, block, after]
+        self.canvas.resize(800, 960)
+        self.canvas.render_entries(original)
+        self.canvas.show()
+        self.addCleanup(self.canvas.close)
+        QApplication.processEvents()
+        menu = self._branch_menu(0, 0)
+        self.assertFalse(menu["删除所选"].isEnabled())
+        with patch("src.gui.views.workflow_canvas.widget.ask_confirmation", return_value=True) as ask:
+            menu["删除当前分支"].trigger()
+        self.assertIn("右臂", ask.call_args.args[2])
+        expected = [before, *block.branches[1].items, after]
+        self.assertEqual(expected, self.canvas.get_entries())
+        self.assertEqual(("right",), self.canvas.selected_entry_ids())
+        self.assertEqual(1, self.canvas._undo_stack.count())
+        self.canvas.undo()
+        self.assertEqual(original, self.canvas.get_entries())
+        self.canvas.redo()
+        self.assertEqual(expected, self.canvas.get_entries())
+
+    def test_nested_branch_removal_stays_in_the_current_subworkflow_and_loop(self) -> None:
+        loop = LoopBlock("loop", [_item("first"), _parallel(), _item("last")], 3)
+        task = SubworkflowBlock("task", "工位", [loop])
+        self.canvas.resize(780, 740)
+        self.canvas.render_entries([task, _item("tail")])
+        self.canvas.show()
+        self.addCleanup(self.canvas.close)
+        self.assertTrue(self.canvas.enter_subworkflow("task"))
+        with patch("src.gui.views.workflow_canvas.widget.ask_confirmation", return_value=True):
+            self._branch_badge_menu(1, root="loop")["删除当前分支"].trigger()
+        expected = LoopBlock("loop", [_item("first"), _item("left"), _item("last")], 3)
+        self.assertEqual([expected], self.canvas.current_scope_entries())
+        self.assertEqual(
+            [SubworkflowBlock("task", "工位", [expected]), _item("tail")],
+            self.canvas.get_entries(),
+        )
+        self.canvas.undo()
+        self.assertEqual([loop], self.canvas.current_scope_entries())
+
+    def test_folded_parallel_menu_distinguishes_branches_with_identical_names(self) -> None:
+        block = _parallel()
+        for branch in block.branches:
+            branch.name = "取放"
+        self.canvas.render_entries([block])
+        self.canvas.show()
+        self.addCleanup(self.canvas.close)
+        self.assertTrue(self.canvas.toggle_container("parallel"))
+        menu = self._header_menu("parallel")
+        submenu = menu["删除分支"].menu()
+        first, second = submenu.actions()
+        self.assertIn("分支 1「取放」", first.text())
+        self.assertIn("分支 2「取放」", second.text())
+        with patch("src.gui.views.workflow_canvas.widget.ask_confirmation", return_value=True):
+            second.trigger()
+        self.assertEqual([_item("left")], self.canvas.get_entries())
+        self.canvas.undo()
+        self.assertEqual([block], self.canvas.get_entries())
+
+    def test_empty_badge_is_actionable_and_removing_last_content_warns_about_empty_block(self) -> None:
+        block = _parallel()
+        block.branches[0].items.clear()
+        self.canvas.resize(760, 680)
+        self.canvas.render_entries([block, _item("tail")])
+        self.canvas.show()
+        self.addCleanup(self.canvas.close)
+        with patch("src.gui.views.workflow_canvas.widget.ask_confirmation", return_value=True) as ask:
+            self._branch_badge_menu(0)["删除当前分支"].trigger()
+            self.assertEqual([_item("right"), _item("tail")], self.canvas.get_entries())
+            self.canvas.undo()
+            self._branch_badge_menu(1)["删除当前分支"].trigger()
+        self.assertIn("另一条分支为空", ask.call_args.args[2])
+        self.assertEqual([_item("tail")], self.canvas.get_entries())
+        self.canvas.undo()
+        self.assertEqual([block, _item("tail")], self.canvas.get_entries())
+
+    def test_confirming_an_old_branch_menu_cannot_remove_a_new_workflows_branch(self) -> None:
+        self.canvas.resize(760, 680)
+        self.canvas.render_entries([_parallel()])
+        self.canvas.show()
+        self.addCleanup(self.canvas.close)
+        replacement = _parallel()
+        replacement.branches[1].items.append(_item("new"))
+
+        def replace_while_confirming(*_args: object) -> bool:
+            self.canvas.render_entries([replacement])
+            return True
+
+        with patch(
+            "src.gui.views.workflow_canvas.widget.ask_confirmation", side_effect=replace_while_confirming,
+        ):
+            self._branch_badge_menu(1)["删除当前分支"].trigger()
+        self.assertEqual([replacement], self.canvas.get_entries())
+        self.assertFalse(self.canvas._undo_stack.canUndo())
+        self.assertFalse(self.canvas._remove_parallel_branch("parallel", "missing"))
 
     def test_right_click_moves_only_the_pointed_branch_child_and_enforces_bounds(self) -> None:
         block = _parallel()
@@ -2634,7 +2811,7 @@ class WorkflowCanvasTests(unittest.TestCase):
         self._branch_menu(0, 0)
         node = self.canvas._node_items[block.uuid]
         marker = QPointF(PARALLEL_BRANCH_PADDING + PARALLEL_BRANCH_WIDTH / 2, node._parallel_marker_y(0))
-        with patch("src.gui.views.workflow_canvas.widget.QMenu.exec") as show:
+        with patch("src.gui.views.workflow_canvas.widget.RoundedMenu.exec") as show:
             self.canvas._show_context_menu(self.canvas.view.mapFromScene(node.mapToScene(marker)))
             show.assert_not_called()
         header = QPointF(node.node_width / 2, PARALLEL_HEADER_HEIGHT / 2)

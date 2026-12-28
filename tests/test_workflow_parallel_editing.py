@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import unittest
+from unittest.mock import patch
 from weakref import ref
 
 from PySide6.QtCore import QPoint, QPointF, Qt
@@ -8,6 +9,7 @@ from PySide6.QtGui import QPainterPath
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
+from src.application.workflow_validation import DEFAULT_MAX_PARALLEL_BRANCHES
 from src.domain.models import (
     ActionDefinition,
     ActionType,
@@ -517,8 +519,12 @@ class ParallelEditingTests(unittest.TestCase):
         self.canvas.render_entries([fork])
         self.canvas.set_current_entry_row(0)
         menu = self.canvas._create_context_menu()
-        action = next(action for action in menu.actions() if action.text() == "删除空分支：待补充")
-        action.trigger()
+        self.assertFalse(any(action.text().startswith("删除空分支") for action in menu.actions()))
+        delete = next(action for action in menu.actions() if action.text() == "删除分支")
+        choices = delete.menu().actions()
+        self.assertEqual(3, len(choices))
+        self.assertEqual("分支 2「待补充」 · 空", choices[1].text())
+        choices[1].trigger()
         self.assertEqual([_parallel()], self.canvas.get_entries())
         self.canvas.undo()
         self.assertEqual([fork], self.canvas.get_entries())
@@ -526,6 +532,38 @@ class ParallelEditingTests(unittest.TestCase):
         self.canvas.set_current_entry_row(0)
         menu = self.canvas._create_context_menu()
         self.assertFalse(any(action.text().startswith("删除空分支") for action in menu.actions()))
+
+    def test_header_has_one_branch_list_including_initial_and_later_branches(self) -> None:
+        initial = ParallelBlock("fork", [ParallelBranch(str(i), []) for i in range(3)])
+        self.canvas.render_entries([initial])
+        self.canvas.add_parallel_branch_requested.connect(
+            lambda uid: self.canvas.add_parallel_branch(uid, _item("wait").definition)
+        )
+        expected = [f"分支 {i} · 空" for i in range(1, 4)]
+        for count in range(3, DEFAULT_MAX_PARALLEL_BRANCHES + 1):
+            QApplication.processEvents()
+            header = self.canvas._node_items["fork"]._header_rect().center()
+            menu = self.canvas._context_menu_at(self._fork_point(header))
+            self.assertIsNotNone(menu)
+            branch_actions = [a for a in menu.actions() if "分支" in a.text()]
+            self.assertEqual(["新增并行分支", "删除分支"], [a.text() for a in branch_actions])
+            add, delete = branch_actions
+            self.assertEqual(expected, [a.text() for a in delete.menu().actions()])
+            self.assertEqual(count < DEFAULT_MAX_PARALLEL_BRANCHES, add.isEnabled())
+            if add.isEnabled():
+                add.trigger()
+                expected.append(f"分支 {count + 1} · 1 个节点")
+
+        full = self.canvas.get_entries()
+        with patch("src.gui.views.workflow_canvas.widget.ask_confirmation", return_value=True):
+            delete.menu().actions()[-1].trigger()
+        self.assertEqual(full[0].branches[:-1], self.canvas.get_entries()[0].branches)
+        menu = self.canvas._create_context_menu()
+        actions = {a.text(): a for a in menu.actions()}
+        self.assertTrue(actions["新增并行分支"].isEnabled())
+        self.assertEqual(expected[:-1], [a.text() for a in actions["删除分支"].menu().actions()])
+        self.canvas.undo()
+        self.assertEqual(full, self.canvas.get_entries())
 
     def test_cancel_drag_clears_marker_and_never_commits_on_release(self) -> None:
         self.canvas.render_entries([_parallel()])

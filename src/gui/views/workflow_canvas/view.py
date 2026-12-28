@@ -29,6 +29,7 @@ from PySide6.QtWidgets import (
 
 from ....domain.models import ActionDefinition
 from .items import InsertionItem, WorkflowNodeItem
+from .move_preview import MovePreview
 from .tokens import FIT_PADDING, MAX_SCALE, MIN_SCALE
 
 
@@ -91,6 +92,7 @@ class WorkflowCanvasView(QGraphicsView):
         self._is_panning = False
         self._last_pan_position: QPoint | None = None
         self._drag_cursor = QPoint()
+        self.move_preview = MovePreview(self.viewport())
         self._drag_scroll = QTimer(self)
         self._drag_scroll.setInterval(_DRAG_SCROLL_INTERVAL_MS)
         self._drag_scroll.timeout.connect(self._scroll_during_drag)
@@ -106,6 +108,23 @@ class WorkflowCanvasView(QGraphicsView):
             QScroller.ScrollerGestureType.TouchGesture,
         )
         self.grabGesture(Qt.GestureType.PinchGesture)
+
+    def drawForeground(self, painter: QPainter, rect: QRectF) -> None:  # noqa: N802
+        super().drawForeground(painter, rect)
+        if not self.move_preview.has_layout:
+            return
+        self.move_preview.paint(painter, rect)
+        scene = self.scene()
+        source = scene.mouseGrabberItem() if scene else None
+        if isinstance(source, WorkflowNodeItem) and source.drag_preview is not None:
+            source.drag_preview.paint_above_layout(painter)
+
+    def keep_anchor(self, position: QPointF, anchor: QPoint) -> None:
+        """Keep a scene point at its previous viewport pixel after a reflow."""
+        delta = self.mapFromScene(position) - anchor
+        horizontal, vertical = self.horizontalScrollBar(), self.verticalScrollBar()
+        horizontal.setValue(horizontal.value() + delta.x())
+        vertical.setValue(vertical.value() + delta.y())
 
     def track_drag(self, scene_position: QPointF) -> bool:
         """Scroll near an edge and report whether the cursor is still over the canvas."""
@@ -301,19 +320,30 @@ class WorkflowCanvasView(QGraphicsView):
     def mouseReleaseEvent(self, event: QMouseEvent | None) -> None:  # noqa: N802
         if event is None:
             return
+        point = event.position().toPoint()
         if self._is_panning and event.button() in {
             Qt.MouseButton.LeftButton,
             Qt.MouseButton.MiddleButton,
         }:
             self._stop_panning()
             event.accept()
-            return
-        if self._marquee_origin is not None and event.button() is Qt.MouseButton.LeftButton:
-            self._update_marquee(event.position().toPoint())
+        elif self._marquee_origin is not None and event.button() is Qt.MouseButton.LeftButton:
+            self._update_marquee(point)
             self.cancel_marquee()
             event.accept()
-            return
-        super().mouseReleaseEvent(event)
+        else:
+            scene_point = self.mapToScene(point)
+            super().mouseReleaseEvent(event)
+            if self.mapToScene(point) == scene_point:
+                return
+        # Pan and marquee bypass Qt hover handling. A drop or fold may also
+        # recenter the scene. Re-hit-test once at the stationary pointer.
+        if not event.buttons() and self.viewport().rect().contains(point):
+            hover = QMouseEvent(
+                QEvent.Type.MouseMove, event.position(), event.globalPosition(),
+                Qt.MouseButton.NoButton, Qt.MouseButton.NoButton, event.modifiers(),
+            )
+            super().mouseMoveEvent(hover)
 
     def keyPressEvent(self, event: QKeyEvent | None) -> None:  # noqa: N802
         if event is None:

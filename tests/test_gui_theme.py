@@ -9,8 +9,8 @@ from PySide6.QtTest import QSignalSpy
 from PySide6.QtGui import QColor, QPalette
 from PySide6.QtWidgets import QApplication, QComboBox, QStyle, QWidget
 
+from src.domain.models import ActionDefinition, ActionType
 from src.gui.icons import IconName, _render_themed_icon, themed_icon
-
 from src.gui.theme import (
     DARK_COLORS,
     LIGHT_COLORS,
@@ -20,6 +20,7 @@ from src.gui.theme import (
     apply_consistent_base_style,
 )
 from src.gui.tooltips import TOOLTIP_SERVICE_OBJECT_NAME, ToolTipService
+from src.gui.views.workflow import ActionLibraryView, WorkflowEditorView
 from src.gui.widget_style import COMBO_POPUP_GAP, QT_BASE_STYLE_NAME
 
 
@@ -111,6 +112,40 @@ class GuiThemeTests(unittest.TestCase):
         self.assertIn(":/icons/chevron-up-on-dark.svg", dark_stylesheet)
         self.assertTrue(QFile.exists(":/icons/chevron-down-on-dark.svg"))
         self.assertTrue(QFile.exists(":/icons/chevron-up-on-dark.svg"))
+
+    def test_action_popups_keep_transparent_corners_after_theme_change(self) -> None:
+        controller = ThemeController(self.application, ThemeMode.LIGHT)
+        editor = WorkflowEditorView()
+        library = ActionLibraryView()
+        self.addCleanup(editor.close)
+        self.addCleanup(library.close)
+        action = ActionDefinition("wait", "等待", ActionType.WAIT, {"wait_seconds": 1.0})
+        menus = {
+            "canvas": editor.insertion_menu,
+            "toolbar": editor.create_action_menu,
+            "library": library.category_menu,
+            "action": library._create_action_context_menu(action),
+        }
+        for mode, colors in ((ThemeMode.LIGHT, LIGHT_COLORS), (ThemeMode.DARK, DARK_COLORS)):
+            controller.set_mode(mode)
+            for name, menu in menus.items():
+                with self.subTest(mode=mode, menu=name):
+                    menu.popup(QPoint(20, 20))
+                    self.application.processEvents()
+                    image = menu.grab().toImage()
+                    menu.close()
+                    rect = image.rect()
+                    corners = (
+                        rect.topLeft(),
+                        rect.topRight(),
+                        rect.bottomLeft(),
+                        rect.bottomRight(),
+                    )
+                    self.assertEqual([image.pixelColor(p).alpha() for p in corners], [0, 0, 0, 0])
+                    inset = round(4 * image.devicePixelRatio())
+                    self.assertEqual(
+                        image.pixelColor(rect.center().x(), inset), QColor(colors.surface)
+                    )
 
     def test_combo_popup_uses_dropdown_behavior_below_the_input(self) -> None:
         ThemeController(self.application, ThemeMode.LIGHT)

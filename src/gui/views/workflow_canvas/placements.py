@@ -16,6 +16,9 @@ class InsertionTarget:
     container_id: str | None = None
     branch_id: str | None = None
 
+    def same_sequence(self, other: InsertionTarget) -> bool:
+        return self.container_id == other.container_id and self.branch_id == other.branch_id
+
     def resolve(self, entries: list[SequenceEntry]) -> list[SequenceEntry] | None:
         if self.container_id is None:
             return entries if self.branch_id is None else None
@@ -94,6 +97,13 @@ class SiblingSelection:
             siblings.insert(index + offset, siblings.pop(index))
         return True
 
+    def drop_index(self, target: InsertionTarget) -> int | None:
+        """Translate a pre-removal slot; adjacent slots can mean no change."""
+        if not target.same_sequence(self.first):
+            return target.index
+        index = target.index - sum(row < target.index for row in self.rows)
+        return None if self.contiguous and index == self.rows[0] else index
+
     def move_to(self, entries: list[SequenceEntry], target: InsertionTarget) -> bool:
         """Drop selected cards together, interpreting the slot before their removal."""
         source = self.first.resolve(entries)
@@ -103,11 +113,9 @@ class SiblingSelection:
         moved = [source[i] for i in self.rows]
         if any(destination is items for items, _, _ in _inline_sequences(moved)):
             return False  # The destination is inside a moved loop or branch.
-        index = target.index
-        if source is destination:
-            index -= sum(row < index for row in self.rows)
-            if self.contiguous and index == self.rows[0]:
-                return False
+        index = self.drop_index(target)
+        if index is None:
+            return False
         for row in reversed(self.rows):
             source.pop(row)
         destination[index:index] = moved
