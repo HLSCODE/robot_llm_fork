@@ -16,7 +16,11 @@ import tomllib
 
 from ..domain.models import ActionDefinition, ActionType
 from ..domain.pose import matmul, matrix_to_pose, pose_to_matrix
-from ..domain.tube_rack import FourCornerRackGeometry, RackJointCalibration
+from ..domain.tube_rack import (
+    FourCornerRackGeometry,
+    RackJointCalibration,
+    validate_rack_dimensions,
+)
 from .hole_inventory import (
     InventoryRequestError as InventoryRequestError,
     InventorySnapshot as InventorySnapshot,
@@ -33,29 +37,47 @@ class RackTeachingUpdate:
     catalog: bytes
 
 
+@dataclass(frozen=True, slots=True)
+class RackDescription:
+    station_id: str
+    label: str
+    arm: str
+    rows: int
+    columns: int
+
+
 def _read_catalog(directory: Path) -> dict:
     with (directory / "stations.toml").open("rb") as stream:
         return tomllib.load(stream)
 
 
-def _read_station_metadata(directory: Path) -> dict[str, dict]:
+def _read_station_metadata(directory: Path) -> tuple[dict[str, dict], dict]:
     """Read configured bindings without loading taught actions or inventory."""
     try:
-        stations = _read_catalog(directory).get("stations", {})
+        catalog = _read_catalog(directory)
     except FileNotFoundError:
-        return {}
+        return {}, {}
     except OSError as exc:
-        raise ValueError(f"无法读取试管架工位配置：{exc}") from exc
+        raise ValueError("无法读取试管架工位配置") from exc
+    stations = catalog.get("stations", {})
     if not isinstance(stations, dict):
         raise ValueError("stations must be a TOML table")
     for key, station in stations.items():
         if not isinstance(station, dict) or station.get("arm") not in ("left", "right"):
             raise ValueError(f"stations.{key}.arm must be left or right")
-    return stations
+    return stations, catalog.get("specs", {})
+
+
+def _station_label(key: str, station: dict) -> str:
+    label = station.get("label", key)
+    if not isinstance(label, str):
+        raise ValueError(f"stations.{key}.label must be text")
+    return label.strip() or key
 
 
 def read_station_arms(directory: Path) -> dict[str, str]:
-    return {key: station["arm"] for key, station in _read_station_metadata(directory).items()}
+    stations, _ = _read_station_metadata(directory)
+    return {key: station["arm"] for key, station in stations.items()}
 
 
 class TubeRacks(StationInventory[FourCornerRackGeometry]):
@@ -175,16 +197,30 @@ class TubeRacks(StationInventory[FourCornerRackGeometry]):
     def station_arms(self) -> dict[str, str]:
         return read_station_arms(self.directory)
 
+    def descriptions(self) -> list[RackDescription]:
+        """Discover configured racks even before their corner actions are taught."""
+        stations, specs = _read_station_metadata(self.directory)
+        descriptions = []
+        for key, station in stations.items():
+            try:
+                spec = specs[station["spec"]]
+                rows, columns = spec["rows"], spec["columns"]
+                validate_rack_dimensions(rows, columns)
+            except (KeyError, TypeError, ValueError) as exc:
+                raise ValueError(f"试管架 {key} 的行列规格无效") from exc
+            descriptions.append(
+                RackDescription(key, _station_label(key, station), station["arm"], rows, columns)
+            )
+        return descriptions
+
     def station_choices(self) -> list[tuple[str, str]]:
         """Read station display metadata without teaching points or inventory."""
         choices: list[tuple[str, str]] = []
-        for key, station in _read_station_metadata(self.directory).items():
+        stations, _ = _read_station_metadata(self.directory)
+        for key, station in stations.items():
             arm = station["arm"]
-            label = station.get("label", key)
-            if not isinstance(label, str):
-                raise ValueError(f"stations.{key}.label must be text")
             side = "左臂" if arm == "left" else "右臂"
-            choices.append((str(key), f"{label.strip() or key}（{side}）"))
+            choices.append((str(key), f"{_station_label(key, station)}（{side}）"))
         counts = Counter(display for _, display in choices)
         return [
             (key, display if counts[display] == 1 else f"{display} · {key}")
@@ -310,59 +346,6 @@ class TubeRacks(StationInventory[FourCornerRackGeometry]):
         if arm == "left" and not calibration.entry_joints_deg:
             raise ValueError(f"左臂试管架 {rack} 缺少夹取前置位 entry_joints_deg")
         return geometry, calibration
-
-    def initialize_requested(
-        self,
-        name: str,
-        geometry: FourCornerRackGeometry,
-        occupied: set[int],
-        *,
-        principal: str,
-        request_id: str,
-        confirmed: bool,
-        retention_seconds: float,
-        max_records: int,
-    ) -> bool:
-        """Commit an inventory and its retry receipt together. Return True for a replay."""
-        payload = json.dumps([name, geometry.rows, geometry.columns, sorted(occupied), confirmed])
-        with self.inventory_lease(), self.transaction() as db:
-            db.execute(
-                "CREATE TABLE IF NOT EXISTS inventory_requests ("
-                "principal TEXT, request_id TEXT, payload TEXT, created REAL, "
-                "PRIMARY KEY(principal, request_id))"
-            )
-            previous = db.execute(
-                "SELECT payload FROM inventory_requests WHERE principal=? AND request_id=?",
-                (principal, request_id),
-            ).fetchone()
-            if previous is not None:
-                if previous[0] != payload:
-                    raise InventoryRequestError(
-                        "request_conflict", "同一 request_id 不能设置不同库存"
-                    )
-                return True
-            current = self._snapshot(db, name)
-            if current is not None:
-                if current.pending is not None:
-                    raise InventoryRequestError(
-                        "inventory_pending", "存在未完成的预留，请先在设备端核对实物"
-                    )
-                if not confirmed:
-                    raise InventoryRequestError(
-                        "confirmation_required", "覆盖已有库存需要 confirmed=true"
-                    )
-            if self.geometry(name) != geometry:
-                raise InventoryRequestError("not_ready", "试管架标定已变更，请重新核对")
-            now = time.time()
-            db.execute("DELETE FROM inventory_requests WHERE created<?", (now - retention_seconds,))
-            if db.execute("SELECT COUNT(*) FROM inventory_requests").fetchone()[0] >= max_records:
-                raise InventoryRequestError("history_full", "库存写入回执已满")
-            self._write_inventory(db, name, geometry, occupied)
-            db.execute(
-                "INSERT INTO inventory_requests VALUES (?,?,?,?)",
-                (principal, request_id, payload, now),
-            )
-            return False
 
     def reserve(
         self,

@@ -69,8 +69,11 @@ port = 8766
 | `control.release` | 无 | 控制权所有者 |
 | `task.list` | 无 | 已认证 |
 | `task.run` | `task`，可选 `hole`、`holes`、`on_not_detected` | 持有控制权 |
+| `station.list` | 无，返回实际工位 ID、类型、别名、臂别和规格 | 已认证 |
 | `rack.status` | `rack` | 已认证 |
 | `rack.init` | `rack`、`occupied`，覆盖已有库存需 `confirmed=true` | 持有控制权、执行空闲且无未完成预留 |
+| `shaker.status` | `shaker` | 已认证 |
+| `shaker.init` | `shaker`、`occupied`，覆盖已有库存需 `confirmed=true` | 持有控制权、执行空闲且无未完成预留 |
 | `run.status` | `run_id` | 已认证，且同一操作身份 |
 | `run.cancel` | `run_id` | 持有控制权，且同一操作身份 |
 | `execution.pause` / `execution.resume` | 可选 `run_id`，多任务时必填 | 持有控制权；指定 ID 时需同一操作身份 |
@@ -78,7 +81,11 @@ port = 8766
 
 先 authenticate，再 control.acquire，再 task.run。任务名称来自 task.list，只支持当前 Robot Profile 已保存的流程；不接受路径、任意动作参数或上传流程。不隐式连接、回零、初始化设备，不修改编辑器画布，不绕过 Profile、参数、依赖和设备预检。忙时立即拒绝，不排队。
 
-指定试管架和振荡仪孔位、整架库存盘点、液面未检出判断见 [TCP 客户端接入指南](tcp-client-integration.md#31-按坐标取放试管)。运行回执中的 `arguments` 保存本次执行的传入参数。`rack.init` 与库存写入共用同一事务保存独立的去重记录，仿真和真机分库存储。
+指定试管架和振荡仪孔位、整架库存盘点、液面未检出判断见 [TCP 客户端接入指南](tcp-client-integration.md#31-按坐标取放试管)。运行回执中的 `arguments` 保存本次执行的传入参数。
+
+TCP 和 [WebSocket](websocket-api.md#48-工位与库存) 共用同一份工位库存和控制租约。
+两种 `.status` 均返回 `next_pick` 和 `next_place`，只预览、不预留。
+`rack.init`、`shaker.init` 分别在对应库存库内将写入和去重回执放在同一事务中，仿真与真机隔离。
 
 ```json
 {"version":1,"request_id":"auth-001","command":"authenticate","token":"<环境中配置的密钥>"}

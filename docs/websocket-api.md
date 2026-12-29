@@ -423,7 +423,7 @@ ws.onerror = (err) => {
 | 级别 | action |
 |---|---|
 | 公开只读 | `status`、动作/序列/任务查询、`ai_status`、`list_skills`、`camera_status`、`minicpm_status`、`control_status` |
-| 仅需认证 | `server_metrics`、`run_status`（同一身份）、相机帧订阅、LLM 聊天会话 |
+| 仅需认证 | `server_metrics`、`run_status`（同一身份）、`list_stations`、`rack_status`、`shaker_status`、相机帧订阅、LLM 聊天会话 |
 | 认证并持有控制权 | 其余执行、设备、编排、AI 规划、遥操作和数据采集 action |
 
 权限表描述的是路由所需的逻辑访问级别。安全策略关闭时连接会自动满足“已认证”
@@ -662,6 +662,35 @@ ws.onmessage = (event) => {
 | `chat` | 发送聊天消息 |
 | `chat_disconnect` | 断开聊天会话 |
 
+### 4.8 工位与库存
+
+每条请求单独发送，响应只发给当前连接，携带原 `request_id` 和 `action`。读取不需要控制权。
+
+| action | 额外参数 | 成功 event | 权限 |
+| --- | --- | --- | --- |
+| `list_stations` | 无 | `stations_list`，返回 `stations` | 已认证 |
+| `rack_status` | `rack` | `rack_status` | 已认证 |
+| `shaker_status` | `shaker` | `shaker_status` | 已认证 |
+| `rack_init` | `rack`、`occupied`、可选 `confirmed` | `rack_initialized` | 控制者 |
+| `shaker_init` | `shaker`、`occupied`、可选 `confirmed` | `shaker_initialized` | 控制者 |
+
+```json
+{"api_version":"2.0","request_id":"stations-1","action":"list_stations"}
+{"api_version":"2.0","request_id":"rack-1","action":"rack_status","rack":"tj_left96"}
+{"api_version":"2.0","request_id":"shake-1","action":"shaker_status","shaker":"shaker_1"}
+```
+
+请使用列表中的实际 `id`，不要传显示别名。库存与 TCP 共用；`next_pick` 和 `next_place` 是查询时的自动选孔候选，不是预留。
+已取得控制权且执行空闲时，首次盘点示例：
+
+```json
+{"api_version":"2.0","request_id":"stock-1","action":"shaker_init","shaker":"shaker_1","occupied":["A2"]}
+```
+
+`occupied` 是整架状态，未列出的孔全部置空。覆盖已有库存需核对实物后传 `confirmed:true`；
+存在未完成预留时必须先在设备端核对。业务拒绝返回 `event:"error"` 和 `code`，权限不足返回 `access_denied`。
+完整业务字段、重试规则及选孔示例见 [TCP 工位库存](tcp-client-integration.md#32-查询和初始化整架库存)。
+
 ---
 
 ## 5. event 总表
@@ -753,6 +782,9 @@ ws.onmessage = (event) => {
 | event | 含义 |
 |---|---|
 | `tasks_list` | 任务列表返回 |
+| `stations_list` | 当前 Profile 的试管架及振荡仪工位列表 |
+| `rack_status` / `shaker_status` | 工位库存及下一次自动选孔候选 |
+| `rack_initialized` / `shaker_initialized` | 整架盘点写入回执，含 `duplicate` |
 | `task_saved` | 任务保存成功 |
 | `task_loaded` | 任务加载成功 |
 | `task_deleted` | 任务删除成功 |

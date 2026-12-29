@@ -1,6 +1,8 @@
-"""Call saved tasks or read and initialize rack stock without automatic retries.
+"""Call saved tasks or read and initialize station stock without automatic retries.
 
-uv run --env-file .env python examples/network/tcp-task-client.py --rack-status left_tube_rack
+uv run --env-file .env python examples/network/tcp-task-client.py --station-list
+uv run --env-file .env python examples/network/tcp-task-client.py --rack-status tj_left96
+uv run --env-file .env python examples/network/tcp-task-client.py --shaker-status shaker_1
 uv run --env-file .env python examples/network/tcp-task-client.py --parallel task_a task_b
 Reuse --request-id and the original arguments to retrieve a receipt after reconnect.
 """
@@ -39,13 +41,22 @@ def main() -> None:
         help="Submit independent tasks on one connection and wait for all accepted runs",
     )
     command.add_argument("--run-id", help="Query a previous run")
-    command.add_argument("--rack-status", metavar="RACK")
-    command.add_argument("--rack-init", metavar="RACK")
+    command.add_argument(
+        "--station-list", action="store_true", help="List configured rack and shaker IDs"
+    )
+    command.add_argument("--rack-status", metavar="RACK", help="Read rack stock and next holes")
+    command.add_argument(
+        "--rack-init", metavar="RACK", help="Set complete rack stock with --occupied"
+    )
+    command.add_argument(
+        "--shaker-status", metavar="SHAKER", help="Read shaker stock and next holes"
+    )
+    command.add_argument(
+        "--shaker-init", metavar="SHAKER", help="Set complete shaker stock with --occupied"
+    )
     targets = parser.add_mutually_exclusive_group()
     targets.add_argument("--hole", metavar="A1")
-    targets.add_argument(
-        "--holes", type=station_holes, help='Station map, e.g. {"left_tube_rack":"A2"}'
-    )
+    targets.add_argument("--holes", type=station_holes, help='Station map, e.g. {"tj_left96":"A2"}')
     parser.add_argument("--on-not-detected", choices=("unknown", "refill", "sufficient"))
     parser.add_argument("--occupied", help="full, empty, or all occupied coordinates e.g. A1,B2")
     parser.add_argument(
@@ -67,14 +78,14 @@ def main() -> None:
         parser.error(
             "--parallel 需要至少两个任务，独立生成请求 ID；重试请使用 --task 和原 --request-id"
         )
-    if args.rack_init:
+    if args.rack_init or args.shaker_init:
         if not args.occupied:
-            parser.error("--rack-init 需要 --occupied")
+            parser.error("--rack-init 或 --shaker-init 需要 --occupied")
         occupied = args.occupied
         if occupied not in {"full", "empty"}:
             occupied = [item.strip() for item in occupied.split(",")]
     elif args.occupied is not None or args.confirmed:
-        parser.error("--occupied 和 --confirmed 只能用于 --rack-init")
+        parser.error("--occupied 和 --confirmed 只能用于 --rack-init 或 --shaker-init")
     request_id = args.request_id or uuid4().hex
     if not args.parallel:
         print(f"request_id={request_id}", flush=True)
@@ -133,16 +144,21 @@ def main() -> None:
                 send("authenticate", token=token)
             if args.run_id:
                 send("run.status", request_id, run_id=args.run_id)
+            elif args.station_list:
+                send("station.list", request_id)
             elif args.rack_status:
                 send("rack.status", request_id, rack=args.rack_status)
-            elif args.rack_init:
+            elif args.shaker_status:
+                send("shaker.status", request_id, shaker=args.shaker_status)
+            elif args.rack_init or args.shaker_init:
+                kind = "rack" if args.rack_init else "shaker"
                 send("control.acquire")
                 send(
-                    "rack.init",
+                    f"{kind}.init",
                     request_id,
-                    rack=args.rack_init,
                     occupied=occupied,
                     confirmed=args.confirmed,
+                    **{kind: args.rack_init or args.shaker_init},
                 )
             elif args.task or args.parallel:
                 send("control.acquire")

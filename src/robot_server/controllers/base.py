@@ -6,12 +6,14 @@ from collections.abc import Coroutine, Mapping
 from typing import Any, Protocol
 
 from ...application import ApplicationServices
+from ..access import ServerAccessController
 
 
 class WebSocketHandlerHost(Protocol):
     """Minimal transport/runtime capabilities consumed by domain handlers."""
 
     _services: ApplicationServices
+    _access: ServerAccessController
     _host: str
     _port: int
     _ai_processing: bool

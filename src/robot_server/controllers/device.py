@@ -8,9 +8,11 @@ import logging
 import threading
 from typing import Any
 
+from ...application.saved_tasks import TaskServiceError
 from ...configuration.settings import CameraRole
 from ...devices.runtime.ids import BODY_AXIS, ROBOT_SYSTEM
 from ...execution import ExecutionState
+from ..contracts import ServerRequest, TaskApi
 from ..protocol import WebSocketRequest
 from .base import WebSocketHandlerHost
 
@@ -18,8 +20,31 @@ logger = logging.getLogger(__name__)
 
 
 class DeviceWebSocketHandler:
+    # WebSocket action -> shared command and direct response event.
+    inventory_actions = {
+        "list_stations": ("station.list", "stations_list"),
+        "rack_status": ("rack.status", "rack_status"),
+        "rack_init": ("rack.init", "rack_initialized"),
+        "shaker_status": ("shaker.status", "shaker_status"),
+        "shaker_init": ("shaker.init", "shaker_initialized"),
+    }
+
     def __init__(self, server: WebSocketHandlerHost) -> None:
         self._server = server
+
+    async def _handle_inventory(self, websocket: Any, data: WebSocketRequest) -> None:
+        command, event = self.inventory_actions[data.action]
+        request = ServerRequest(
+            self._server._client_id(websocket), data.request_id, command, data.payload, "websocket"
+        )
+        api = TaskApi(self._server._services.saved_tasks, self._server._access)
+        try:
+            result = await asyncio.to_thread(api.dispatch, request)
+        except TaskServiceError as exc:
+            response = {"event": "error", "code": exc.code, "message": str(exc)}
+        else:
+            response = {"event": event, **result}
+        await websocket.send(self._server._json_msg(response))
 
     async def _handle_status(self, websocket: Any, data: WebSocketRequest) -> None:
         """查询设备和执行状态"""

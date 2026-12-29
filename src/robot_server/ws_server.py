@@ -902,6 +902,16 @@ class RobotWebSocketServer:
             },
         }
         registry = WebSocketRouteRegistry()
+        registry.register(
+            {
+                action: WebSocketRoute(
+                    self._device_handler._handle_inventory,
+                    control if command.endswith(".init") else authenticated,
+                )
+                for action, (command, _) in self._device_handler.inventory_actions.items()
+            },
+            domain="inventory",
+        )
         for domain, actions in domains.items():
             registry.register(
                 {action: routes[action] for action in actions},

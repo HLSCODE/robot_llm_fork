@@ -14,9 +14,10 @@ from uuid import uuid4
 from ..execution import ExecutionEvent, ExecutionEventType
 from ..execution.models import ExecutionAlreadyRunningError, ExecutionStateError
 from ..devices import ResourceBusyError
-from ..domain.holes import coordinate_at, occupied_indexes
-from ..persistence.hole_inventory import InventoryRequestError, ShakerInventory
+from ..domain.hole_inventory import InventoryLayout
+from ..persistence.hole_inventory import InventoryRequestError, ShakerInventory, StationInventory
 from ..persistence.tube_racks import TubeRacks
+from .station_inventory import describe_stations, inventory_parameters, stock_status
 from .task_inputs import bind_task_arguments, normalize_arguments
 
 if TYPE_CHECKING:
@@ -124,6 +125,12 @@ class SavedTaskService:
             if self._composition.load_workflow(name).allow_remote
         )
 
+    def list_stations(self) -> list[dict[str, Any]]:
+        try:
+            return describe_stations(self._racks, self._shakers)
+        except (OSError, TypeError, ValueError) as exc:
+            raise TaskServiceError("not_ready", "无法读取工位列表，请检查工位配置") from exc
+
     def rack_inventory(
         self,
         rack: object,
@@ -133,45 +140,63 @@ class SavedTaskService:
         occupied: object = None,
         confirmed: object = False,
     ) -> dict[str, Any]:
-        if self._racks is None:
-            raise TaskServiceError("unavailable", "未配置试管架服务")
+        return self._station_inventory(
+            self._racks,
+            rack,
+            context,
+            initialize=initialize,
+            occupied=occupied,
+            confirmed=confirmed,
+        )
+
+    def shaker_inventory(
+        self,
+        shaker: object,
+        context: TaskRequestContext,
+        *,
+        initialize: bool,
+        occupied: object = None,
+        confirmed: object = False,
+    ) -> dict[str, Any]:
+        return self._station_inventory(
+            self._shaker_inventory,
+            shaker,
+            context,
+            initialize=initialize,
+            occupied=occupied,
+            confirmed=confirmed,
+        )
+
+    def _station_inventory[Layout: InventoryLayout](
+        self,
+        store: StationInventory[Layout] | None,
+        station: object,
+        context: TaskRequestContext,
+        *,
+        initialize: bool,
+        occupied: object,
+        confirmed: object,
+    ) -> dict[str, Any]:
+        if store is None:
+            raise TaskServiceError("unavailable", "未配置该类型的工位库存服务")
         if not context.principal or not _ID.fullmatch(context.request_id):
             raise TaskServiceError("invalid_request", "需要身份和有效 request_id")
-        if not isinstance(rack, str) or not rack.strip() or not isinstance(confirmed, bool):
-            raise TaskServiceError("invalid_request", "需要试管架工位 ID，confirmed 必须为布尔值")
+        if not isinstance(station, str) or not station.strip() or not isinstance(confirmed, bool):
+            raise TaskServiceError("invalid_request", "需要工位 ID，confirmed 必须为布尔值")
         with self._lock:
             if initialize and self._execution.snapshot().active:
-                raise TaskServiceError("busy", "执行期间不能修改试管架库存")
+                raise TaskServiceError("busy", "执行期间不能修改工位库存")
             try:
-                geometry = self._racks.geometry(rack)
-                rows, cols = geometry.rows, geometry.columns
-                info = {
-                    "rack": rack,
-                    "rows": rows,
-                    "columns": cols,
-                    "simulation": self._racks.simulation,
-                }
-                if not initialize:
-                    snapshot = self._racks.checked_snapshot(rack, geometry)
-                    if snapshot is None:
-                        return {**info, "initialized": False}
-                    labels = [
-                        coordinate_at(i, cols)
-                        for i, slot in enumerate(snapshot.slots)
-                        if slot == "1"
-                    ]
-                    return {
-                        **info,
-                        "initialized": True,
-                        "occupied_count": len(labels),
-                        "occupied": labels,
-                        "pending": coordinate_at(snapshot.pending, cols)
-                        if snapshot.pending is not None
-                        else None,
-                    }
-                indexes = occupied_indexes(occupied, rows, cols)
-                duplicate = self._racks.initialize_requested(
-                    rack,
+                geometry = store.geometry(station)
+                info, indexes = inventory_parameters(
+                    station, geometry, initialize=initialize, occupied=occupied
+                )
+                info["simulation"] = store.simulation
+                if indexes is None:
+                    snapshot = store.checked_snapshot(station, geometry)
+                    return {**info, **stock_status(geometry, snapshot)}
+                duplicate = store.initialize_requested(
+                    station,
                     geometry,
                     indexes,
                     principal=context.principal,
@@ -191,7 +216,7 @@ class SavedTaskService:
             except (ValueError, TypeError) as exc:
                 raise TaskServiceError("invalid_request", str(exc)) from exc
             except (OSError, sqlite3.Error) as exc:
-                raise TaskServiceError("not_ready", "无法读取试管架配置或处理库存") from exc
+                raise TaskServiceError("not_ready", "无法读取工位配置或处理库存") from exc
 
     def run_task(
         self,

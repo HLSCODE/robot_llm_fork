@@ -28,7 +28,7 @@ class ServerRequest:
 
 
 class TaskApi:
-    """Shared authorization and operations for TCP and future HTTP adapters.
+    """Shared authorization and operations for remote task and inventory adapters.
 
     A single configured API key represents one principal (not multiple users).
     Per-client leases still prevent simultaneous controllers across protocols.
@@ -99,6 +99,7 @@ class TaskApi:
             in {
                 "task.run",
                 "rack.init",
+                "shaker.init",
                 "run.cancel",
                 "execution.pause",
                 "execution.resume",
@@ -133,11 +134,15 @@ class TaskApi:
             return {
                 "tasks": [name.removesuffix(".workflow.json") for name in self.tasks.list_tasks()]
             }
-        if command in {"rack.init", "rack.status"}:
-            return self.tasks.rack_inventory(
-                parameters.get("rack"),
+        if command == "station.list":
+            return {"stations": self.tasks.list_stations()}
+        if command in {"rack.init", "rack.status", "shaker.init", "shaker.status"}:
+            kind, inventory_operation = command.split(".")
+            inventory = self.tasks.rack_inventory if kind == "rack" else self.tasks.shaker_inventory
+            return inventory(
+                parameters.get(kind),
                 TaskRequestContext(principal, request.request_id, request.origin),
-                initialize=command == "rack.init",
+                initialize=inventory_operation == "init",
                 occupied=parameters.get("occupied"),
                 confirmed=parameters.get("confirmed", False),
             )

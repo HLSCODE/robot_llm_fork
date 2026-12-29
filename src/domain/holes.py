@@ -1,6 +1,6 @@
 """Shared A1 labelling for the inventory view and remote station selections."""
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 import re
 
 
@@ -54,13 +54,32 @@ def coordinate_at(index: int, columns: int) -> str:
 
 def occupied_indexes(occupied: object, rows: int, columns: int) -> set[int]:
     """Convert a complete stock description to zero-based occupied slots."""
+    return _stock_indexes(
+        occupied, rows * columns, lambda value: hole_number(value, rows, columns) - 1
+    )
+
+
+def taught_occupied_indexes(occupied: object, by_coordinate: Mapping[str, int]) -> set[int]:
+    """Resolve only the shaker's taught coordinates, preserving its configured order."""
+
+    def resolve(value: object) -> int:
+        coordinate = normalize_coordinate(value)
+        try:
+            return by_coordinate[coordinate]
+        except KeyError as exc:
+            raise ValueError(f"振荡仪孔位 {coordinate} 未示教") from exc
+
+    return _stock_indexes(occupied, len(by_coordinate), resolve)
+
+
+def _stock_indexes(occupied: object, size: int, resolve: Callable[[object], int]) -> set[int]:
     if occupied == "full":
-        return set(range(rows * columns))
+        return set(range(size))
     if occupied == "empty":
         return set()
     if not isinstance(occupied, list):
         raise ValueError("occupied 必须是 full、empty 或完整的有管孔位坐标数组")
-    indexes = {hole_number(value, rows, columns) - 1 for value in occupied}
+    indexes = {resolve(value) for value in occupied}
     if len(indexes) != len(occupied):
         raise ValueError("有管孔位不能重复")
     return indexes

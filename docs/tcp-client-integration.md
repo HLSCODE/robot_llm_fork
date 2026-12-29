@@ -96,8 +96,11 @@ uv run --env-file .env python examples/network/tcp-task-client.py --host robot.e
 | `control.heartbeat` | 无 | 当前控制连接续租 |
 | `control.release` | 无 | 释放当前连接的租约，返回 `released` |
 | `task.run` | `task`，可选 `hole`、`holes`、`on_not_detected` | 持有控制权时启动已保存任务 |
+| `station.list` | 无 | 列出工位 ID、别名、类型、臂别和规格，无需控制权 |
 | `rack.status` | `rack` | 查询试管架规格、库存和预留，需认证或关闭认证 |
 | `rack.init` | `rack`、`occupied`，覆盖时加 `confirmed` | 持有控制权且执行空闲时写入整架库存 |
+| `shaker.status` | `shaker` | 查询振荡仪已示教坐标、库存和预留，无需控制权 |
+| `shaker.init` | `shaker`、`occupied`，覆盖时加 `confirmed` | 持有控制权且执行空闲时写入振荡仪完整库存 |
 | `run.status` | `run_id` | 查询同一操作身份的运行，不需要控制租约 |
 | `run.cancel` | `run_id` | 持有控制权时请求取消同一操作身份的运行 |
 | `execution.pause` / `execution.resume` | 可选 `run_id` | 暂停或恢复；多个任务同时运行时必须指定，需控制权 |
@@ -133,7 +136,7 @@ uv run --env-file .env python examples/network/tcp-task-client.py --host robot.e
 
 ### 3.1 按坐标取放试管
 
-先用 `task.list` 核对任务名称。下列请求各自独立，发送 `task.run` 前先取得控制权。**取或放由已保存流程决定**。例如流程「试管架抓取」只包含一个试管架工位，可在本次执行中指定 A2。
+先用 `task.list` 核对任务名称，用 `station.list` 获取实际工位 ID（见 §3.2）。下列请求各自独立，发送 `task.run` 前先取得控制权。**取或放由已保存流程决定**。例如流程「试管架抓取」只包含一个试管架工位，可在本次执行中指定 A2。
 
 ```json
 {"version":1,"request_id":"pick-001","command":"task.run","task":"试管架抓取","hole":"A2"}
@@ -143,20 +146,20 @@ uv run --env-file .env python examples/network/tcp-task-client.py --host robot.e
 
 | 工位 ID | 规格 | 坐标范围 | 示例 |
 | --- | --- | --- | --- |
-| `left_tube_rack` | 96 孔，12 行 × 8 列 | A1 至 L8 | A2 为第 2 孔，B1 为第 9 孔，L8 为第 96 孔 |
-| `right_tube_rack` | 24 孔，6 行 × 4 列 | A1 至 F4 | B1 为第 5 孔，F4 为第 24 孔 |
+| `tj_left96` | 96 孔，12 行 × 8 列 | A1 至 L8 | A2 为第 2 孔，B1 为第 9 孔，L8 为第 96 孔 |
+| `tj_right24` | 24 孔，6 行 × 4 列 | A1 至 F4 | B1 为第 5 孔，F4 为第 24 孔 |
 
-多工位任务使用 `holes`，键为流程中的工位 ID，值为坐标。以下任务名称和振荡仪 ID 仅作示例，需先保存并开放对应流程。
+多工位任务使用 `holes`，键为流程中的工位 ID，值为坐标。以下任务名称及两种工位 ID 均仅作示例，需先保存并开放对应流程。
 
 ```json
-{"version":1,"request_id":"move-001","command":"task.run","task":"96孔取放到24孔","holes":{"left_tube_rack":"L8","right_tube_rack":"F4"}}
+{"version":1,"request_id":"move-001","command":"task.run","task":"96孔取放到24孔","holes":{"tj_left96":"L8","tj_right24":"F4"}}
 {"version":1,"request_id":"shake-001","command":"task.run","task":"振荡仪取管","hole":"A1"}
-{"version":1,"request_id":"shake-002","command":"task.run","task":"试管架放入振荡仪","holes":{"left_tube_rack":"A3","shaker_1":"A4"}}
-{"version":1,"request_id":"shake-003","command":"task.run","task":"试管架放入振荡仪","holes":{"left_tube_rack":"A5"}}
+{"version":1,"request_id":"shake-002","command":"task.run","task":"试管架放入振荡仪","holes":{"tj_left96":"A3","shaker_1":"A4"}}
+{"version":1,"request_id":"shake-003","command":"task.run","task":"试管架放入振荡仪","holes":{"tj_left96":"A5"}}
 ```
 
 - `hole` 只适用于恰好有一个孔位工位的任务。`holes` 可指定部分或全部工位。两种字段互斥。未指定的工位沿用保存的选孔模式。
-- 如果振荡仪各阶段均选“自动选择孔位”，`shake-003` 会从试管架 A5 取管，放入振荡仪按配置顺序找到的第一个空孔。自动取管则找第一个有管孔。只操作振荡仪时可直接省略 `hole` 和 `holes`。自动模式必须先在[设备菜单中盘点振荡仪库存](shaker-transfers.md#盘点库存与自动选孔)，`rack.init` 只管理试管架。初始化后固定、远程、自动三种模式都检查占用。满载、空载、指定孔不可用或未核对的预留会阻止启动。
+- 如果振荡仪各阶段均选“自动选择孔位”，`shake-003` 会从试管架 A5 取管，放入振荡仪按配置顺序找到的第一个空孔。自动取管则找第一个有管孔。只操作振荡仪时可直接省略 `hole` 和 `holes`。自动模式必须先在[设备菜单中盘点振荡仪库存](shaker-transfers.md#盘点库存与自动选孔)或通过 `shaker.init` 按实物盘点。初始化后固定、远程、自动三种模式都检查占用。满载、空载、指定孔不可用或未核对的预留会阻止启动。
 - 如果振荡仪任一阶段选择了“由远程调用指定”，则必须提供该工位坐标。上例中 `shaker_1` 需已示教 A4；仅传试管架 A3 会返回 `invalid_request`，不会启动取管。传坐标而非孔位 ID 或界面别名。要再次转移，使用新的 `request_id` 和所需坐标。
 - 指定坐标对本次任务中该工位的所有取放阶段、子流程和循环生效。指定后每轮都使用同一孔；如需循环自动换孔，请将对应工位设为自动并省略它的坐标。不要发送 `@auto` 或 `@remote`。调用结束后，已保存的流程保持原样。相同请求重试应复用原 `request_id`，再次取放应使用新 ID。
 - 在振荡仪“退出到安全位”节点导出 `/coordinate`，例如命名为 `shaker_hole`，任务成功后可从 `result.outputs.shaker_hole` 读取实际孔位。循环收集全部时读取每项的 `value` 和 `source.loop_iteration`。见[流程节点输出](workflow-outputs.md)。
@@ -165,33 +168,74 @@ uv run --env-file .env python examples/network/tcp-task-client.py --host robot.e
 
 ### 3.2 查询和初始化整架库存
 
-更换一整架试管后，先用 `rack.status` 查工位、行列数、运行模式和库存，再按实物状态写入。两个指令都同步返回，**只读写库存记录，不会移动机械臂或产生运行事件**。仿真与真机库存分开保存。
+**先查工位，再查库存。** 下列指令只读写当前 Robot Profile 的库存记录，不会移动机械臂或产生运行事件。库存来自人工盘点和已完成的取放，不是实时传感器测量。仿真和真机分别保存。启用认证时先认证；查询无需取得控制权。
+
+#### 发现工位
 
 ```json
-{"version":1,"request_id":"stock-q1","command":"rack.status","rack":"left_tube_rack"}
+{"version":1,"request_id":"stations-1","command":"station.list"}
 ```
 
-仅 A1 和 L8 有管时的示例响应如下。`pending` 是已预留尚未完成的孔位，无预留时为 `null`。首次盘点前返回 `initialized=false`，省略 `occupied_count`、`occupied` 和 `pending`。
+响应示例（为便于阅读已换行；线上仍是一行 JSON）：
 
 ```json
-{"version":1,"request_id":"stock-q1","ok":true,"rack":"left_tube_rack","rows":12,"columns":8,"simulation":true,"initialized":true,"occupied_count":2,"occupied":["A1","L8"],"pending":null}
+{
+  "version": 1, "request_id": "stations-1", "ok": true,
+  "stations": [
+    {"type":"rack","id":"tj_left96","label":"96孔试管架（左臂）","arm":"left","rows":12,"columns":8,"capacity":96},
+    {"type":"rack","id":"tj_right24","label":"24孔试管架（右臂）","arm":"right","rows":6,"columns":4,"capacity":24},
+    {"type":"shaker","id":"shaker_1","label":"振荡仪 1","arm":"left","capacity":3,"coordinates":["A1","A2","A4"]}
+  ]
+}
 ```
 
-`rack.init` 需要 `control.acquire`。仅在执行空闲且没有未完成预留时操作。第一次盘点可省略 `confirmed`。覆盖已有库存必须先核对实物，再发送布尔值 `confirmed=true`。以下三种写法按实际情况选用一条。
+- `id` 是服务端 `racks/stations.toml` 或 `shakers/stations.toml` 中 `[stations.<ID>]` 的 ID，**不是显示别名 `label`、规格名或机械臂名**。调用时用实际 ID 替换示例值。
+- 列表包含配置的试管架和成功加载的振荡仪。列出工位不代表已盘点、标定就绪或设备在线；没有工位时返回 `stations: []`。
+- 振荡仪只列示教过的孔，`coordinates` 按配置顺序排列，不能根据容量推算。若存在未映射（`null`）或重复坐标，振荡仪远程库存接口返回 `not_ready`，需配置唯一坐标并重启服务。
+
+#### 查询库存
 
 ```json
-{"version":1,"request_id":"stock-full-001","command":"rack.init","rack":"left_tube_rack","occupied":"full","confirmed":true}
-{"version":1,"request_id":"stock-empty-001","command":"rack.init","rack":"right_tube_rack","occupied":"empty","confirmed":true}
-{"version":1,"request_id":"stock-part-001","command":"rack.init","rack":"left_tube_rack","occupied":["A1","L8"],"confirmed":true}
+{"version":1,"request_id":"stock-q1","command":"rack.status","rack":"tj_left96"}
+{"version":1,"request_id":"stock-q2","command":"shaker.status","shaker":"shaker_1"}
 ```
 
-`full` 表示全部有管，`empty` 或 `[]` 表示全部空孔。数组是**整架有管孔的完整清单**，未列出的孔全部置空。坐标不能重复。第一条的首次成功响应如下。
+示例响应：
 
 ```json
-{"version":1,"request_id":"stock-full-001","ok":true,"rack":"left_tube_rack","rows":12,"columns":8,"simulation":true,"initialized":true,"occupied_count":96,"duplicate":false}
+{"version":1,"request_id":"stock-q1","ok":true,"rack":"tj_left96","rows":12,"columns":8,"simulation":true,"initialized":true,"occupied_count":2,"occupied":["A1","L8"],"pending":null,"next_pick":"A1","next_place":"A2"}
+{"version":1,"request_id":"stock-q2","ok":true,"shaker":"shaker_1","capacity":3,"coordinates":["A1","A2","A4"],"simulation":true,"initialized":true,"occupied_count":1,"occupied":["A2"],"pending":null,"next_pick":"A2","next_place":"A1"}
 ```
 
-响应丢失时，同一身份使用原 `request_id` 和原参数重试。回执保留期内返回 `duplicate=true` 时，本次没有重写库存，`occupied_count` 表示原请求写入的数量。请用 `rack.status` 读取最新库存。下次实际换架要分配新的 `request_id`。
+| 字段 | 含义 |
+| --- | --- |
+| `simulation` | `true` 为仿真库存，`false` 为真机库存 |
+| `initialized` | 首次盘点前为 `false`，省略 `occupied_count`、`occupied` 和 `pending`；不是全部空孔 |
+| `occupied_count`、`occupied` | 已提交的有管数量和完整坐标清单；不能用数组末项推算下一孔 |
+| `pending` | 已预留尚未完成的坐标，无预留为 `null`。中断遗留的预留须在设备端核对实物 |
+| `next_pick`、`next_place` | 当前自动取管、放管候选坐标；无管时前者为 `null`，满载时后者为 `null`。未初始化或存在预留时两者均为 `null` |
+
+每次从头查找首个可用孔。试管架按蛇形顺序扫描（96 孔架 A1 → A8 → B8 → B1 …），振荡仪按 `coordinates` 的顺序扫描。例如前 8 孔有管，取走 A1 并完成后，两种试管架的 `next_place` 都是 A1。查询只提供快照，不锁定目标；执行时按实际库存重新检查。
+
+#### 初始化或覆盖库存
+
+`rack.init` 和 `shaker.init` 需要 `control.acquire`。仅在执行空闲且没有未完成预留时操作。第一次盘点可省略 `confirmed`。覆盖已有库存必须先核对实物，再发送布尔值 `confirmed=true`。以下写入示例各自独立：
+
+```json
+{"version":1,"request_id":"stock-full-001","command":"rack.init","rack":"tj_left96","occupied":"full","confirmed":true}
+{"version":1,"request_id":"stock-empty-001","command":"rack.init","rack":"tj_right24","occupied":"empty","confirmed":true}
+{"version":1,"request_id":"stock-part-001","command":"rack.init","rack":"tj_left96","occupied":["A1","L8"],"confirmed":true}
+{"version":1,"request_id":"shake-stock-001","command":"shaker.init","shaker":"shaker_1","occupied":["A2"]}
+```
+
+`full` 表示全部有管，`empty` 或 `[]` 表示全部空孔。数组是**该工位所有有管孔的完整清单**，未列出的孔全部置空。坐标不能重复，振荡仪不接受未示教坐标或内部孔 ID。示例响应：
+
+```json
+{"version":1,"request_id":"stock-full-001","ok":true,"rack":"tj_left96","rows":12,"columns":8,"simulation":true,"initialized":true,"occupied_count":96,"duplicate":false}
+{"version":1,"request_id":"shake-stock-001","ok":true,"shaker":"shaker_1","capacity":3,"coordinates":["A1","A2","A4"],"simulation":true,"initialized":true,"occupied_count":1,"duplicate":false}
+```
+
+响应丢失时，同一身份使用原 `request_id` 和原参数重试。回执保留期内返回 `duplicate=true` 时，本次没有重写库存，`occupied_count` 表示原请求写入的数量。请用对应的 `rack.status` 或 `shaker.status` 读取最新库存。每次新盘点应分配新的 `request_id`。
 
 ### 3.3 液面检测结果
 
@@ -232,10 +276,13 @@ uv run --env-file .env python examples/network/tcp-task-client.py --host robot.e
 按实际任务名称和库存选择命令。示例客户端在写库存或执行任务前自动申请控制权。`--holes` 接受 JSON 对象，`--occupied` 接受 `full`、`empty` 或逗号分隔的完整有管孔清单。
 
 ```bash
-uv run --env-file .env python examples/network/tcp-task-client.py --rack-status left_tube_rack
-uv run --env-file .env python examples/network/tcp-task-client.py --rack-init left_tube_rack --occupied full --confirmed --request-id stock-full-001
+uv run --env-file .env python examples/network/tcp-task-client.py --station-list
+uv run --env-file .env python examples/network/tcp-task-client.py --rack-status tj_left96
+uv run --env-file .env python examples/network/tcp-task-client.py --shaker-status shaker_1
+uv run --env-file .env python examples/network/tcp-task-client.py --shaker-init shaker_1 --occupied A2 --request-id shake-stock-001
+uv run --env-file .env python examples/network/tcp-task-client.py --rack-init tj_left96 --occupied full --confirmed --request-id stock-full-001
 uv run --env-file .env python examples/network/tcp-task-client.py --task 试管架抓取 --hole A2 --request-id pick-001
-uv run --env-file .env python examples/network/tcp-task-client.py --task 96孔取放到24孔 --holes '{"left_tube_rack":"L8","right_tube_rack":"F4"}'
+uv run --env-file .env python examples/network/tcp-task-client.py --task 96孔取放到24孔 --holes '{"tj_left96":"L8","tj_right24":"F4"}'
 uv run --env-file .env python examples/network/tcp-task-client.py --task 液面检测 --on-not-detected sufficient
 ```
 
@@ -376,7 +423,7 @@ uv run --env-file .env python examples/network/tcp-task-client.py --task 移液 
 | `control_required` / `control_busy` | 获取控制权或处理其他连接占用；不能绕过租约 |
 | `task_not_found` / `task_forbidden` | 使用 `task.list` 返回名称，核对 Profile、保存状态和 `task_allowlist` |
 | `invalid_request` | 核对顶层字段、工位 ID、坐标范围、振荡仪映射、未检出策略与任务节点是否匹配 |
-| `confirmation_required` | 目标架已有库存，核实整架后才可用 `confirmed=true` 覆盖 |
+| `confirmation_required` | 该工位已有库存，核实全部孔位后才可用 `confirmed=true` 覆盖 |
 | `inventory_pending` | 试管架或振荡仪有未完成的预留，请在“设备 → 试管架与振荡仪管理”核对实物并保存盘点，再执行任务 |
 | `request_conflict` | 同一 ID 的任务或库存参数发生变化。重试须保留原参数 |
 | `history_full` | 回执数量达到上限。检查服务端的保留期限和数量配置 |

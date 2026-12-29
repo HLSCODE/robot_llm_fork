@@ -12,6 +12,7 @@ from threading import Event
 from unittest.mock import patch
 
 import pytest
+import websockets
 
 from src.application import create_application_services
 from src.application.saved_tasks import TaskServiceError
@@ -30,6 +31,7 @@ from src.domain.workflow import (
 from src.robot_server.contracts import ServerRequest, TaskApi
 from src.robot_server.security import ServerAccessController
 from src.robot_server.tcp import RobotTcpServer
+from src.robot_server.ws_server import RobotWebSocketServer
 from src.vision.models import VisionPipelineResult
 
 
@@ -101,6 +103,7 @@ rows={rows}
 columns={cols}
 [stations.{name}]
 arm="{arm}"
+label="{label}侧试管架"
 spec="{name}"
 clearance_mm=35
 corner_actions={json.dumps(corners)}
@@ -111,6 +114,7 @@ corner_actions={json.dumps(corners)}
     (shakers / "stations.toml").write_text(
         """[stations.shake]
 arm="left"
+label="振荡仪 1"
 safe_action="left0"
 [stations.shake.holes.hole_1]
 pick_action="left1"
@@ -297,6 +301,79 @@ def test_repeat_place_and_pick_uses_same_coordinate_with_each_stock_change(app):
     assert send("rack.status", "left-after-loop", rack="left")["occupied"] == ["B2"]
 
 
+def test_station_discovery_needs_neither_stock_nor_rack_teaching(app):
+    send = controller(app)
+    with patch.object(app.racks, "actions", side_effect=AssertionError("unexpected teaching read")):
+        stations = send("station.list", "catalog")["stations"]
+    assert stations == [
+        {
+            "id": "left",
+            "type": "rack",
+            "label": "左侧试管架",
+            "arm": "left",
+            "capacity": 96,
+            "rows": 12,
+            "columns": 8,
+        },
+        {
+            "id": "right",
+            "type": "rack",
+            "label": "右侧试管架",
+            "arm": "right",
+            "capacity": 24,
+            "rows": 6,
+            "columns": 4,
+        },
+        {
+            "id": "shake",
+            "type": "shaker",
+            "label": "振荡仪 1",
+            "arm": "left",
+            "capacity": 5,
+            "coordinates": ["A1", "A2", "B1", "B2", "A4"],
+        },
+    ]
+    for kind, name in (("rack", "left"), ("shaker", "shake")):
+        stock = send(f"{kind}.status", kind, **{kind: name})
+        assert not stock["initialized"]
+        assert stock["next_pick"] is None and stock["next_place"] is None
+        assert "occupied" not in stock and "occupied_count" not in stock
+    assert not app.racks.database.exists()
+    assert not app.shaker_inventory.database.exists()
+
+
+@pytest.mark.parametrize("rows", ["-1", "101", "2.5"])
+def test_station_discovery_rejects_invalid_capacity_without_touching_inventory(app, rows):
+    catalog = app.racks.directory / "stations.toml"
+    catalog.write_text(
+        catalog.read_text(encoding="utf-8").replace("rows=12", f"rows={rows}"), encoding="utf-8"
+    )
+    with pytest.raises(TaskServiceError) as invalid:
+        controller(app)("station.list", "bad-spec")
+    assert invalid.value.code == "not_ready"
+    assert not app.racks.database.exists()
+
+
+@pytest.mark.parametrize(("rack", "ninth"), [("left", "B8"), ("right", "C1")])
+def test_rack_next_holes_follow_actual_snake_order_and_refill_first_gap(app, rack, ninth):
+    send = controller(app)
+    occupied = (
+        [f"A{i}" for i in range(1, 9)]
+        if rack == "left"
+        else [f"{row}{i}" for row in "AB" for i in range(1, 5)]
+    )
+    send("rack.init", "eight", rack=rack, occupied=occupied)
+    stock = send("rack.status", "before", rack=rack)
+    assert (stock["next_pick"], stock["next_place"]) == ("A1", ninth)
+    index, token = app.racks.reserve(rack, app.racks.geometry(rack), False)
+    pending = send("rack.status", "pending", rack=rack)
+    assert pending["pending"] == "A1"
+    assert pending["next_pick"] is None and pending["next_place"] is None
+    app.racks.finish(rack, index, token, False)
+    stock = send("rack.status", "after", rack=rack)
+    assert (stock["next_pick"], stock["next_place"]) == ("A2", "A1")
+
+
 def test_inventory_overwrite_is_explicit_locked_and_idempotent(app):
     send = controller(app)
     assert not send("rack.status", "s", rack="left")["initialized"]
@@ -422,6 +499,122 @@ def save_shaker_task(app, name, operation="place", *, count=1, hole=AUTO_SHAKER_
     if count > 1:
         body = WorkflowSequence((WorkflowLoopNode("loop", "loop", count, body),))
     app.composition.save_workflow(name, replace(doc, root=body), origin="test")
+
+
+def test_shaker_inventory_tracks_real_selection_and_retries_without_overwriting(app):
+    send = controller(app)
+    save_shaker_task(app, "auto")
+    payload = {"shaker": "shake", "occupied": ["a4", "A1", "a2"]}
+    reply = send("shaker.init", "partial", **payload)
+    assert reply["simulation"] and not reply["duplicate"] and reply["occupied_count"] == 3
+    before = send("shaker.status", "before", shaker="shake")
+    assert before["coordinates"] == ["A1", "A2", "B1", "B2", "A4"]
+    assert before["occupied"] == ["A1", "A2", "A4"]
+    assert (before["next_pick"], before["next_place"]) == ("A1", "B1")
+    send("task.run", "place-one", task="auto")
+    result = app.execution.wait(5)
+    assert result.state.value == "succeeded", result.error
+    assert result.outputs["hole"] == before["next_place"]
+    assert send("shaker.init", "partial", **payload)["duplicate"]
+    after = send("shaker.status", "after", shaker="shake")
+    assert after["occupied"] == ["A1", "A2", "B1", "A4"]
+    assert after["next_place"] == "B2" and after["pending"] is None
+
+    with pytest.raises(TaskServiceError) as conflict:
+        send("shaker.init", "partial", shaker="shake", occupied="empty")
+    assert conflict.value.code == "request_conflict"
+    with pytest.raises(TaskServiceError) as unconfirmed:
+        send("shaker.init", "new", shaker="shake", occupied="empty")
+    assert unconfirmed.value.code == "confirmation_required"
+    for occupied, pick, place in (("full", "A1", None), ("empty", None, "A1")):
+        send("shaker.init", occupied, shaker="shake", occupied=occupied, confirmed=True)
+        status = send("shaker.status", "read-" + occupied, shaker="shake")
+        assert (status["next_pick"], status["next_place"]) == (pick, place)
+    assert not app.racks.database.exists()
+
+
+def test_shaker_refuses_unverified_stock_and_never_clears_a_pending_transfer(app):
+    send = controller(app)
+    inventory = app.shaker_inventory
+    for invalid in (
+        {"shaker": "unknown", "occupied": "empty"},
+        {"shaker": "shake", "occupied": ["A3"]},
+        {"shaker": "shake", "occupied": ["hole_2"]},
+        {"shaker": "shake", "occupied": ["a2", "A2"]},
+        {"shaker": "shake", "occupied": [1]},
+        {"shaker": "shake", "occupied": "empty", "confirmed": 1},
+        {"shaker": "shake"},
+    ):
+        with pytest.raises(TaskServiceError) as error:
+            send("shaker.init", "invalid", **invalid)
+        assert error.value.code == "invalid_request"
+    assert not inventory.database.exists()
+
+    def reset():
+        send("shaker.init", "reset", shaker="shake", occupied="empty", confirmed=True)
+
+    with inventory.inventory_lease(), pytest.raises(TaskServiceError) as locked:
+        reset()
+    assert locked.value.code == "busy"
+    with patch.object(app.execution, "snapshot") as snapshot:
+        snapshot.return_value.active = True
+        with pytest.raises(TaskServiceError) as running:
+            reset()
+        assert running.value.code == "busy"
+    send("shaker.init", "first", shaker="shake", occupied=["B1"])
+    inventory.reserve("shake", inventory.geometry("shake"), False)
+    status = send("shaker.status", "pending", shaker="shake")
+    assert status["pending"] == "B1" and status["occupied"] == ["B1"]
+    assert status["next_pick"] is None and status["next_place"] is None
+    with pytest.raises(TaskServiceError) as pending:
+        reset()
+    assert pending.value.code == "inventory_pending"
+    assert inventory.status("shake") == ("00100", 2)
+
+
+@pytest.mark.parametrize("coordinate", ["", "A1"])
+def test_shaker_inventory_never_guesses_missing_or_ambiguous_coordinates(app, coordinate):
+    inventory = app.shaker_inventory
+    layout = inventory.geometry("shake")
+    invalid = replace(
+        layout, holes=(*layout.holes[:-1], replace(layout.holes[-1], coordinate=coordinate))
+    )
+    send = controller(app)
+    with patch.object(inventory, "geometry", return_value=invalid):
+        for action, params in (("status", {}), ("init", {"occupied": "full"})):
+            with pytest.raises(TaskServiceError) as error:
+                send(f"shaker.{action}", "bad-map", shaker="shake", **params)
+            assert error.value.code == "not_ready"
+    assert not inventory.database.exists()
+
+
+def test_shaker_replay_after_restart_or_coordinate_reorder_does_not_rewrite_stock(app):
+    def initialize(send):
+        return send("shaker.init", "stable-id", shaker="shake", occupied=["A1"], confirmed=True)
+
+    assert not initialize(controller(app))["duplicate"]
+    inventory = app.shaker_inventory
+    index, token = inventory.reserve("shake", inventory.geometry("shake"), False)
+    inventory.finish("shake", index, token, False)
+    restarted = create_application_services(app.settings, simulation=True)
+    try:
+        send = controller(restarted)
+        assert initialize(send)["duplicate"]
+        assert send("shaker.status", "read", shaker="shake")["occupied"] == []
+        store = restarted.shaker_inventory
+        layout = store.geometry("shake")
+        # Same occupied indexes, but slots 2 and 3 now mean different taught holes.
+        reordered = replace(layout, holes=(layout.holes[0], *reversed(layout.holes[1:])))
+        with patch.object(store, "geometry", return_value=reordered):
+            with pytest.raises(TaskServiceError) as stale:
+                send("shaker.status", "changed", shaker="shake")
+            assert stale.value.code == "not_ready"
+            with pytest.raises(TaskServiceError) as replay:
+                initialize(send)
+            assert replay.value.code == "request_conflict"
+        assert store.status("shake") == ("00000", None)
+    finally:
+        restarted.devices.shutdown_all()
 
 
 def test_auto_shaker_order_overrides_and_retry_do_not_change_saved_mode(app):
@@ -728,11 +921,76 @@ def test_per_run_decision_is_not_persisted_and_never_replaces_a_measurement(app)
     assert conflict.value.code == "request_conflict"
 
 
+def test_websocket_and_tcp_share_inventory_permissions_stock_and_receipts(app):
+    access = ServerAccessController("test-token", security_enabled=True, control_lease_seconds=30)
+    server = RobotWebSocketServer(services=app, access_controller=access)
+    api = TaskApi(app.saved_tasks, access)
+    access.register("tcp", "test", control_cleanup=False)
+
+    def tcp(command, ident, **params):
+        return api.dispatch(ServerRequest("tcp", ident, command, params, "tcp"))
+
+    async def exercise(socket):
+        async def ws(action, ident, **params):
+            message = {"api_version": "2.0", "action": action, "request_id": ident, **params}
+            await socket.send(json.dumps(message))
+            reply = json.loads(await asyncio.wait_for(socket.recv(), 5))
+            if action == "release_control":
+                # The lease broadcast precedes the command's direct acknowledgement.
+                assert reply["event"] == "control_released"
+                reply = json.loads(await asyncio.wait_for(socket.recv(), 5))
+                assert reply["event"] == "control_release_completed" and reply["released"]
+            assert reply["request_id"] == ident and reply["action"] == action
+            return reply
+
+        assert json.loads(await asyncio.wait_for(socket.recv(), 5))["event"] == "connected"
+        assert (await ws("list_stations", "denied"))["code"] == "authentication_required"
+        await ws("authenticate", "auth", token="test-token")
+        tcp("authenticate", "auth-tcp", token="test-token")
+        catalog = await ws("list_stations", "ws-catalog")
+        assert catalog["event"] == "stations_list"
+        assert catalog["stations"] == tcp("station.list", "tcp-catalog")["stations"]
+        for kind, station in (("shaker", "shake"), ("rack", "right")):
+            target = {kind: station}
+            write = {**target, "occupied": ["B1"]}
+            status = await ws(kind + "_status", "before-" + kind, **target)
+            assert status["event"] == kind + "_status" and not status["initialized"]
+            denied = await ws(kind + "_init", "denied-" + kind, **write)
+            assert denied["code"] == "control_required"
+            await ws("acquire_control", "acquire-" + kind)
+            reply = await ws(kind + "_init", "init-" + kind, **write)
+            assert reply["event"] == kind + "_initialized" and not reply["duplicate"]
+            rejected = await ws(kind + "_init", "overwrite-" + kind, **write)
+            assert rejected["event"] == "error" and rejected["code"] == "confirmation_required"
+            await ws("release_control", "release-" + kind)
+            tcp("control.acquire", "control-" + kind)
+            try:
+                assert tcp(kind + ".init", "init-" + kind, **write)["duplicate"]
+                updated = tcp(kind + ".status", "checked-" + kind, **target)
+                assert updated["occupied"] == ["B1"] and updated["next_place"] == "A1"
+                mirror = await ws(kind + "_status", "after-" + kind, **target)
+                assert {key: mirror[key] for key in updated} == updated
+                tcp(kind + ".init", "clear-" + kind, **target, occupied=[], confirmed=True)
+                empty = await ws(kind + "_status", "cleared-" + kind, **target)
+                assert empty["occupied"] == [] and empty["next_pick"] is None
+                assert empty["next_place"] == "A1"
+            finally:
+                tcp("control.release", "done-" + kind)
+
+    async def scenario():
+        # Exercise the real framing and authorization without starting AI or hardware services.
+        async with websockets.serve(server._handler, "127.0.0.1", 0) as listener:
+            port = listener.sockets[0].getsockname()[1]
+            async with websockets.connect(f"ws://127.0.0.1:{port}") as socket:
+                await exercise(socket)
+
+    asyncio.run(scenario())
+
+
 def test_tcp_round_trip_lease_init_pick_status_and_placement(app):
     save_measurement(app)
     save_shaker_task(app, "shake-auto")
     inventory = app.shaker_inventory
-    inventory.initialize("shake", inventory.geometry("shake"), set())
 
     async def scenario():
         access = ServerAccessController("", security_enabled=False, control_lease_seconds=30)
@@ -765,11 +1023,17 @@ def test_tcp_round_trip_lease_init_pick_status_and_placement(app):
             return await read()
 
         try:
+            assert len((await send("station.list", "catalog"))["stations"]) == 3
+            assert not (await send("shaker.status", "before", shaker="shake"))["initialized"]
+            denied = await send("shaker.init", "denied", shaker="shake", occupied="empty")
+            assert denied["error"]["code"] == "control_required"
+            assert not inventory.database.exists()
             assert not (
                 await send("rack.init", "noctrl", rack="left", occupied="full", confirmed=True)
             )["ok"]
             assert not app.racks.database.exists()
             assert (await send("control.acquire", "owner"))["ok"]
+            assert (await send("shaker.init", "s0", shaker="shake", occupied="empty"))["ok"]
             assert (await send("rack.init", "s1", rack="left", occupied="full", confirmed=True))[
                 "occupied_count"
             ] == 96
@@ -801,6 +1065,8 @@ def test_tcp_round_trip_lease_init_pick_status_and_placement(app):
                 receipt = await send("run.status", "read-" + expected, run_id=response["run_id"])
                 assert receipt["result"]["outputs"] == {"hole": expected}
             assert inventory.status("shake") == ("11001", None)
+            shaker = await send("shaker.status", "shake-after", shaker="shake")
+            assert shaker["occupied"] == ["A1", "A2", "A4"] and shaker["next_place"] == "B1"
             for height, expected in (
                 (199, "不需要补液"),
                 (198, "不需要补液"),
@@ -879,6 +1145,9 @@ def test_example_client_can_initialize_transfer_and_read_outputs(app):
             return json.loads(proc.stdout.splitlines()[-1])
 
         try:
+            assert len((await client("--station-list"))["stations"]) == 3
+            await client("--shaker-init", "shake", "--occupied", "B1,A4")
+            assert (await client("--shaker-status", "shake"))["occupied"] == ["B1", "A4"]
             assert (await client("--rack-init", "left", "--occupied", "full"))[
                 "occupied_count"
             ] == 96

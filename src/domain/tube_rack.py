@@ -149,6 +149,13 @@ def _interpolate_pose(
     )
 
 
+def validate_rack_dimensions(rows: int, columns: int) -> None:
+    """Validate configured capacity without requiring taught poses."""
+    for count in (rows, columns):
+        if type(count) is not int or count < 2 or count > 100:
+            raise ValueError("四角试管架的行列数必须是 2~100 的整数")
+
+
 @dataclass(frozen=True)
 class FourCornerRackGeometry:
     """A rack calibrated from four real corner holes.
@@ -167,9 +174,7 @@ class FourCornerRackGeometry:
     def __post_init__(self) -> None:
         if self.arm not in {"left", "right"}:
             raise ValueError("试管架必须指定 left 或 right 臂")
-        for count in (self.rows, self.columns):
-            if type(count) is not int or count < 2 or count > 100:
-                raise ValueError("四角试管架的行列数必须是 2~100 的整数")
+        validate_rack_dimensions(self.rows, self.columns)
         if len(self.corners) != 4 or any(len(pose) != 6 for pose in self.corners):
             raise ValueError("四角试管架必须提供四个六维位姿")
         if not isfinite(self.clearance_mm) or self.clearance_mm <= 0:

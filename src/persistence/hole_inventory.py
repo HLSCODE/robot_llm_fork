@@ -10,6 +10,7 @@ import json
 from pathlib import Path
 import sqlite3
 from threading import Lock
+import time
 from uuid import uuid4
 
 from ..domain.hole_inventory import InventoryLayout, ShakerLayout, select_hole_index, updated_slots
@@ -125,6 +126,67 @@ class StationInventory[Layout: InventoryLayout](ABC):
                     "inventory already exists; verify the physical station before reset"
                 )
             self._write_inventory(db, name, geometry, occupied)
+
+    def initialize_requested(
+        self,
+        name: str,
+        geometry: Layout,
+        occupied: set[int],
+        *,
+        principal: str,
+        request_id: str,
+        confirmed: bool,
+        retention_seconds: float,
+        max_records: int,
+    ) -> bool:
+        """Commit an inventory and its retry receipt together. Return True for a replay."""
+        if isinstance(geometry, ShakerLayout):
+            # A reordered or remapped shaker must not replay an old list of slot indexes.
+            holes = [(slot.hole_id, slot.coordinate) for slot in geometry.holes]
+            payload = json.dumps([name, holes, sorted(occupied), confirmed])
+        else:
+            # Preserve existing rack receipts across upgrades.
+            payload = json.dumps(
+                [name, geometry.rows, geometry.columns, sorted(occupied), confirmed]
+            )
+        with self.inventory_lease(), self.transaction() as db:
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS inventory_requests ("
+                "principal TEXT, request_id TEXT, payload TEXT, created REAL, "
+                "PRIMARY KEY(principal, request_id))"
+            )
+            previous = db.execute(
+                "SELECT payload FROM inventory_requests WHERE principal=? AND request_id=?",
+                (principal, request_id),
+            ).fetchone()
+            if previous is not None:
+                if previous[0] != payload:
+                    raise InventoryRequestError(
+                        "request_conflict", "同一 request_id 不能设置不同库存"
+                    )
+                return True
+            current = self._snapshot(db, name)
+            if current is not None:
+                if current.pending is not None:
+                    raise InventoryRequestError(
+                        "inventory_pending", "存在未完成的预留，请先在设备端核对实物"
+                    )
+                if not confirmed:
+                    raise InventoryRequestError(
+                        "confirmation_required", "覆盖已有库存需要 confirmed=true"
+                    )
+            if self.geometry(name) != geometry:
+                raise InventoryRequestError("not_ready", "工位标定已变更，请重新核对")
+            now = time.time()
+            db.execute("DELETE FROM inventory_requests WHERE created<?", (now - retention_seconds,))
+            if db.execute("SELECT COUNT(*) FROM inventory_requests").fetchone()[0] >= max_records:
+                raise InventoryRequestError("history_full", "库存写入回执已满")
+            self._write_inventory(db, name, geometry, occupied)
+            db.execute(
+                "INSERT INTO inventory_requests VALUES (?,?,?,?)",
+                (principal, request_id, payload, now),
+            )
+            return False
 
     @staticmethod
     def _write_inventory(
