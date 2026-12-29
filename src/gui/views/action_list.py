@@ -13,7 +13,7 @@ from ...domain.models import ActionDefinition, ActionType
 from ...domain.action_schema import pending_target_fields
 from ..icons import action_icon, themed_icon
 from ..drag_preview import create_drag_card_preview, execute_library_drag
-from .workflow_canvas.tokens import ACTION_COLORS
+from .workflow_canvas.tokens import ACTION_COLORS, action_display_name
 
 
 ACTION_TYPE_LABELS = {
@@ -45,7 +45,7 @@ def start_action_drag(widget: QWidget, action: ActionDefinition, canvas_scale: f
     drag = QDrag(widget)
     drag.setMimeData(mime)
     preview = create_drag_card_preview(
-        widget, title=action.name,
+        widget, title=action_display_name(action),
         subtitle=ACTION_TYPE_LABELS.get(action.type, action.type.value),
         icon=action_library_icon(widget, action),
         accent=ACTION_COLORS.get(action.type, QColor("#64748b")),
@@ -101,7 +101,8 @@ class ActionListWidget(QListWidget):
 
     def add_action(self, action: ActionDefinition) -> None:
         pending = pending_target_fields(action.parameters)
-        item = QListWidgetItem(f"⚠ {action.name}（待配置）" if pending else action.name)
+        title = action_display_name(action)
+        item = QListWidgetItem(f"⚠ {action.name}（待配置）" if pending else title)
         item.setTextAlignment(
             Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
         )
@@ -112,7 +113,7 @@ class ActionListWidget(QListWidget):
             for name, value in list(action.parameters.items())[:4]
         )
         item.setToolTip(
-            f"{action.name}\n类型：{action.type.value}\n参数：{parameters or '无'}"
+            f"{title}\n类型：{action.type.value}\n参数：{parameters or '无'}"
         )
         item.setData(Qt.ItemDataRole.UserRole, action)
         if pending:

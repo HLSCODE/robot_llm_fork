@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from random import choice
 from typing import Protocol
 
 from ...devices import (
@@ -11,9 +12,13 @@ from ...devices import (
     RobotSystem,
 )
 from ...devices.runtime.ids import CAMERA, ROBOT_SYSTEM
-from ...domain.action_schema import MENISCUS_MISSING_POLICIES
+from ...domain.action_schema import (
+    MENISCUS_MISSING_POLICIES,
+    MENISCUS_SIMULATION,
+    simulates_meniscus,
+)
 from ...domain.outputs import OutputDataError
-from ...vision.meniscus import refill_decision
+from ...vision.meniscus import refill_decision, simulated_decision
 from ...vision.models import VisionResult
 from ..handler_api import (
     ActionCancelledError,
@@ -71,6 +76,18 @@ class MeniscusActionHandler:
         self, parameters: ActionParameters, context: ActionExecutionContext
     ) -> ActionHandlerResult:
         operation = "vision.meniscus"
+        if not isinstance(parameters.get(MENISCUS_SIMULATION, False), bool):
+            return context.failure(
+                ActionResultCode.INVALID_PARAMETERS,
+                "模拟检测必须为布尔值",
+                operation=operation,
+            )
+        if simulates_meniscus(parameters):
+            context.checkpoint()
+            decision = simulated_decision(choice((True, False)))
+            context.log(f"模拟液面检测（随机，未采集图像）：{decision['result']}", "warning")
+            return context.success(operation=operation, outputs=decision)
+
         name = parameters.get("camera_name")
         upright = parameters.get("upright", False)
         policy = parameters.get("on_not_detected", "unknown")
@@ -112,6 +129,7 @@ class MeniscusActionHandler:
                     device_id=CAMERA,
                 )
             out = dict(result.outputs)
+            out.setdefault("simulated", False)
             out["fallback_used"] = False
             if out.get("detected"):
                 height, threshold = out.get("height_px"), out.get("threshold_px")

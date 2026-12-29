@@ -10,8 +10,10 @@ from PySide6.QtGui import QFont, QFontDatabase
 from src.domain.models import ActionDefinition, ActionType, SequenceItem
 from src.domain.outputs import NodeOutput
 from src.gui.theme import DARK_COLORS, LIGHT_COLORS, build_palette, build_stylesheet
+from src.gui.views.action_tree import ActionCategoryTree
 from src.gui.views.dialogs import ActionConfigDialog
 from src.gui.views.node_output import NodeOutputEditor
+from src.gui.views.workflow_canvas.items import WorkflowNodeItem
 from src.gui.views import WorkflowCanvasWidget
 
 
@@ -78,6 +80,7 @@ def test_meniscus_editor_uses_logical_camera_and_offers_measurement_fields(appli
     camera = dialog.action_form._field_widgets["camera_name"]
     camera.setCurrentIndex(camera.findData("right"))
     assert dialog.action_form.parameters() == {
+        "simulate_detection": False,
         "camera_name": "right",
         "upright": False,
         "on_not_detected": "unknown",
@@ -93,12 +96,80 @@ def test_meniscus_editor_uses_logical_camera_and_offers_measurement_fields(appli
         "refill",
         "sufficient",
         "fallback_used",
+        "simulated",
+        "method",
         "result",
         "score",
     ):
         assert dialog.output_editor.field.findData("/" + field) >= 0
     dialog.close()
     dialog.deleteLater()
+
+
+def test_simulated_detection_can_be_saved_without_camera_and_requires_one_when_unchecked(
+    application,
+):
+    dialog = ActionConfigDialog(
+        ActionType.VISION_MENISCUS, {"name": "液面"}, camera_choices_reader=lambda arm: []
+    )
+    form = dialog.action_form
+    fields = form._field_widgets
+    assert form.mark_missing_required_fields() == ("camera_name",)
+    fields["simulate_detection"].click()
+    assert not form.mark_missing_required_fields()
+    assert not fields["camera_name"].property("validationState")
+    assert "camera_name" not in form.parameters()
+    dialog._validate_and_accept()
+    assert dialog.result()
+    definition = dialog.get_action_definition()
+    assert definition.parameters["simulate_detection"] is True
+    dialog.deleteLater()
+
+    restored = ActionConfigDialog(ActionType.VISION_MENISCUS, definition.to_dict())
+    form = restored.action_form
+    toggle = form._field_widgets["simulate_detection"]
+    assert toggle.isChecked() and not form._field_widgets["camera_name"].isEnabled()
+    toggle.click()
+    assert form.mark_missing_required_fields() == ("camera_name",)
+    restored.deleteLater()
+
+
+def test_meniscus_simulation_retains_measurement_settings(application):
+    params = {"camera_name": "right", "upright": True, "on_not_detected": "sufficient"}
+    dialog = ActionConfigDialog(
+        ActionType.VISION_MENISCUS,
+        {"name": "检测", "parameters": params},
+        camera_choices_reader=lambda arm: [("right", "右臂")],
+        allow_node_output=True,
+    )
+    form = dialog.action_form
+    for checked in (True, False):
+        form._field_widgets["simulate_detection"].click()
+        for name in params:
+            assert form._field_widgets[name].isEnabled() is not checked
+        assert form.parameters() == {**params, "simulate_detection": checked}
+        assert dialog.output_editor.enabled.isEnabled()
+    dialog.deleteLater()
+
+
+def test_simulated_meniscus_is_identifiable_without_renaming_the_action(application):
+    tree = ActionCategoryTree()
+    for simulated in (True, False):
+        action = ActionDefinition(
+            "meniscus",
+            "液面",
+            ActionType.VISION_MENISCUS,
+            {"camera_name": "right", "simulate_detection": simulated},
+        )
+        tree.render_actions([action])
+        assert tree.reveal_action(action.id)
+        assert ("模拟" in tree.currentItem().text(0)) is simulated
+        selected = tree.selected_action()
+        assert selected.name == "液面"
+        card = WorkflowNodeItem("n", SequenceItem("n", selected))
+        assert ("模拟" in card.toolTip()) is simulated
+        card.deleteLater()
+    tree.deleteLater()
 
 
 def test_node_export_is_separate_from_action_definition(application):

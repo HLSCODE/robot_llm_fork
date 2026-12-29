@@ -1555,8 +1555,15 @@ WebSocket 返回；服务端内部日志仍记录诊断上下文。
 | `WAIT` | 等待类 |
 | `CHANGE_GUN` | 换工具头类 |
 | `VISION_CAPTURE` | 视觉抓取类 |
+| `VISION_MENISCUS` | 离心管液面检测 |
 | `VISION_RELOCALIZE` | 视觉重定位类 |
 | `TRAJECTORY` | 轨迹执行类 |
+
+#### `VISION_MENISCUS` 的模拟检测
+
+动作参数 `simulate_detection` 为布尔值，默认 `false`，此时 `camera_name` 必填。显式设置为 `true` 时可省略相机；此节点不取帧、不推理，每次独立随机判断是否需要补液。画面方向和未检出策略不参与模拟，其他节点不受影响。开关保存在动作参数中，不是 `execute_task` 的请求参数。
+
+按[流程节点输出](workflow-outputs.md#离心管液面检测)配置导出。选择「全部结果」时，`simulated=true` 且 `method="random_decision"` 表示随机判断，实测高度为 `null`；只选 `/result` 时仅返回判断文字。执行结束时读取 `execution_finished.outputs`，查询已保存任务时读取 `run_status.result.outputs`。
 
 #### `MOVE_TO_POINT` 的结构特点
 

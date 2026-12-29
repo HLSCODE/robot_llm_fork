@@ -71,13 +71,16 @@ from .tokens import (
     PARALLEL_HEADER_ICON_SIZE,
     PARALLEL_HEADER_PADDING,
     NODE_DRAG_THRESHOLD,
+    SIMULATION_BADGE,
     STATUS_COLORS,
     STATUS_LABELS,
     NODE_RADIUS,
+    action_display_name,
     canvas_colors,
     canvas_font,
     control_flow_colors,
     contrasting_text,
+    is_simulated_detection,
     subworkflow_colors,
 )
 
@@ -251,7 +254,9 @@ class NodeDragPreviewItem(QGraphicsPixmapItem):
         painter.setPen(QPen(style.accent, 1.8))
         painter.setBrush(_tint(style.surface, style.accent, 0.15))
         painter.drawRoundedRect(rect, NODE_RADIUS, NODE_RADIUS)
-        name = entry.definition.name if isinstance(entry, SequenceItem) else entry.name
+        name = (
+            action_display_name(entry.definition) if isinstance(entry, SequenceItem) else entry.name
+        )
         suffix = f" · {count} 个节点" if count > 1 else ""
         available = int(rect.width()) - 44 - metrics.horizontalAdvance(suffix)
         label = metrics.elidedText(name, Qt.TextElideMode.ElideRight, available) + suffix
@@ -907,6 +912,19 @@ class WorkflowNodeItem(QGraphicsObject):
             rect.width() - 124.0,
             30.0,
         )
+        if is_simulated_detection(item.definition):
+            action_name_rect.setTop(rect.top() + 4.0)
+            action_name_rect.setHeight(24.0)
+            painter.save()
+            painter.setFont(canvas_font(emphasis=True, secondary=True))
+            width = painter.fontMetrics().horizontalAdvance("模拟") + 14.0
+            badge = QRectF(action_name_rect.left(), rect.bottom() - 26.0, width, 19.0)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(SIMULATION_BADGE)
+            painter.drawRoundedRect(badge, 5.0, 5.0)
+            painter.setPen(contrasting_text(SIMULATION_BADGE))
+            painter.drawText(badge, Qt.AlignmentFlag.AlignCenter, "模拟")
+            painter.restore()
         painter.drawText(
             action_name_rect,
             Qt.AlignmentFlag.AlignVCenter,
@@ -1553,6 +1571,8 @@ class WorkflowNodeItem(QGraphicsObject):
                 f"并行 · {len(entry.branches)} 个分支\n"
                 f"共 {action_count} 个控制流节点，全部分支完成后汇合"
             )
+        if is_simulated_detection(entry.definition):
+            return f"{action_display_name(entry.definition)}\n随机返回补液判断，不采集图像"
         parameters = ", ".join(
             f"{name}={value}" for name, value in list(entry.definition.parameters.items())[:5]
         )

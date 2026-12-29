@@ -34,6 +34,7 @@ from PySide6.QtWidgets import (
 from ...domain.action_schema import (
     ActionFieldSchema,
     ActionTypeSchema,
+    MENISCUS_SIMULATION,
     get_action_schema,
     get_action_fields,
     validate_action_parameters,
@@ -1017,6 +1018,8 @@ class SchemaActionForm(QWidget):
         self._bind_dynamic_select_sources()
         if self._action_type is ActionType.SHAKER_TRANSFER:
             self._bind_shaker_fields()
+        if self._action_type is ActionType.VISION_MENISCUS:
+            self._bind_meniscus_fields()
         self._bind_frame_editor()
         if self._is_gripper_form():
             for name in ("tool_id", "操作"):
@@ -1036,6 +1039,32 @@ class SchemaActionForm(QWidget):
         ):
             arm_widget.currentTextChanged.connect(compensation_widget.set_arm)
             compensation_widget.set_arm(arm_widget.currentText())
+
+    def _bind_meniscus_fields(self) -> None:
+        simulation = self._field_widgets[MENISCUS_SIMULATION]
+        assert isinstance(simulation, QCheckBox)
+        simulation.setText("随机判断，不采集图像")
+        simulation.setToolTip("仅模拟此动作，每次执行都重新随机判断。其他设备仍按原流程运行。")
+
+        def sync(simulated: bool) -> None:
+            # Keep the existing widgets and their values when switching back to measurement.
+            self._field_schemas["camera_name"]["required"] = not simulated
+            for name in ("camera_name", "upright", "on_not_detected"):
+                widget = self._field_widgets[name]
+                widget.setEnabled(not simulated)
+                if simulated:
+                    self._set_field_invalid(widget, False)
+                label = self._fields_layout.labelForField(widget)
+                if label is not None:
+                    label.setEnabled(not simulated)
+                    for part in label.findChildren(QLabel):
+                        if part.objectName() == "requiredFieldIndicator":
+                            part.setVisible(not simulated)
+                        else:
+                            set_theme_role(part, "muted" if simulated else None)
+
+        simulation.toggled.connect(sync)
+        sync(simulation.isChecked())
 
     def _is_gripper_form(self) -> bool:
         return self._action_type is ActionType.MANIPULATE and self._selected_variant_name() == "夹爪"

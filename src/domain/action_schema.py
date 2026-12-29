@@ -184,11 +184,17 @@ def _variant(
     }
 
 
+MENISCUS_SIMULATION = "simulate_detection"
 MENISCUS_MISSING_POLICIES = {
     "unknown": "不作判断（返回空值）",
     "refill": "需要补液",
     "sufficient": "液量充足（不需要补液）",
 }
+
+
+def simulates_meniscus(parameters: Mapping[str, object]) -> bool:
+    """Only an explicit boolean opt-in can bypass the camera."""
+    return parameters.get(MENISCUS_SIMULATION) is True
 
 
 _ACTION_SCHEMAS: dict[str, ActionTypeSchema] = {
@@ -915,6 +921,7 @@ _ACTION_SCHEMAS: dict[str, ActionTypeSchema] = {
             "达到或超过阈值时为「不需要补液」，未检出时为空。默认将右臂画面逆时针旋转 90°。"
         ),
         "fields": {
+            MENISCUS_SIMULATION: _field("boolean", "模拟检测", default=False),
             "camera_name": _field(
                 "select", "检测相机", options_source="all_cameras", required=True
             ),
@@ -1219,7 +1226,10 @@ def get_action_fields(
     schema = _ACTION_SCHEMAS[action_type.value]
     variants = schema.get("variants")
     if variants is None:
-        return deepcopy(schema.get("fields", {})), None
+        fields = deepcopy(schema.get("fields", {}))
+        if action_type is ActionType.VISION_MENISCUS and simulates_meniscus(parameters):
+            fields["camera_name"]["required"] = False
+        return fields, None
 
     variant_key = schema["variant_key"]
     variant_name = parameters.get(variant_key)

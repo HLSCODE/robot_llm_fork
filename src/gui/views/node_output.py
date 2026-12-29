@@ -46,6 +46,8 @@ class NodeOutputEditor(QWidget):
                 ("液量充足", "sufficient"),
                 ("使用了未检出时的配置", "fallback_used"),
                 ("补液判断（文字）", "result"),
+                ("是否为模拟结果", "simulated"),
+                ("检测方式", "method"),
                 ("换算后阈值（像素）", "threshold_px"),
                 ("管宽（像素）", "diameter_px"),
                 ("液面纵坐标（像素）", "surface_y"),

@@ -14,6 +14,26 @@ from src.robot_server.ws_server import RobotWebSocketServer
 
 
 class ActionSchemaTests(unittest.TestCase):
+    def test_meniscus_needs_a_camera_unless_simulation_is_explicitly_enabled(self):
+        kind = ActionType.VISION_MENISCUS
+        legacy = validate_action_parameters(kind, {"camera_name": "right"})
+        self.assertTrue(legacy.is_valid)
+        self.assertIs(legacy.parameters["simulate_detection"], False)
+        simulation = validate_action_parameters(kind, {"simulate_detection": True})
+        self.assertTrue(simulation.is_valid, simulation.message)
+        self.assertNotIn("camera_name", simulation.parameters)
+        for params in ({}, {"simulate_detection": False}, {"camera_name": " "}):
+            with self.subTest(params=params):
+                self.assertEqual(
+                    validate_action_parameters(kind, params).issues[0].field, "camera_name"
+                )
+        for flag in (None, "false", "true", 0, 1):
+            with self.subTest(flag=flag):
+                result = validate_action_parameters(kind, {"simulate_detection": flag})
+                self.assertEqual(
+                    {i.field for i in result.issues}, {"simulate_detection", "camera_name"}
+                )
+
     def test_arm_speed_is_optional_and_validated_for_all_arm_move_modes(self):
         for target in (
             {"目标": "机械臂", "模式": "move_l", "点位": [0] * 6},

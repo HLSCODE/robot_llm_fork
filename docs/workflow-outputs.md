@@ -8,12 +8,17 @@
 
 在「基础动作 → 视觉类」新建「离心管液面检测」，选择右臂逻辑相机。画面应包含一支带棉签的完整离心管，棉签旁能看到浅黄色横带。默认将画面逆时针旋转 90°。如果原图中管尖已经朝下，勾选「画面中管尖已朝下」（`upright=true`）。动作只读取一帧并返回判断，不会启动补液或移动机械臂。
 
-硬件模式需要安装 `vision` 或 `full` 依赖，并在 `[vision].meniscus_assets_dir` 指定的目录（默认 `models/meniscus/`）部署完整的 `weights/` 和 `data/threshold.json`。权重目录应包含 `model.safetensors`、SAM3 配置、处理器和分词器文件。模型首次使用时从本地加载并复用。动作每次读取标定文件，不会自动修改基准。更换管型时用配套工具重新标定，保持画面宽高比与标定时一致。随附的右臂相机使用 `mjpeg_resolution = [1920, 1200]`。
+**仅联调判断结果时**，勾选「模拟检测」（`simulate_detection=true`）。该动作不要求选择相机，不占用相机资源，不取帧、不调用 SAM3，也不生成调试图片。每次执行（包括每轮循环）独立随机返回「需要补液」或「不需要补液」，概率各 50%，可能连续相同。动作列表和画布会标注「模拟」。此设置随动作保存，只影响该节点，不会将其他真实设备切换为仿真。
+
+默认不勾选；旧动作无需迁移。取消勾选后，恢复相机、画面方向与未检出策略，必须选择相机。真机模式下相机或推理故障仍按失败处理，不会自动切换为随机判断。
+
+真机实测需要安装 `vision` 或 `full` 依赖，并在 `[vision].meniscus_assets_dir` 指定的目录（默认 `models/meniscus/`）部署完整的 `weights/` 和 `data/threshold.json`。权重目录应包含 `model.safetensors`、SAM3 配置、处理器和分词器文件。模型首次使用时从本地加载并复用。动作每次读取标定文件，不会自动修改基准。更换管型时用配套工具重新标定，保持画面宽高比与标定时一致。随附的右臂相机使用 `mjpeg_resolution = [1920, 1200]`。
 
 需要「需要补液」「不需要补液」或空值时，勾选「将结果作为流程输出」，选择「补液判断（文字）」对应的 `/result`，设置输出名称并保存流程。需要完整测量信息时选择「全部结果」。单独导出高度、是否需要补液、液量是否充足时，分别选择 `/height_px`、`/refill`、`/sufficient`。
 
 | 字段 | 含义 |
 | --- | --- |
+| `simulated`、`method` | 真机实测为 `false`、`surface_band`；动作级随机判断为 `true`、`random_decision`；全局仿真未勾选随机判断时为 `true`、`surface_band`。 |
 | `height_px`、`diameter_px` | 液面横带中心到管尖的高度、当前管宽，单位为像素。 |
 | `surface_y`、`tip_y` | 转正后整张图中的液面和管尖纵坐标。 |
 | `reference_height_px`、`threshold_px` | 标定高度和换算后的阈值。阈值等于标定高度乘以当前管宽，再除以标定管宽。 |
@@ -23,7 +28,9 @@
 | `fallback_used` | 仅在未检出且按配置返回补液判断时为 `true`。 |
 | `method`、`prompt`、`score`、`tube_score` | 检测方法、液面分割提示词、液面和管身分割得分。 |
 
-随附标定图的管宽为 84 px，管尖纵坐标为 1012，液面纵坐标为 814。测得高度与换算后阈值均为 198 px，判断为「不需要补液」。仿真模式使用这组固定值并标记 `simulated=true`。
+随机判断只生成相互一致的 `result`、`refill` 和 `sufficient`。`detected=false` 表示没有实测值，不应用未检出策略；`fallback_used=false`，高度、管宽、阈值及分数均为 `null`，帧数与推理次数均为 0。
+
+随附标定图的管宽为 84 px，管尖纵坐标为 1012，液面纵坐标为 814。测得高度与换算后阈值均为 198 px，判断为「不需要补液」。使用 `--simulation` 启动且未勾选「模拟检测」时仍使用这组固定值。
 
 正常取帧但未找到完整管身或可靠液面时，动作返回 `detected=false`，`reason` 为 `tube_not_found` 或 `meniscus_not_found`。高度、换算后阈值和文字结果均为 `null`。动作的「未检出时的布尔值」默认为「不作判断（返回空值）」。显式配置该选项或 TCP [`on_not_detected`](tcp-client-integration.md#33-液面检测结果) 只影响 `refill`、`sufficient` 和 `fallback_used`。
 

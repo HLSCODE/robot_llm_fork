@@ -18,6 +18,7 @@ from ..devices.runtime.ids import (
     RELAY_BANK,
     ROBOT_SYSTEM,
 )
+from ..domain.action_schema import simulates_meniscus
 from ..domain.holes import require_bound_shaker_hole
 
 
@@ -232,7 +233,9 @@ def resolve_vision_capture_control_policy(
     return _robot_stoppable_policy("vision.capture", CAMERA)
 
 
-def resolve_meniscus_control_policy(_parameters: ActionParameters) -> ActionControlPolicy:
+def resolve_meniscus_control_policy(parameters: ActionParameters) -> ActionControlPolicy:
+    if simulates_meniscus(parameters):
+        return _cooperative_policy("vision.meniscus")
     return _blocking_policy("vision.meniscus", CAMERA)
 
 

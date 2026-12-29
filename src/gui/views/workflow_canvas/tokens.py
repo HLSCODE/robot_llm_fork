@@ -13,7 +13,8 @@ from enum import Enum
 from PySide6.QtGui import QColor, QFont, QPalette
 from PySide6.QtWidgets import QApplication
 
-from ....domain.models import ActionType, SequenceItemStatus
+from ....domain.action_schema import simulates_meniscus
+from ....domain.models import ActionDefinition, ActionType, SequenceItemStatus
 
 
 CANVAS_MARGIN = 24.0
@@ -166,6 +167,17 @@ def contrasting_text(background: QColor) -> QColor:
         0.2126 * background.redF() + 0.7152 * background.greenF() + 0.0722 * background.blueF()
     )
     return QColor("#111827") if linear_luminance > 0.58 else QColor("#ffffff")
+
+
+SIMULATION_BADGE = QColor("#fbbf24")
+
+
+def is_simulated_detection(action: ActionDefinition) -> bool:
+    return action.type is ActionType.VISION_MENISCUS and simulates_meniscus(action.parameters)
+
+
+def action_display_name(action: ActionDefinition) -> str:
+    return f"【模拟】{action.name}" if is_simulated_detection(action) else action.name
 
 
 ACTION_COLORS = {

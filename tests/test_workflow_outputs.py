@@ -266,6 +266,44 @@ def test_optional_last_missing_does_not_reuse_an_earlier_measurement(services):
     assert result.outputs == {} and result.outputs_complete
 
 
+def random_meniscus(services, output):
+    return SequenceItem(
+        "tube",
+        ActionDefinition(
+            "tube",
+            "液面模拟",
+            ActionType.VISION_MENISCUS,
+            {"simulate_detection": True},
+            robot_profile_id=services.composition.robot_profile_id,
+        ),
+        output=output,
+    )
+
+
+def test_random_meniscus_repeats_per_iteration_not_per_query_or_retry(services):
+    node = random_meniscus(services, NodeOutput("decision", "/result", "all"))
+    workflow = document(services, [LoopBlock("loop", [node], 3)])
+    services.composition.save_workflow("measure", workflow, origin="test")
+    ready = services.workflow_preflight.check(services.workflow_compiler.compile(workflow))
+    assert ready.ready and ready.required_resources == ()
+    request = TaskRequestContext("tester", "simulation-loop", "test")
+    with (
+        patch.object(services.vision, "_meniscus_pipeline") as measure,
+        patch("src.execution.handlers.vision.choice", side_effect=[False, True, True]) as choose,
+    ):
+        receipt = services.saved_tasks.run_task("measure", request)
+        snapshot = services.execution.wait(3)
+        assert snapshot.outputs_complete, snapshot.error
+        records = snapshot.outputs["decision"]
+        assert [r["value"] for r in records] == ["不需要补液", "需要补液", "需要补液"]
+        replay = services.saved_tasks.run_task("measure", request)
+        assert replay["duplicate"] and replay["run_id"] == receipt["run_id"]
+        query = services.saved_tasks.get_run(receipt["run_id"], "tester")
+        assert query["result"]["outputs"]["decision"] == records
+        assert choose.call_count == 3
+        measure.assert_not_called()
+
+
 def test_meniscus_workflow_exports_simulated_measurement_without_robot(services):
     services.devices.initialize("camera")
     node = SequenceItem("tube", ActionDefinition(
@@ -418,6 +456,11 @@ def test_tcp_final_event_and_status_query_return_same_business_outputs(services)
         [item(services, output=NodeOutput("tube"), action_type=ActionType.VISION_RELOCALIZE)],
     )
     services.composition.save_workflow("measure", workflow, origin="test")
+    services.composition.save_workflow(
+        "random",
+        document(services, [random_meniscus(services, NodeOutput("liquid"))]),
+        origin="test",
+    )
 
     async def scenario():
         access = ServerAccessController("", security_enabled=False, control_lease_seconds=30)
@@ -463,6 +506,22 @@ def test_tcp_final_event_and_status_query_return_same_business_outputs(services)
             assert finished["result"]["outputs_complete"]
             queried = await send("run.status", "query", run_id=accepted["run_id"])
             assert queried["result"] == finished["result"]
+
+            with patch("src.execution.handlers.vision.choice", return_value=False):
+                accepted = await send(
+                    "task.run", "random-one", task="random", on_not_detected="refill"
+                )
+                assert accepted["ok"], accepted
+                while True:
+                    event = json.loads(await asyncio.wait_for(reader.readline(), 3))
+                    if event["event"] == "run.finished":
+                        break
+            liquid = event["result"]["outputs"]["liquid"]
+            assert liquid["simulated"] and liquid["result"] == "不需要补液"
+            assert liquid["sufficient"] and not liquid["refill"] and not liquid["fallback_used"]
+            assert liquid["height_px"] is None
+            queried = await send("run.status", "random-query", run_id=accepted["run_id"])
+            assert queried["result"] == event["result"]
         finally:
             writer.close()
             await writer.wait_closed()

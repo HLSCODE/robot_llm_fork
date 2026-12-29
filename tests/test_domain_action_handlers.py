@@ -3,7 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 from tool_support import tool_settings
 from src.devices.end_effectors.runtime import EndEffectorRuntime
 from dataclasses import replace
@@ -345,6 +345,57 @@ class VisionActionHandlerTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.runtime.shutdown_all()
 
+    def test_random_meniscus_never_accesses_camera_or_fabricates_measurements(self):
+        runtime, devices, measure = Mock(), Mock(), Mock()
+        handler = MeniscusActionHandler(devices, measure, runtime)
+        with patch("src.execution.handlers.vision.choice", side_effect=[True, False]) as choose:
+            for refill, text in ((True, "需要补液"), (False, "不需要补液")):
+                params = {
+                    "simulate_detection": True,
+                    "on_not_detected": "sufficient" if refill else "refill",
+                }
+                result = handler(params, self.context)
+                self.assertTrue(result.successful)
+                self.assertFalse(result.device_id)
+                choose.assert_called_with((True, False))
+                out = result.outputs
+                self.assertTrue(out["simulated"])
+                self.assertEqual(out["method"], "random_decision")
+                self.assertEqual(out["result"], text)
+                self.assertIs(out["refill"], refill)
+                self.assertIs(out["sufficient"], not refill)
+                self.assertFalse(out["detected"])
+                self.assertFalse(out["fallback_used"])
+                self.assertEqual(out["inference_count"], 0)
+                self.assertEqual(out["frames_processed"], 0)
+                for key in (
+                    "height_px",
+                    "diameter_px",
+                    "surface_y",
+                    "tip_y",
+                    "threshold_px",
+                    "reference_height_px",
+                    "score",
+                    "tube_score",
+                ):
+                    self.assertIsNone(out[key])
+                self.assertIn("模拟", self.logs[-1][0])
+                self.assertIn(text, self.logs[-1][0])
+        self.assertFalse(runtime.mock_calls)
+        self.assertFalse(devices.mock_calls)
+        measure.assert_not_called()
+
+    def test_meniscus_bad_simulation_flag_is_rejected_and_cancel_still_applies(self):
+        runtime, measure = Mock(), Mock()
+        handler = MeniscusActionHandler(self.runtime, measure, runtime)
+        invalid = handler({"simulate_detection": "false", "camera_name": "right"}, self.context)
+        self.assertEqual(invalid.code, ActionResultCode.INVALID_PARAMETERS)
+        self.context.control.cancel()
+        with self.assertRaises(ActionCancelledError):
+            handler({"simulate_detection": True}, self.context)
+        self.assertFalse(runtime.mock_calls)
+        measure.assert_not_called()
+
     def test_meniscus_camera_failure_is_not_an_empty_tube_measurement(self):
         runtime = Mock()
         measure = Mock(side_effect=RuntimeError("no frame"))
@@ -354,6 +405,27 @@ class VisionActionHandlerTests(unittest.TestCase):
         self.assertFalse(result.outputs)
         runtime.activate_for_execution.assert_called_once_with(("wrist",), require_depth=False)
         runtime.defer_idle_shutdown.assert_called_once()
+
+    def test_unchecked_meniscus_uses_the_selected_camera_and_not_random_choice(self):
+        runtime = Mock()
+        measure = Mock(
+            return_value=VisionPipelineResult(
+                True, 1, 1, {"detected": True, "height_px": 152, "threshold_px": 170}
+            )
+        )
+        handler = MeniscusActionHandler(self.runtime, measure, runtime)
+        with patch("src.execution.handlers.vision.choice") as choose:
+            result = handler(
+                {"camera_name": "right", "upright": True, "simulate_detection": False},
+                self.context,
+            )
+        choose.assert_not_called()
+        measure.assert_called_once_with(runtime.activate_for_execution.return_value, "right", True)
+        runtime.defer_idle_shutdown.assert_called_once()
+        self.assertTrue(result.successful)
+        self.assertIs(result.outputs["simulated"], False)
+        self.assertEqual(result.outputs["result"], "需要补液")
+        self.assertEqual(result.outputs["height_px"], 152)
 
     def test_meniscus_missing_observation_uses_explicit_decision_without_faking_measurement(self):
         for reason in ("tube_not_found", "meniscus_not_found"):

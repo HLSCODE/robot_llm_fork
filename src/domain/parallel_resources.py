@@ -6,6 +6,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from itertools import combinations
 
+from .action_schema import simulates_meniscus
 from .arm_names import normalize_arm_name
 from .execution_plan import (
     ExecutionAction,
@@ -53,7 +54,7 @@ def _claims(action: ActionDefinition, racks: Mapping[str, str]) -> tuple[str, ..
     if kind is ActionType.TRAJECTORY:
         return _arm_keys(params.get("robot", "robot1"))
     if kind is ActionType.VISION_MENISCUS:
-        return ("camera",)
+        return () if simulates_meniscus(params) else ("camera",)
     if kind is ActionType.VISION_RELOCALIZE:
         return (*_arm_keys(params.get("arm", "left")), "camera")
     tool = str(params.get("tool_id") or "").strip()

@@ -116,6 +116,21 @@ def test_empty_editor_slots_are_only_allowed_in_drafts(services, entry, message)
         services.workflow_compiler.compile(draft)
 
 
+def test_only_measured_meniscus_nodes_claim_the_camera_in_parallel(services):
+    kind = ActionType.VISION_MENISCUS
+    mock_a = action("mock-a", kind, {"simulate_detection": True})
+    mock_b = action("mock-b", kind, {"simulate_detection": True, "camera_name": "right"})
+    real = action("measured", kind, {"camera_name": "right"})
+    plan = services.workflow_compiler.compile(document(fork(mock_a, mock_b))).plan
+    assert services.execution.required_resources(plan) == ()
+    assert services.execution.start(plan, origin="test").wait(3).state is ExecutionState.SUCCEEDED
+    mixed = services.workflow_compiler.compile(document(fork(mock_a, real))).plan
+    assert services.execution.required_resources(mixed) == ("camera",)
+    with pytest.raises(WorkflowCompilationError, match="相机"):
+        second = action("camera-b", kind, {"simulate_detection": False, "camera_name": "right"})
+        services.workflow_compiler.compile(document(fork(real, second)))
+
+
 def test_two_arms_overlap_but_join_before_next_step_and_keep_one_lease(services):
     parallel = fork(
         SubworkflowBlock("sub-a", "左", [move("left", "左")]),
