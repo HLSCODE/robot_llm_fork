@@ -123,9 +123,11 @@ class GuiWindowShutdownTests(unittest.TestCase):
         worker = _StopRecorder()
         assistant = _ShutdownRecorder()
         teaching = _ShutdownRecorder()
+        poses = _ShutdownRecorder()
         tool_status = _ShutdownRecorder()
         window = SimpleNamespace(
             _zhixing_gripper_worker=None,
+            _pose_poller=poses,
             _teaching_controller=teaching,
             _end_effector_status=tool_status,
             _hardware_startup_thread=hardware_thread,
@@ -144,6 +146,7 @@ class GuiWindowShutdownTests(unittest.TestCase):
         self.assertTrue(hardware_thread.quit_requested)
         self.assertEqual([10_000, None], hardware_thread.wait_calls)
         self.assertTrue(assistant.shutdown_requested)
+        self.assertTrue(poses.shutdown_requested)
         self.assertTrue(teaching.shutdown_requested)
         self.assertTrue(tool_status.shutdown_requested)
         self.assertIn("设备初始化线程未在 10 秒内退出", captured.output[0])

@@ -107,6 +107,11 @@ GuiNotificationCenter: operational message -> history/log/status/modal
 - 两只机械臂当前属于同一个 `ROBOT_SYSTEM` 设备能力，因此共享 ready 状态；
   后续若 provider 暴露逐臂状态，应先扩展设备领域快照，再扩展 ViewModel。
 
+位姿面板由 `ArmPosePoller` 在后台按顺序读取左右臂，每秒最多发起一次定时刷新。
+手动刷新与定时刷新共用一个采集任务，重复请求不排队。天机驱动的
+`try_read_state()` 遇到该臂的运动锁被占用时直接跳过，面板保留上次采样值。
+该缓存仅供显示和复制，示教、运动控制仍使用各自的实际读数。
+
 ### 2.5 ExecutionViewModel 与 ExecutionBridge
 
 `ExecutionViewModel` 读取唯一的 `ExecutionService` 状态机，并派生：
@@ -120,6 +125,12 @@ pause/resume/cancel 直接进入 `ExecutionService`，窗口不维护 `is_paused
 `ExecutionBridge` 是 Qt 边界：序列提交时注册执行 listener，将后台事件转换为
 Qt signals；安全停止使用短生命周期 I/O 调度线程，避免阻塞主线程。它不再
 提供第二套 pause/resume/cancel 或执行状态查询 API。
+
+主窗口通过 `ExecutionService.subscribe_state_changes()` 接收所有来源的状态变更通知，
+再在 Qt 主线程读取汇总快照。TCP、WebSocket 任务不会把步骤事件写入本地画布。
+执行中（含暂停、取消中）或示教期间，面板暂停轮询并丢弃未完成的旧采样；
+最后一个任务结束且不处于示教时，恢复轮询并重新采样。关闭窗口时先取消订阅、
+停止采集，退出事件循环后再等待采集线程退出。
 
 ### 2.6 GuiNotificationCenter
 

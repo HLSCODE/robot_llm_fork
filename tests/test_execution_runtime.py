@@ -391,6 +391,42 @@ class ExecutionManagerTests(unittest.TestCase):
         self.assertIn(ExecutionEventType.STEP_STARTED, event_types)
         self.assertIn(ExecutionEventType.SUCCEEDED, event_types)
 
+    def test_state_subscription_follows_runs_without_forwarding_step_events(self):
+        states = []
+        unsubscribe = self.manager.subscribe_state_changes(
+            lambda: states.append(self.manager.snapshot().state)
+        )
+        handle = self.manager.submit(_test_plan("step"), origin="tcp", listener=self.events.append)
+        try:
+            self.assertTrue(self.engine.started.wait(2))
+            handle.pause()
+            handle.resume()
+        finally:
+            self.engine.release.set()
+            handle.wait(2)
+            unsubscribe()
+        self.assertEqual(states, [
+            ExecutionState.STARTING, ExecutionState.RUNNING, ExecutionState.PAUSED,
+            ExecutionState.RUNNING, ExecutionState.SUCCEEDED,
+        ])
+        self.assertIn(ExecutionEventType.STEP_COMPLETED, [event.event_type for event in self.events])
+        self.manager.submit(_test_plan("other"), origin="websocket").wait(2)
+        self.assertEqual(len(states), 5)
+
+    def test_faulty_state_observer_does_not_break_run_listener_or_completion(self):
+        def fail():
+            raise RuntimeError("observer failed")
+
+        self.engine.release.set()
+        unsubscribe = self.manager.subscribe_state_changes(fail)
+        with self.assertLogs("src.execution.manager", level="ERROR"):
+            handle = self.manager.submit(
+                _test_plan("step"), origin="tcp", listener=self.events.append,
+            )
+            self.assertEqual(handle.wait(2).state, ExecutionState.SUCCEEDED)
+        unsubscribe()
+        self.assertEqual(self.events[-1].event_type, ExecutionEventType.SUCCEEDED)
+
     def test_cancel_releases_resources(self):
         handle = self.manager.submit(_test_plan("step"), origin="test")
         self.assertTrue(self.engine.started.wait(1))

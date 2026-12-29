@@ -50,6 +50,8 @@ class TianjiDriver(Protocol):
 
     def read_state(self, arm: str) -> dict[str, object]: ...
 
+    def try_read_state(self, arm: str) -> dict[str, object] | None: ...
+
     def move_to_joints(
         self, arm: str, joints: list[float], *, velocity_percent: int, blocking: bool
     ) -> None: ...
@@ -281,12 +283,28 @@ class TianjiRobotAdapter:
             raise RobotOperationError("move_to_pose", arm, detail="SDK rejected motion")
 
     def read_arm_state(self, arm: ArmId) -> ArmState:
+        state = self._read_arm_state(arm, self._driver.read_state)
+        if state is None:
+            raise RobotOperationError("read_arm_state", arm, detail="missing Tianji state")
+        return state
+
+    def try_read_arm_state(self, arm: ArmId) -> ArmState | None:
         try:
-            payload = self._driver.read_state(self._arm_key(arm))
+            return self._read_arm_state(arm, self._driver.try_read_state)
+        except RobotOperationError:
+            return None
+
+    def _read_arm_state(
+        self, arm: ArmId, read: Callable[[str], dict[str, object] | None],
+    ) -> ArmState | None:
+        try:
+            payload = read(self._arm_key(arm))
         except RobotOperationError:
             raise
         except Exception as exc:
             raise _operation_error("read_arm_state", arm, exc) from exc
+        if payload is None:
+            return None
         try:
             raw_error_code = payload.get("error_code", 0)
             if not isinstance(raw_error_code, (int, float, str)):
@@ -318,12 +336,6 @@ class TianjiRobotAdapter:
             joints=JointVector.from_iterable(raw_joints),
             device_error_code=error_code,
         )
-
-    def try_read_arm_state(self, arm: ArmId) -> ArmState | None:
-        try:
-            return self.read_arm_state(arm)
-        except RobotOperationError:
-            return None
 
     def close(self) -> None:
         self._driver.close()

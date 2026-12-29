@@ -507,6 +507,35 @@ class TianjiDriverTests(unittest.TestCase):
         self.assertEqual(runtime.moves[0][2:], (12, True))
         self.assertEqual(runtime.joint_moves[0][2:], (20, True))
 
+    def test_pose_poll_skips_a_busy_arm_without_waiting_or_reading_the_sdk(self) -> None:
+        entered, release = Event(), Event()
+
+        class BlockingRuntime(_FakeSdkRuntime):
+            def move_linear(self, arm, pose, **kwargs):
+                entered.set()
+                assert release.wait(4)
+
+        driver, runtime = _driver(BlockingRuntime())
+        self.addCleanup(driver.close)
+        adapter = TianjiRobotAdapter(driver, default_motion=MotionOptions())
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            motion = pool.submit(
+                driver.move_to_pose, "A", [0.0] * 6, linear=True, velocity_percent=10, blocking=True,
+            )
+            try:
+                self.assertTrue(entered.wait(2))
+                with patch.object(runtime, "read_state", wraps=runtime.read_state) as read:
+                    poll = pool.submit(adapter.try_read_arm_state, ArmId.LEFT)
+                    self.assertIsNone(poll.result(timeout=1))
+                    read.assert_not_called()
+                    right = adapter.try_read_arm_state(ArmId.RIGHT)
+                    self.assertEqual(right, adapter.read_arm_state(ArmId.RIGHT))
+                    self.assertFalse(motion.done())
+            finally:
+                release.set()
+            motion.result(timeout=2)
+        self.assertEqual(adapter.try_read_arm_state(ArmId.LEFT), adapter.read_arm_state(ArmId.LEFT))
+
     def test_stops_bypass_blocking_motion_lock(self) -> None:
         entered = Event()
         release = Event()

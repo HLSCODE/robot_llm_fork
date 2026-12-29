@@ -369,8 +369,22 @@ class TianjiRobotDriver:
     def read_state(self, arm: str) -> dict[str, object]:
         sdk_arm = _validate_arm(arm)
         with self._arm_locks[sdk_arm]:
-            self._require_open()
-            payload = self._runtime.read_state(sdk_arm)
+            return self._read_state_locked(sdk_arm)
+
+    def try_read_state(self, arm: str) -> dict[str, object] | None:
+        """Skip this sample if the arm is busy. SDK I/O still belongs on a worker."""
+        sdk_arm = _validate_arm(arm)
+        lock = self._arm_locks[sdk_arm]
+        if not lock.acquire(blocking=False):
+            return None
+        try:
+            return self._read_state_locked(sdk_arm)
+        finally:
+            lock.release()
+
+    def _read_state_locked(self, sdk_arm: str) -> dict[str, object]:
+        self._require_open()
+        payload = self._runtime.read_state(sdk_arm)
         return {
             **payload,
             "pose": _numeric_values(payload.get("pose"), 6, "pose"),

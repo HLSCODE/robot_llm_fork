@@ -162,6 +162,10 @@ class ExecutionService:
     def snapshot(self) -> ExecutionSnapshot:
         return self._manager.snapshot()
 
+    def subscribe_state_changes(self, listener: Callable[[], None]) -> Callable[[], None]:
+        """Register a thread-safe wake-up callback; read snapshot() on the receiving thread."""
+        return self._manager.subscribe_state_changes(listener)
+
     def wait(self, timeout: float | None = None) -> ExecutionSnapshot:
         return self._manager.wait(timeout=timeout)
 

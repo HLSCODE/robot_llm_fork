@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import replace
 from pathlib import Path
-from threading import Event
+from threading import Event, get_ident
 from time import monotonic, sleep
 import unittest
 from tool_support import tool_settings
@@ -16,9 +16,11 @@ from PySide6.QtWidgets import QApplication, QDialogButtonBox, QSizePolicy
 
 from src.application import create_application_services
 from src.application.camera_access import CameraStatus
+from src.application.saved_tasks import TaskRequestContext
 from src.domain.models import (
     ActionDefinition, ActionType, LoopBlock, ParallelBlock, ParallelBranch, SequenceItem,
 )
+from src.domain.workflow import WorkflowDocument
 from src.configuration.settings import ApplicationSettings
 from src.devices.runtime.ids import BODY_AXIS, CAMERA, RELAY_BANK, ROBOT_SYSTEM
 from src.execution import ExecutionState
@@ -849,6 +851,105 @@ class GuiSimulationSmokeTests(unittest.TestCase):
         self.assertIn("smoke warning", self.window.log_widget.toPlainText())
         self.assertNotIn("smoke error", self.window.log_widget.toPlainText())
 
+    def test_pose_refresh_does_not_wait_or_queue_behind_a_slow_read(self) -> None:
+        self.assertTrue(_wait_until(lambda: self.window.robot_pose_cache["robot2"] is not None))
+        self.window.pose_timer.setInterval(60_000)
+        gui_thread = get_ident()
+        query = self.services.robot_query
+        original = query.try_read_state
+        entered, release = Event(), Event()
+        calls = []
+        delivered = []
+        self.window._pose_poller.sampled.connect(lambda _poses: delivered.append(get_ident()))
+
+        def read(name):
+            calls.append((name, get_ident()))
+            entered.set()
+            release.wait(3)
+            return original(name)
+
+        with patch.object(query, "try_read_state", side_effect=read):
+            try:
+                self.window.refresh_arm_poses()
+                self.assertTrue(entered.wait(2))
+                for _ in range(10):
+                    self.window.device_pose_view.refresh_requested.emit()
+                tick = Event()
+                QTimer.singleShot(0, tick.set)
+                self.assertTrue(_wait_until(tick.is_set))
+                self.assertEqual(len(calls), 1)
+                self.assertNotEqual(calls[0][1], gui_thread)
+                self.assertFalse(delivered)
+            finally:
+                release.set()
+            self.assertTrue(_wait_until(lambda: bool(delivered)))
+            self.assertEqual([name for name, _ in calls], ["robot1", "robot2"])
+            self.assertEqual(delivered, [gui_thread])
+
+    def test_short_remote_run_discards_inflight_sample_and_resamples_after_it_returns(self) -> None:
+        self.assertTrue(_wait_until(lambda: self.window.robot_pose_cache["robot2"] is not None))
+        self.window.pose_timer.setInterval(60_000)  # no periodic retry during this test
+        query = self.services.robot_query
+        original = query.try_read_state
+        entered, release = Event(), Event()
+        delivered = []
+        self.window._pose_poller.sampled.connect(delivered.append)
+
+        def read(name):
+            state = original(name)
+            if not entered.is_set():
+                entered.set()
+                release.wait(5)
+                return replace(state, pose=replace(state.pose, x_m=0.123))
+            return state
+
+        with patch.object(query, "try_read_state", side_effect=read) as reader:
+            try:
+                self.window.refresh_arm_poses()
+                self.assertTrue(entered.wait(2))
+                handle = self.services.execution.start_entries(
+                    [SequenceItem.from_definition(ActionDefinition(
+                        "test", "wait", ActionType.WAIT, {"wait_seconds": 30},
+                    ))],
+                    origin="tcp",
+                )
+                self.assertTrue(_wait_until(lambda: not self.window.pose_timer.isActive()))
+                handle.cancel()
+                self.assertEqual(handle.wait(2).state, ExecutionState.CANCELLED)
+                self.assertTrue(_wait_until(self.window.pose_timer.isActive))
+                reader.assert_called_once_with("robot1")
+            finally:
+                release.set()
+            self.assertTrue(_wait_until(lambda: bool(delivered)))
+            self.assertEqual(delivered, [{"robot1": [0.0] * 6, "robot2": [0.0] * 6}])
+            self.assertEqual(reader.call_count, 3)
+
+    def test_closing_during_pose_read_discards_late_result_and_skips_second_arm(self) -> None:
+        self.assertTrue(_wait_until(lambda: self.window.robot_pose_cache["robot2"] is not None))
+        query = self.services.robot_query
+        original = query.try_read_state
+        entered, release = Event(), Event()
+        delivered = []
+        self.window._pose_poller.sampled.connect(delivered.append)
+
+        def read(name):
+            entered.set()
+            release.wait(3)
+            return original(name)
+
+        with patch.object(query, "try_read_state", side_effect=read) as reader:
+            try:
+                self.window.refresh_arm_poses()
+                self.assertTrue(entered.wait(2))
+                self.window.prepare_shutdown()
+            finally:
+                release.set()
+            self.window._pose_poller.shutdown()
+            QApplication.processEvents()
+            self.assertEqual(delivered, [])
+            reader.assert_called_once_with("robot1")
+            self.assertFalse(self.window.pose_timer.isActive())
+
     def test_buttons_drive_pause_resume_and_cancel_through_shared_runtime(self) -> None:
         item = SequenceItem.from_definition(
             ActionDefinition(
@@ -1328,6 +1429,57 @@ class GuiSimulationSmokeTests(unittest.TestCase):
             dialog.reject()
             self.assertTrue(_wait_until(lambda: self.window._recording_dialog is None))
         self.assertFalse(self.services.trajectory_teaching.active)
+
+
+def test_remote_runs_pause_polling_until_the_last_task_exits():
+    qt = QApplication.instance() or QApplication([])
+    defaults = ApplicationSettings.defaults()
+    settings = replace(defaults, server=replace(defaults.server, max_concurrent_tasks=2))
+    services = create_application_services(settings, simulation=True)
+    profile = services.composition.robot_profile_id
+    task = WorkflowDocument.from_entries(
+        workflow_id="remote", name="remote", revision=0, robot_profile_id=profile,
+        entries=[SequenceItem("step", ActionDefinition(
+            "delay", "delay", ActionType.WAIT, {"wait_seconds": 30}, profile,
+        ))],
+        allow_remote=True,
+    )
+    services.composition.save_workflow("remote", task, origin="test")
+    window = MainWindow(services, ThemeController(qt, ThemeMode.SYSTEM))
+    panel = window.workflow_view.control_panel
+    tasks = services.saved_tasks
+    try:
+        assert _wait_until(lambda: window.robot_pose_cache["robot1"] is not None)
+        assert window.pose_timer.isActive()
+        first = tasks.run_task("remote", TaskRequestContext("owner", "one", "tcp"))
+        assert _wait_until(lambda: not window.pose_timer.isActive() and panel.pause_btn.isEnabled())
+        tasks.control_run(first["run_id"], "owner", "pause")
+        assert _wait_until(lambda: "继续" in panel.pause_btn.toolTip())
+        assert not window.pose_timer.isActive()
+        tasks.control_run(first["run_id"], "owner", "resume")
+        second = tasks.run_task("remote", TaskRequestContext("owner", "two", "websocket"))
+        assert _wait_until(lambda: not panel.pause_btn.isEnabled())
+        assert panel.stop_btn.isEnabled()
+        tasks.cancel_run(first["run_id"], "owner")
+        assert _wait_until(lambda: panel.pause_btn.isEnabled())
+        assert not window.pose_timer.isActive()
+        assert services.execution.snapshot().active_run_ids == (second["run_id"],)
+        with patch.object(services.robot_query, "try_read_state", return_value=None) as read:
+            window.refresh_arm_poses()
+            read.assert_not_called()
+            tasks.cancel_run(second["run_id"], "owner")
+            assert _wait_until(lambda: window.pose_timer.isActive() and read.call_count >= 2)
+        assert not panel.stop_btn.isEnabled()
+        assert window.workflow_view.sequence_list.entry_count() == 0
+    finally:
+        if services.execution.snapshot().active:
+            services.execution.cancel()
+        if services.execution.snapshot().run_id is not None:
+            services.execution.wait(3)
+        _dispose_window(window)
+        asyncio.run(services.llm.close())
+        services.external_localization.close()
+        services.devices.shutdown_all()
 
 
 class GuiSpeechStartupSmokeTests(unittest.TestCase):

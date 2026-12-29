@@ -65,6 +65,7 @@ from ..views.dialogs import ActionConfigDialog, NodeInspectionDialog, ask_workfl
 from ..views.action_picker import ActionPickerDialog
 from ..views.node_insertion import BlockCountDialog, InsertKind, MAX_LOOP_REPEATS
 from ..bridges.notifications import GuiNotificationCenter
+from .arm_poses import ArmPosePoller
 from .startup import (
     GuiHardwareStartupWorker,
     GuiStartupLifecycle,
@@ -104,6 +105,7 @@ def _display_task_name(task_name: str) -> str:
 class MainWindow(RoundedMainWindow):
     startup_progress_changed = Signal(int, str, str)
     startup_finished = Signal(bool, str)
+    _execution_state_changed = Signal()
 
     def __init__(
         self,
@@ -144,7 +146,9 @@ class MainWindow(RoundedMainWindow):
             "robot1": None,
             "robot2": None,
         }
-        self.pose_timer: QTimer | None = None
+        self._pending_pose_copy: str | None = None
+        self._pose_poller = ArmPosePoller(services.robot_query, self)
+        self._pose_poller.sampled.connect(self._apply_arm_poses)
         self._startup_lifecycle = GuiStartupLifecycle()
         self._speech_startup_wait_timer: QTimer | None = None
         self._hardware_startup_thread: QThread | None = None
@@ -214,8 +218,12 @@ class MainWindow(RoundedMainWindow):
         self._execution_bridge.execution_completed.connect(
             self.on_execution_completed
         )
-        self._execution_bridge.execution_status_changed.connect(
-            lambda _status: self._render_execution_state()
+        # Wake up for every origin, but keep step and canvas events run-local.
+        self._execution_state_changed.connect(
+            self._render_execution_state, Qt.ConnectionType.QueuedConnection
+        )
+        self._unsubscribe_execution = services.execution.subscribe_state_changes(
+            self._execution_state_changed.emit
         )
         self._render_execution_state()
 
@@ -394,8 +402,7 @@ class MainWindow(RoundedMainWindow):
                 modal=False,
             )
         self._startup_lifecycle.mark_ready()
-        if self.pose_timer is not None and not self.pose_timer.isActive():
-            self.pose_timer.start()
+        self._render_execution_state()
         if failures:
             message = f"初始化完成，{len(failures)} 个设备暂不可用"
         else:
@@ -903,27 +910,41 @@ class MainWindow(RoundedMainWindow):
                     getattr(self, attr).setEnabled(False)
 
     def _pause_pose_refresh(self) -> None:
-        if self.pose_timer is not None and self.pose_timer.isActive():
-            self.pose_timer.stop()
+        self.pose_timer.stop()
+        self._pose_poller.invalidate()
+        self._pending_pose_copy = None
 
     def _on_teaching_session_changed(self, active: bool) -> None:
         if active:
             self._pause_pose_refresh()
-        elif self.startup_state is not GuiStartupState.CLOSED:
-            self._resume_pose_refresh()
+        else:
+            self._sync_pose_refresh(self._execution_view_model.snapshot().active)
 
-    def _resume_pose_refresh(self) -> None:
-        if self._services.manual_control.teaching.active:
-            return
-        if self.pose_timer is not None and not self.pose_timer.isActive():
+    def _sync_pose_refresh(self, execution_active: bool) -> None:
+        if (
+            self.startup_state is not GuiStartupState.READY
+            or execution_active
+            or self._services.manual_control.teaching.active
+        ):
+            self._pause_pose_refresh()
+        elif not self.pose_timer.isActive():
             self.pose_timer.start()
+            self.refresh_arm_poses()
 
     def refresh_arm_poses(self) -> None:
-        if self._services.manual_control.teaching.active:
+        if not self.pose_timer.isActive():
             return
-        self._refresh_single_robot_pose("robot1")
-        self._refresh_single_robot_pose("robot2")
+        self._pose_poller.request()
         self.refresh_external_localization()
+
+    def _apply_arm_poses(self, poses: dict[str, list[float]]) -> None:
+        # A skipped sample is not a new reading. Keep the last displayed pose.
+        for name, pose in poses.items():
+            self.robot_pose_cache[name] = pose
+            self.device_pose_view.render_pose(name, self.format_pose_text(pose))
+        pending, self._pending_pose_copy = self._pending_pose_copy, None
+        if pending is not None:
+            self._copy_sampled_pose(pending)
 
     def refresh_external_localization(self) -> None:
         try:
@@ -945,25 +966,6 @@ class MainWindow(RoundedMainWindow):
         self.device_pose_view.render_localization(
             self.format_external_localization_text(position)
         )
-
-    def _refresh_single_robot_pose(self, robot_name: str) -> None:
-        pose = self._get_current_pose(robot_name)
-        if pose is None:
-            self.robot_pose_cache[robot_name] = None
-            self.device_pose_view.render_pose(robot_name, "--")
-            return
-
-        self.robot_pose_cache[robot_name] = pose
-        self.device_pose_view.render_pose(robot_name, self.format_pose_text(pose))
-
-    def _get_current_pose(self, robot_name: str) -> list[float] | None:
-        try:
-            state = self._services.robot_query.try_read_state(robot_name)
-            if state is None:
-                return self.robot_pose_cache.get(robot_name)
-            return state.pose.to_list()
-        except Exception:
-            return None
 
     def _read_current_arm_pose_for_form(self, arm: str) -> list[float]:
         state = self._services.robot_query.try_read_state(arm)
@@ -1009,13 +1011,16 @@ class MainWindow(RoundedMainWindow):
         )
 
     def copy_robot_pose(self, robot_name: str) -> None:
+        if self.robot_pose_cache.get(robot_name) is None and self.pose_timer.isActive():
+            self._pending_pose_copy = robot_name
+            self._pose_poller.request()
+            return
+        self._copy_sampled_pose(robot_name)
+
+    def _copy_sampled_pose(self, robot_name: str) -> None:
         pose = self.robot_pose_cache.get(robot_name)
         if pose is None:
-            self._refresh_single_robot_pose(robot_name)
-            pose = self.robot_pose_cache.get(robot_name)
-
-        if pose is None:
-            self._notifications.warning(f"{robot_name.upper()} 位姿不可用")
+            self._notifications.warning(f"{robot_name.upper()} 位姿不可用", modal=False)
             return
 
         pose_text = f"[{', '.join([f'{v:.6f}' for v in pose])}]"
@@ -1857,7 +1862,7 @@ class MainWindow(RoundedMainWindow):
             if display_list is not None:
                 display_list.finish_execution()
             self._set_trajectory_buttons_enabled(True)
-            self._resume_pose_refresh()
+            self._render_execution_state()
             self._notifications.warning("提交执行失败")
 
     def toggle_pause(self) -> None:
@@ -1900,11 +1905,12 @@ class MainWindow(RoundedMainWindow):
             display_list.finish_execution()
         self._execution_display_list = self.workflow_view.sequence_list
         self._set_trajectory_buttons_enabled(True)
-        self._resume_pose_refresh()
-        self.refresh_arm_poses()
 
     def _render_execution_state(self) -> None:
+        if self.startup_state is GuiStartupState.CLOSED:
+            return
         state = self._execution_view_model.snapshot()
+        self._sync_pose_refresh(state.active)
         self.device_control_view.set_execution_active(state.active)
         if self._end_effector_controls is not None:
             self._end_effector_controls.setEnabled(bool(self.settings.end_effectors.mounts))
@@ -2279,13 +2285,14 @@ class MainWindow(RoundedMainWindow):
         self._notifications.begin_shutdown()
         self._notifications.info("应用正在关闭，后台资源将按顺序释放...")
         self._startup_begin_timer.stop()
+        self._unsubscribe_execution()
+        self._pause_pose_refresh()
+        self._pose_poller.prepare_shutdown()
         self._teaching_controller.prepare_shutdown()
         self._end_effector_status.prepare_shutdown()
         execution_state = self._execution_view_model.snapshot()
         if execution_state.active:
             self._execution_view_model.cancel()
-        if self.pose_timer is not None:
-            self.pose_timer.stop()
         camera_thread = self._camera_test_thread
         if camera_thread is not None and camera_thread.isRunning():
             camera_thread.requestInterruption()
@@ -2298,6 +2305,7 @@ class MainWindow(RoundedMainWindow):
 
     def shutdown_after_event_loop(self) -> None:
         """Join GUI workers before their Qt owners and services are destroyed."""
+        self._pose_poller.shutdown()
         self._teaching_controller.shutdown()
         self._end_effector_status.shutdown()
         hardware_thread = self._hardware_startup_thread

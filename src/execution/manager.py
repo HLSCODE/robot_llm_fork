@@ -109,12 +109,14 @@ class ExecutionHandle:
         lease: ResourceLease | None,
         listener: ExecutionListener | None,
         worker_factory: ExecutionWorkerFactory,
+        state_changed: Callable[[], None] | None = None,
     ) -> None:
         self.run_id = run_id
         self._origin = origin
         self._lock = RLock()
         self._control = ExecutionControl()
         self._listener = listener
+        self._state_changed = state_changed
         self._lease = lease
         self._launched = Event()
         self._state = ExecutionState.STARTING
@@ -347,6 +349,10 @@ class ExecutionHandle:
                 return
             listener = self._listener
             origin = self._origin
+        if self._state_changed is not None and (
+            expected_state is not None or event_type is ExecutionEventType.ACCEPTED
+        ):
+            self._state_changed()
         if listener is None:
             return
 
@@ -406,7 +412,29 @@ class ExecutionManager:
         self._limit = max_concurrent_tasks
         self._lock = RLock()
         self._runs: dict[str, _Slot] = {}
+        self._state_listeners: dict[str, Callable[[], None]] = {}
         self._stopping = 0
+
+    def subscribe_state_changes(self, listener: Callable[[], None]) -> Callable[[], None]:
+        """Signal snapshot invalidation for all origins, without forwarding run-local events."""
+        token = uuid4().hex
+        with self._lock:
+            self._state_listeners[token] = listener
+
+        def unsubscribe() -> None:
+            with self._lock:
+                self._state_listeners.pop(token, None)
+
+        return unsubscribe
+
+    def _notify_state_changed(self) -> None:
+        with self._lock:
+            listeners = tuple(self._state_listeners.values())
+        for listener in listeners:
+            try:
+                listener()
+            except Exception:
+                logger.exception("Execution state listener failed")
 
     @contextmanager
     def block_submissions(self) -> Iterator[None]:
@@ -485,6 +513,7 @@ class ExecutionManager:
                     lease,
                     listener,
                     self._worker_factory,
+                    state_changed=self._notify_state_changed,
                 )
             except Exception:
                 if lease is not None:
