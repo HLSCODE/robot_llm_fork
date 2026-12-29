@@ -1561,9 +1561,9 @@ WebSocket 返回；服务端内部日志仍记录诊断上下文。
 
 #### `VISION_MENISCUS` 的模拟检测
 
-动作参数 `simulate_detection` 为布尔值，默认 `false`，此时 `camera_name` 必填。显式设置为 `true` 时可省略相机；此节点不取帧、不推理，每次独立随机判断是否需要补液。画面方向和未检出策略不参与模拟，其他节点不受影响。开关保存在动作参数中，不是 `execute_task` 的请求参数。
+动作参数 `simulate_detection` 为布尔值，默认 `false`，此时 `camera_name` 必填。显式设置为 `true` 时可省略相机；此节点不取帧、不推理。动作参数 `simulation_result` 可选 `random`（默认，每次独立随机判断）、`refill`（固定「需要补液」）或 `sufficient`（固定「不需要补液」）。画面方向和未检出策略不参与模拟，其他节点不受影响。开关和返回方式保存在动作参数中，不是 `execute_task` 的请求参数。
 
-按[流程节点输出](workflow-outputs.md#离心管液面检测)配置导出。选择「全部结果」时，`simulated=true` 且 `method="random_decision"` 表示随机判断，实测高度为 `null`；只选 `/result` 时仅返回判断文字。执行结束时读取 `execution_finished.outputs`，查询已保存任务时读取 `run_status.result.outputs`。
+按[流程节点输出](workflow-outputs.md#离心管液面检测)配置导出。选择「全部结果」时，模拟检测返回 `simulated=true`，`method` 为 `random_decision`（随机）或 `fixed_decision`（固定），实测高度为 `null`；只选 `/result` 时仅返回判断文字。执行结束时读取 `execution_finished.outputs`，查询已保存任务时读取 `run_status.result.outputs`。
 
 #### `MOVE_TO_POINT` 的结构特点
 

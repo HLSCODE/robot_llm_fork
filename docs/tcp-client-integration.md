@@ -255,9 +255,11 @@ uv run --env-file .env python examples/network/tcp-task-client.py --host robot.e
 
 未检出时保留 `decision` 键并返回 JSON 空值。相机、模型或标定故障仍会导致任务失败。检测动作只返回判断，不执行加液。
 
-联调时可在要测试的液面检测节点上勾选「模拟检测」并重新保存任务，`task.run` 无需传入新参数。每次执行该节点随机返回上述两种非空判断之一，不取帧、不推理。查询和同一请求的去重重试不会重新随机。其他动作仍照常执行。
+联调时，在流程的液面检测节点上勾选「模拟检测」，选择「模拟返回」并重新保存任务。默认「随机返回」在每次执行时独立判断；也可选「固定返回：需要补液」或「固定返回：不需要补液」来重复测试指定分支。以上配置均不取帧、不推理，其他动作仍照常执行。返回方式由节点决定，不是 `task.run` 的请求参数。查询和同一请求的去重重试不会重新执行；修改任务后请用新的 `request_id` 发起测试。
 
-单独导出 `/result` 无法区分模拟和实测。需要区分时选「全部结果」，例如输出名为 `liquid`：`result.outputs.liquid.simulated=true` 且 `method="random_decision"` 表示随机判断。此时 `height_px=null`、`detected=false`、`fallback_used=false`，`refill` 与 `sufficient` 仍对应返回的文字判断。详见[液面检测输出](workflow-outputs.md#离心管液面检测)。
+**返回方式不改变输出路径。** 例如固定返回「需要补液」时，选择 `/result` 并命名为 `decision`，读取 `result.outputs.decision`；选择「全部结果」并命名为 `vision_result`，则读取 `result.outputs.vision_result.result`。服务端不会自动添加 `decision` 字段。
+
+单独导出 `/result` 无法区分模拟和实测。选择「全部结果」时，模拟检测返回 `simulated=true`，`method` 为 `random_decision`（随机）或 `fixed_decision`（固定）。两者均为 `height_px=null`、`detected=false`、`fallback_used=false`，`refill` 与 `sufficient` 仍对应返回的文字判断。详见[液面检测输出](workflow-outputs.md#离心管液面检测)。
 
 如需布尔值，可单独导出 `/refill` 或 `/sufficient`。未检出时两者默认都是 `null`。可通过「未检出时的布尔值」或单次请求的 `on_not_detected` 指定布尔值。该参数只在实际检测未检出时生效，不改变 `/result` 的文字结果，也不会覆盖模拟判断。
 

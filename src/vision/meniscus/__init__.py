@@ -11,11 +11,11 @@ def refill_decision(height_px: float, threshold_px: float) -> tuple[bool, str]:
     return refill, _refill_text(refill)
 
 
-def simulated_decision(refill: bool) -> dict[str, object]:
+def simulated_decision(refill: bool, *, fixed: bool = False) -> dict[str, object]:
     """Keep all selectable fields present without inventing a measured liquid level."""
     return {
         "simulated": True,
-        "method": "random_decision",
+        "method": "fixed_decision" if fixed else "random_decision",
         "refill": refill,
         "sufficient": not refill,
         "result": _refill_text(refill),

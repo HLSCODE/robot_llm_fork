@@ -35,6 +35,7 @@ from ...domain.action_schema import (
     ActionFieldSchema,
     ActionTypeSchema,
     MENISCUS_SIMULATION,
+    MENISCUS_SIMULATION_RESULT,
     get_action_schema,
     get_action_fields,
     validate_action_parameters,
@@ -1043,25 +1044,22 @@ class SchemaActionForm(QWidget):
     def _bind_meniscus_fields(self) -> None:
         simulation = self._field_widgets[MENISCUS_SIMULATION]
         assert isinstance(simulation, QCheckBox)
-        simulation.setText("随机判断，不采集图像")
-        simulation.setToolTip("仅模拟此动作，每次执行都重新随机判断。其他设备仍按原流程运行。")
+        simulation.setText("不采集图像，不执行推理")
+        simulation.setToolTip("仅模拟此动作的补液判断，其他设备仍按原流程运行。")
+        result = self._field_widgets[MENISCUS_SIMULATION_RESULT]
+        result.setToolTip("随机返回时，每次执行独立判断；固定返回时，每次都返回所选结果。")
 
         def sync(simulated: bool) -> None:
             # Keep the existing widgets and their values when switching back to measurement.
+            self._fields_layout.setRowVisible(result, simulated)
             self._field_schemas["camera_name"]["required"] = not simulated
             for name in ("camera_name", "upright", "on_not_detected"):
                 widget = self._field_widgets[name]
                 widget.setEnabled(not simulated)
+                self._fields_layout.setRowVisible(widget, not simulated)
                 if simulated:
                     self._set_field_invalid(widget, False)
-                label = self._fields_layout.labelForField(widget)
-                if label is not None:
-                    label.setEnabled(not simulated)
-                    for part in label.findChildren(QLabel):
-                        if part.objectName() == "requiredFieldIndicator":
-                            part.setVisible(not simulated)
-                        else:
-                            set_theme_role(part, "muted" if simulated else None)
+            self.content_size_changed.emit()
 
         simulation.toggled.connect(sync)
         sync(simulation.isChecked())

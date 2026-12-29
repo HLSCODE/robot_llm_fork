@@ -22,6 +22,7 @@ class ActionSchemaTests(unittest.TestCase):
         simulation = validate_action_parameters(kind, {"simulate_detection": True})
         self.assertTrue(simulation.is_valid, simulation.message)
         self.assertNotIn("camera_name", simulation.parameters)
+        self.assertEqual(simulation.parameters["simulation_result"], "random")
         for params in ({}, {"simulate_detection": False}, {"camera_name": " "}):
             with self.subTest(params=params):
                 self.assertEqual(
@@ -33,6 +34,22 @@ class ActionSchemaTests(unittest.TestCase):
                 self.assertEqual(
                     {i.field for i in result.issues}, {"simulate_detection", "camera_name"}
                 )
+
+    def test_meniscus_simulation_result_is_a_closed_choice_not_an_opt_in(self):
+        kind = ActionType.VISION_MENISCUS
+        for mode in ("random", "refill", "sufficient"):
+            with self.subTest(mode=mode):
+                params = {"simulation_result": mode}
+                self.assertEqual(validate_action_parameters(kind, params).issues[0].field, "camera_name")
+                result = validate_action_parameters(kind, {**params, "simulate_detection": True})
+                self.assertTrue(result.is_valid, result.message)
+                self.assertEqual(result.parameters["simulation_result"], mode)
+        for mode in ("", "unknown", None, True, []):
+            with self.subTest(mode=mode):
+                result = validate_action_parameters(
+                    kind, {"simulate_detection": True, "simulation_result": mode}
+                )
+                self.assertEqual([issue.field for issue in result.issues], ["simulation_result"])
 
     def test_arm_speed_is_optional_and_validated_for_all_arm_move_modes(self):
         for target in (

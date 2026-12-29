@@ -12,7 +12,7 @@ from ...domain.action_schema import pending_target_fields
 from ..icons import IconName
 from ..toolbars import IconToolButton
 from .action_list import action_library_icon, start_action_drag
-from .workflow_canvas.tokens import action_display_name
+from .workflow_canvas.tokens import action_display_name, simulated_detection_hint
 
 
 ACTION_LIBRARY_CATEGORIES: tuple[tuple[ActionType, str], ...] = (
@@ -136,7 +136,8 @@ class ActionCategoryTree(QTreeWidget):
                 item.setFirstColumnSpanned(True)
                 item.setSizeHint(0, QSize(0, 36))
                 item.setIcon(0, action_library_icon(self, action))
-                item.setToolTip(0, f"{title}\n类型：{action.type.value}\n双击插入，拖入画布")
+                detail = simulated_detection_hint(action) or f"类型：{action.type.value}"
+                item.setToolTip(0, f"{title}\n{detail}\n双击插入，拖入画布")
                 if pending:
                     item.setToolTip(0, f"{action.name}\n目标待配置：{', '.join(pending)}\n请编辑动作后再执行；工作流中的副本需分别补全")
                 self._action_items[action.id] = item

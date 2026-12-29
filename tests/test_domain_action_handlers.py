@@ -385,14 +385,53 @@ class VisionActionHandlerTests(unittest.TestCase):
         self.assertFalse(devices.mock_calls)
         measure.assert_not_called()
 
+    def test_fixed_meniscus_is_repeatable_without_randomness_camera_or_fallback(self):
+        runtime, devices, measure = Mock(), Mock(), Mock()
+        handler = MeniscusActionHandler(devices, measure, runtime)
+        with patch("src.execution.handlers.vision.choice") as choose:
+            for mode, refill, text in (
+                ("refill", True, "需要补液"),
+                ("sufficient", False, "不需要补液"),
+            ):
+                params = {
+                    "simulate_detection": True,
+                    "simulation_result": mode,
+                    "on_not_detected": "sufficient" if refill else "refill",
+                }
+                for _ in range(2):
+                    result = handler(params, self.context)
+                    self.assertTrue(result.successful)
+                    out = result.outputs
+                    self.assertTrue(out["simulated"])
+                    self.assertEqual(out["method"], "fixed_decision")
+                    self.assertEqual(out["result"], text)
+                    self.assertIs(out["refill"], refill)
+                    self.assertIs(out["sufficient"], not refill)
+                    self.assertFalse(out["detected"])
+                    self.assertFalse(out["fallback_used"])
+                    self.assertIsNone(out["height_px"])
+                    self.assertEqual(out["frames_processed"], 0)
+                    self.assertEqual(out["inference_count"], 0)
+                    self.assertIn("固定", self.logs[-1][0])
+                    self.assertIn(text, self.logs[-1][0])
+        choose.assert_not_called()
+        self.assertFalse(runtime.mock_calls)
+        self.assertFalse(devices.mock_calls)
+        measure.assert_not_called()
+
     def test_meniscus_bad_simulation_flag_is_rejected_and_cancel_still_applies(self):
         runtime, measure = Mock(), Mock()
         handler = MeniscusActionHandler(self.runtime, measure, runtime)
         invalid = handler({"simulate_detection": "false", "camera_name": "right"}, self.context)
         self.assertEqual(invalid.code, ActionResultCode.INVALID_PARAMETERS)
+        for mode in ("unknown", [], None):
+            invalid = handler({"simulate_detection": True, "simulation_result": mode}, self.context)
+            self.assertEqual(invalid.code, ActionResultCode.INVALID_PARAMETERS)
         self.context.control.cancel()
         with self.assertRaises(ActionCancelledError):
             handler({"simulate_detection": True}, self.context)
+        with self.assertRaises(ActionCancelledError):
+            handler({"simulate_detection": True, "simulation_result": "refill"}, self.context)
         self.assertFalse(runtime.mock_calls)
         measure.assert_not_called()
 
@@ -416,7 +455,12 @@ class VisionActionHandlerTests(unittest.TestCase):
         handler = MeniscusActionHandler(self.runtime, measure, runtime)
         with patch("src.execution.handlers.vision.choice") as choose:
             result = handler(
-                {"camera_name": "right", "upright": True, "simulate_detection": False},
+                {
+                    "camera_name": "right",
+                    "upright": True,
+                    "simulate_detection": False,
+                    "simulation_result": "sufficient",
+                },
                 self.context,
             )
         choose.assert_not_called()

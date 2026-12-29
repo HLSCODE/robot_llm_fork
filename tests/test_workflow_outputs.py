@@ -266,14 +266,14 @@ def test_optional_last_missing_does_not_reuse_an_earlier_measurement(services):
     assert result.outputs == {} and result.outputs_complete
 
 
-def random_meniscus(services, output):
+def simulated_meniscus(services, output, *, mode="random"):
     return SequenceItem(
         "tube",
         ActionDefinition(
             "tube",
             "液面模拟",
             ActionType.VISION_MENISCUS,
-            {"simulate_detection": True},
+            {"simulate_detection": True, "simulation_result": mode},
             robot_profile_id=services.composition.robot_profile_id,
         ),
         output=output,
@@ -281,7 +281,7 @@ def random_meniscus(services, output):
 
 
 def test_random_meniscus_repeats_per_iteration_not_per_query_or_retry(services):
-    node = random_meniscus(services, NodeOutput("decision", "/result", "all"))
+    node = simulated_meniscus(services, NodeOutput("decision", "/result", "all"))
     workflow = document(services, [LoopBlock("loop", [node], 3)])
     services.composition.save_workflow("measure", workflow, origin="test")
     ready = services.workflow_preflight.check(services.workflow_compiler.compile(workflow))
@@ -458,9 +458,15 @@ def test_tcp_final_event_and_status_query_return_same_business_outputs(services)
     services.composition.save_workflow("measure", workflow, origin="test")
     services.composition.save_workflow(
         "random",
-        document(services, [random_meniscus(services, NodeOutput("liquid"))]),
+        document(services, [simulated_meniscus(services, NodeOutput("liquid"))]),
         origin="test",
     )
+    for mode, output in (
+        ("refill", NodeOutput("decision", "/result")),
+        ("sufficient", NodeOutput("vision_result")),
+    ):
+        node = simulated_meniscus(services, output, mode=mode)
+        services.composition.save_workflow(mode, document(services, [node]), origin="test")
 
     async def scenario():
         access = ServerAccessController("", security_enabled=False, control_lease_seconds=30)
@@ -485,6 +491,20 @@ def test_tcp_final_event_and_status_query_return_same_business_outputs(services)
             await writer.drain()
             return json.loads(await asyncio.wait_for(reader.readline(), 3))
 
+        async def run_simulated(task, fallback):
+            accepted = await send(
+                "task.run", f"{task}-one", task=task, on_not_detected=fallback
+            )
+            assert accepted["ok"], accepted
+            while True:
+                event = json.loads(await asyncio.wait_for(reader.readline(), 3))
+                if event["event"] == "run.finished":
+                    break
+            assert event["status"] == "succeeded" and event["result"]["outputs_complete"]
+            queried = await send("run.status", f"{task}-query", run_id=accepted["run_id"])
+            assert queried["result"] == event["result"]
+            return event["result"]["outputs"]
+
         try:
             assert (await send("control.acquire", "control"))["ok"]
             with patch.object(
@@ -508,20 +528,19 @@ def test_tcp_final_event_and_status_query_return_same_business_outputs(services)
             assert queried["result"] == finished["result"]
 
             with patch("src.execution.handlers.vision.choice", return_value=False):
-                accepted = await send(
-                    "task.run", "random-one", task="random", on_not_detected="refill"
-                )
-                assert accepted["ok"], accepted
-                while True:
-                    event = json.loads(await asyncio.wait_for(reader.readline(), 3))
-                    if event["event"] == "run.finished":
-                        break
-            liquid = event["result"]["outputs"]["liquid"]
+                liquid = (await run_simulated("random", "refill"))["liquid"]
             assert liquid["simulated"] and liquid["result"] == "不需要补液"
+            assert liquid["method"] == "random_decision"
             assert liquid["sufficient"] and not liquid["refill"] and not liquid["fallback_used"]
             assert liquid["height_px"] is None
-            queried = await send("run.status", "random-query", run_id=accepted["run_id"])
-            assert queried["result"] == event["result"]
+
+            with patch("src.execution.handlers.vision.choice") as choose:
+                assert await run_simulated("refill", "sufficient") == {"decision": "需要补液"}
+                fixed = (await run_simulated("sufficient", "refill"))["vision_result"]
+                choose.assert_not_called()
+            assert fixed["simulated"] and fixed["method"] == "fixed_decision"
+            assert fixed["result"] == "不需要补液" and fixed["sufficient"] and not fixed["refill"]
+            assert not fixed["fallback_used"] and fixed["height_px"] is None
         finally:
             writer.close()
             await writer.wait_closed()

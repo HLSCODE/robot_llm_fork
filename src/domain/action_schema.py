@@ -185,6 +185,12 @@ def _variant(
 
 
 MENISCUS_SIMULATION = "simulate_detection"
+MENISCUS_SIMULATION_RESULT = "simulation_result"
+MENISCUS_SIMULATION_RESULTS = {
+    "random": "随机返回",
+    "refill": "固定返回：需要补液",
+    "sufficient": "固定返回：不需要补液",
+}
 MENISCUS_MISSING_POLICIES = {
     "unknown": "不作判断（返回空值）",
     "refill": "需要补液",
@@ -922,6 +928,15 @@ _ACTION_SCHEMAS: dict[str, ActionTypeSchema] = {
         ),
         "fields": {
             MENISCUS_SIMULATION: _field("boolean", "模拟检测", default=False),
+            MENISCUS_SIMULATION_RESULT: _field(
+                "select",
+                "模拟返回",
+                options=[
+                    {"value": key, "label": label}
+                    for key, label in MENISCUS_SIMULATION_RESULTS.items()
+                ],
+                default="random",
+            ),
             "camera_name": _field(
                 "select", "检测相机", options_source="all_cameras", required=True
             ),

@@ -81,6 +81,7 @@ def test_meniscus_editor_uses_logical_camera_and_offers_measurement_fields(appli
     camera.setCurrentIndex(camera.findData("right"))
     assert dialog.action_form.parameters() == {
         "simulate_detection": False,
+        "simulation_result": "random",
         "camera_name": "right",
         "upright": False,
         "on_not_detected": "unknown",
@@ -114,8 +115,11 @@ def test_simulated_detection_can_be_saved_without_camera_and_requires_one_when_u
     )
     form = dialog.action_form
     fields = form._field_widgets
+    assert fields["simulation_result"].isHidden()
     assert form.mark_missing_required_fields() == ("camera_name",)
     fields["simulate_detection"].click()
+    assert not fields["simulation_result"].isHidden()
+    assert fields["simulation_result"].currentData() == "random"
     assert not form.mark_missing_required_fields()
     assert not fields["camera_name"].property("validationState")
     assert "camera_name" not in form.parameters()
@@ -130,6 +134,7 @@ def test_simulated_detection_can_be_saved_without_camera_and_requires_one_when_u
     toggle = form._field_widgets["simulate_detection"]
     assert toggle.isChecked() and not form._field_widgets["camera_name"].isEnabled()
     toggle.click()
+    assert form._field_widgets["simulation_result"].isHidden()
     assert form.mark_missing_required_fields() == ("camera_name",)
     restored.deleteLater()
 
@@ -143,13 +148,51 @@ def test_meniscus_simulation_retains_measurement_settings(application):
         allow_node_output=True,
     )
     form = dialog.action_form
-    for checked in (True, False):
+    choice = form._field_widgets["simulation_result"]
+    for step, checked in enumerate((True, False, True)):
         form._field_widgets["simulate_detection"].click()
+        if step == 0:
+            choice.setCurrentIndex(choice.findData("refill"))
         for name in params:
             assert form._field_widgets[name].isEnabled() is not checked
-        assert form.parameters() == {**params, "simulate_detection": checked}
+            assert form._field_widgets[name].isHidden() is checked
+        assert form.parameters() == {
+            **params, "simulate_detection": checked, "simulation_result": "refill",
+        }
         assert dialog.output_editor.enabled.isEnabled()
     dialog.deleteLater()
+
+
+@pytest.mark.parametrize("mode, label", [
+    ("random", "随机返回"),
+    ("refill", "固定返回：需要补液"),
+    ("sufficient", "固定返回：不需要补液"),
+])
+def test_simulated_result_roundtrips_and_is_visible_in_tooltips(application, mode, label):
+    kind = ActionType.VISION_MENISCUS
+    dialog = ActionConfigDialog(
+        kind, {"name": "检测", "parameters": {"simulate_detection": True}},
+        allow_node_output=True, node_output=NodeOutput("decision", "/result"),
+    )
+    choice = dialog.action_form._field_widgets["simulation_result"]
+    assert choice.currentData() == "random"
+    choice.setCurrentIndex(choice.findData(mode))
+    assert choice.currentText() == label
+    dialog._validate_and_accept()
+    definition = dialog.get_action_definition()
+    assert definition.parameters["simulation_result"] == mode
+    assert dialog.get_node_output() == NodeOutput("decision", "/result")
+    restored = ActionConfigDialog(kind, definition.to_dict())
+    restored_choice = restored.action_form._field_widgets["simulation_result"]
+    assert not restored_choice.isHidden() and restored_choice.currentText() == label
+    tree = ActionCategoryTree()
+    tree.render_actions([definition])
+    assert tree.reveal_action(definition.id)
+    assert label in tree.currentItem().toolTip(0)
+    card = WorkflowNodeItem("n", SequenceItem("n", definition))
+    assert label in card.toolTip()
+    for widget in (dialog, restored, tree, card):
+        widget.deleteLater()
 
 
 def test_simulated_meniscus_is_identifiable_without_renaming_the_action(application):

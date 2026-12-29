@@ -81,6 +81,7 @@ from .tokens import (
     control_flow_colors,
     contrasting_text,
     is_simulated_detection,
+    simulated_detection_hint,
     subworkflow_colors,
 )
 
@@ -1571,8 +1572,8 @@ class WorkflowNodeItem(QGraphicsObject):
                 f"并行 · {len(entry.branches)} 个分支\n"
                 f"共 {action_count} 个控制流节点，全部分支完成后汇合"
             )
-        if is_simulated_detection(entry.definition):
-            return f"{action_display_name(entry.definition)}\n随机返回补液判断，不采集图像"
+        if hint := simulated_detection_hint(entry.definition):
+            return f"{action_display_name(entry.definition)}\n{hint}"
         parameters = ", ".join(
             f"{name}={value}" for name, value in list(entry.definition.parameters.items())[:5]
         )

@@ -13,7 +13,11 @@ from enum import Enum
 from PySide6.QtGui import QColor, QFont, QPalette
 from PySide6.QtWidgets import QApplication
 
-from ....domain.action_schema import simulates_meniscus
+from ....domain.action_schema import (
+    MENISCUS_SIMULATION_RESULT,
+    MENISCUS_SIMULATION_RESULTS,
+    simulates_meniscus,
+)
 from ....domain.models import ActionDefinition, ActionType, SequenceItemStatus
 
 
@@ -174,6 +178,14 @@ SIMULATION_BADGE = QColor("#fbbf24")
 
 def is_simulated_detection(action: ActionDefinition) -> bool:
     return action.type is ActionType.VISION_MENISCUS and simulates_meniscus(action.parameters)
+
+
+def simulated_detection_hint(action: ActionDefinition) -> str:
+    if not is_simulated_detection(action):
+        return ""
+    mode = action.parameters.get(MENISCUS_SIMULATION_RESULT, "random")
+    label = MENISCUS_SIMULATION_RESULTS.get(str(mode), "模拟返回选项无效")
+    return f"{label}，不采集图像"
 
 
 def action_display_name(action: ActionDefinition) -> str:

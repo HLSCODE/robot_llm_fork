@@ -15,6 +15,8 @@ from ...devices.runtime.ids import CAMERA, ROBOT_SYSTEM
 from ...domain.action_schema import (
     MENISCUS_MISSING_POLICIES,
     MENISCUS_SIMULATION,
+    MENISCUS_SIMULATION_RESULT,
+    MENISCUS_SIMULATION_RESULTS,
     simulates_meniscus,
 )
 from ...domain.outputs import OutputDataError
@@ -84,8 +86,18 @@ class MeniscusActionHandler:
             )
         if simulates_meniscus(parameters):
             context.checkpoint()
-            decision = simulated_decision(choice((True, False)))
-            context.log(f"模拟液面检测（随机，未采集图像）：{decision['result']}", "warning")
+            mode = parameters.get(MENISCUS_SIMULATION_RESULT, "random")
+            if not isinstance(mode, str) or mode not in MENISCUS_SIMULATION_RESULTS:
+                return context.failure(
+                    ActionResultCode.INVALID_PARAMETERS,
+                    "模拟返回选项无效",
+                    operation=operation,
+                )
+            fixed = mode != "random"
+            simulated_refill = mode == "refill" if fixed else choice((True, False))
+            decision = simulated_decision(simulated_refill, fixed=fixed)
+            label = "固定" if fixed else "随机"
+            context.log(f"模拟液面检测（{label}，未采集图像）：{decision['result']}", "warning")
             return context.success(operation=operation, outputs=decision)
 
         name = parameters.get("camera_name")

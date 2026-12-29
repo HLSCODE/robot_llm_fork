@@ -119,7 +119,10 @@ def test_empty_editor_slots_are_only_allowed_in_drafts(services, entry, message)
 def test_only_measured_meniscus_nodes_claim_the_camera_in_parallel(services):
     kind = ActionType.VISION_MENISCUS
     mock_a = action("mock-a", kind, {"simulate_detection": True})
-    mock_b = action("mock-b", kind, {"simulate_detection": True, "camera_name": "right"})
+    mock_b = action(
+        "mock-b", kind,
+        {"simulate_detection": True, "simulation_result": "refill", "camera_name": "right"},
+    )
     real = action("measured", kind, {"camera_name": "right"})
     plan = services.workflow_compiler.compile(document(fork(mock_a, mock_b))).plan
     assert services.execution.required_resources(plan) == ()
