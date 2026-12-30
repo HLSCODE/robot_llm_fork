@@ -483,6 +483,7 @@ class RobotConfiguration:
     realman: RealManRobotSettings
     tianji: TianjiRobotSettings
     trajectory_directory: str = ""
+    rack_pvt_directory: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -1283,15 +1284,16 @@ class ApplicationSettings:
         """Return the aggregate passed to the selected robot provider."""
         from .data_paths import ApplicationDataPaths
 
+        paths = ApplicationDataPaths.from_settings(self.data, self.robot_profile_id())
+        cache = paths.profile_root / "runtime" / "pvt_cache"
+        # A custom teaching directory must never expose or own the rack files.
+        overlaps_recordings = cache.resolve().is_relative_to(paths.trajectories_directory)
         return RobotConfiguration(
             common=self.robot,
             realman=self.robot_realman,
             tianji=self.robot_tianji,
-            trajectory_directory=str(
-                ApplicationDataPaths.from_settings(
-                    self.data, self.robot_profile_id(),
-                ).trajectories_directory
-            ),
+            trajectory_directory=str(paths.trajectories_directory),
+            rack_pvt_directory="" if overlaps_recordings else str(cache),
         )
 
     def robot_profile_id(self) -> str:

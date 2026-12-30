@@ -158,7 +158,8 @@ class RackHandler:
                                 "rack.prepare",
                                 lambda: robot.prepare_rack_motion(
                                     selected.geometry, calibration, selected.index,
-                                    options.velocity_percent, stop_requested=stop_requested,
+                                    options.velocity_percent, picking=not selected.placing,
+                                    stop_requested=stop_requested,
                                 ),
                             )
                             speed = min(options.velocity_percent, calibration.max_velocity_percent)
@@ -176,7 +177,10 @@ class RackHandler:
                     else:
                         if isinstance(robot, RackMotion):
                             raise ValueError("七轴试管架未完成标定，拒绝普通直线运动")
-                        pose = selected.geometry.pose(selected.index, above=stage != "下探")
+                        if stage == "抬升" and not selected.placing:
+                            pose = selected.geometry.pick_lift_pose(selected.index)
+                        else:
+                            pose = selected.geometry.pose(selected.index, above=stage != "下探")
                         arm = ArmId.parse(selected.geometry.arm)
                         target = CartesianPose.from_iterable(pose)
                         context.invoke(

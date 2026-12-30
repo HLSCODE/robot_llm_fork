@@ -21,7 +21,7 @@ from .recording import TianjiTrajectoryRecorder
 
 
 class TianjiDriver(Protocol):
-    def confirm_standstill(self) -> bool: ...
+    def confirm_standstill(self, *, teaching_arm: str | None = None) -> bool: ...
 
     def check_rack_feedback(self, arm: str) -> None: ...
 
@@ -34,7 +34,7 @@ class TianjiDriver(Protocol):
     def prepare_rack_motion(
         self, geometry: FourCornerRackGeometry, calibration: RackJointCalibration,
         index: int, velocity_percent: int,
-        *, stop_requested: Callable[[], bool] | None = None,
+        *, picking: bool = False, stop_requested: Callable[[], bool] | None = None,
     ) -> PreparedRackMotion: ...
 
     def move_to_pose(
@@ -102,6 +102,9 @@ class TianjiRobotAdapter:
 
     def confirm_standstill(self) -> bool:
         return self._driver.confirm_standstill()
+
+    def confirm_teaching_standstill(self, arm: ArmId) -> bool:
+        return self._driver.confirm_standstill(teaching_arm=self._arm_key(arm))
 
     def stop(self, mode: StopMode) -> None:
         if mode not in self.supported_stop_modes:
@@ -238,10 +241,11 @@ class TianjiRobotAdapter:
     def prepare_rack_motion(
         self, geometry: FourCornerRackGeometry, calibration: RackJointCalibration,
         index: int, velocity_percent: int,
-        *, stop_requested: Callable[[], bool] | None = None,
+        *, picking: bool = False, stop_requested: Callable[[], bool] | None = None,
     ) -> PreparedRackMotion:
         return self._driver.prepare_rack_motion(
-            geometry, calibration, index, velocity_percent, stop_requested=stop_requested,
+            geometry, calibration, index, velocity_percent,
+            picking=picking, stop_requested=stop_requested,
         )
 
     def move_to_pose(

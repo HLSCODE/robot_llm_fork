@@ -5,6 +5,7 @@ import logging
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from threading import RLock
+from time import monotonic
 from typing import TYPE_CHECKING, Protocol
 
 from ....domain.tube_rack import FourCornerRackGeometry, RackJointCalibration
@@ -22,7 +23,7 @@ class TianjiSdkRuntime(Protocol):
 
     def initialize(self) -> None: ...
 
-    def confirm_standstill(self) -> bool: ...
+    def confirm_standstill(self, *, teaching_arm: str | None = None) -> bool: ...
 
     def rack_executor(self, arm: str) -> RackExecutor: ...
 
@@ -80,6 +81,7 @@ class TianjiRobotDriver:
         right_tool_transform: Sequence[Sequence[float]],
         joint_limits_rad: Sequence[Sequence[float]],
         trajectory_directory: str | Path | None = None,
+        rack_pvt_directory: str | Path | None = None,
         sdk_runtime: TianjiSdkRuntime | None = None,
         movej_tolerance: float = 0.01,
         movej_p_tolerance: float = 0.01,
@@ -115,6 +117,7 @@ class TianjiRobotDriver:
             right_tool_transform=right_tool_transform,
             joint_limits_rad=joint_limits_rad,
             trajectory_directory=trajectory_directory,
+            rack_pvt_directory=rack_pvt_directory,
             movej_tolerance=movej_tolerance,
             movej_p_tolerance=movej_p_tolerance,
             movel_tolerance=movel_tolerance,
@@ -133,7 +136,7 @@ class TianjiRobotDriver:
             self._closed = True
             raise
 
-    def confirm_standstill(self) -> bool:
+    def confirm_standstill(self, *, teaching_arm: str | None = None) -> bool:
         # SDK 0.2 quick_stop sends OnEMG_A/B, even when already stationary.
         # Never wait behind a pending motion to decide whether to issue it.
         left, right = self._arm_locks["A"], self._arm_locks["B"]
@@ -144,7 +147,9 @@ class TianjiRobotDriver:
                 return False
             try:
                 self._require_open()
-                return self._runtime.confirm_standstill()
+                if teaching_arm is None:
+                    return self._runtime.confirm_standstill()
+                return self._runtime.confirm_standstill(teaching_arm=teaching_arm)
             finally:
                 right.release()
         finally:
@@ -173,7 +178,7 @@ class TianjiRobotDriver:
     def prepare_rack_motion(
         self, geometry: FourCornerRackGeometry, calibration: RackJointCalibration,
         index: int, velocity_percent: int,
-        *, stop_requested: Callable[[], bool] | None = None,
+        *, picking: bool = False, stop_requested: Callable[[], bool] | None = None,
     ) -> PreparedRackMotion:
         arm = {"left": "A", "right": "B"}[geometry.arm]
         epoch = self._stop_epoch[arm]
@@ -185,7 +190,8 @@ class TianjiRobotDriver:
                 return epoch != self._stop_epoch[arm] or (stop_requested is not None and stop_requested())
 
             plan = executor.prepare(
-                geometry, calibration, index, velocity_percent, stop_requested=preflight_interrupted,
+                geometry, calibration, index, velocity_percent,
+                picking=picking, stop_requested=preflight_interrupted,
             )
 
         def run(
@@ -235,6 +241,7 @@ class TianjiRobotDriver:
         epoch = self._stop_epoch[sdk_arm]
         with self._arm_locks[sdk_arm]:
             self._require_open()
+            _log_motion_request(sdk_arm, "MoveL" if linear else "MoveJ_P", target, velocity_percent, blocking)
             if epoch != self._stop_epoch[sdk_arm]:
                 raise RuntimeError("停止后已取消排队的运动指令")
             if linear:
@@ -270,6 +277,7 @@ class TianjiRobotDriver:
         epoch = self._stop_epoch[arm]
         with self._arm_locks[arm]:
             self._require_open()
+            _log_motion_request(arm, "MoveJ", target, velocity_percent, blocking)
             if epoch != self._stop_epoch[arm]:
                 raise RuntimeError("停止后已取消排队的关节运动指令")
             self._runtime.move_joints(
@@ -418,12 +426,14 @@ class _OfficialTianjiSdkRuntime:
         right_tool_transform: Sequence[Sequence[float]],
         joint_limits_rad: Sequence[Sequence[float]],
         trajectory_directory: str | Path | None,
+        rack_pvt_directory: str | Path | None = None,
         movej_tolerance: float = 0.01,
         movej_p_tolerance: float = 0.01,
         movel_tolerance: float = 0.02,
         movel_step_tolerance: float = 0.02,
         run_trajectory_tolerance: float = 0.01,
     ) -> None:
+        self._rack_pvt_directory = Path(rack_pvt_directory) if rack_pvt_directory else None
         self._movej_tolerance = movej_tolerance
         self._movej_p_tolerance = movej_p_tolerance
         self._movel_tolerance = movel_tolerance
@@ -494,10 +504,11 @@ class _OfficialTianjiSdkRuntime:
     def initialize(self) -> None:
         self._client.initialize()
 
-    def confirm_standstill(self) -> bool:
+    def confirm_standstill(self, *, teaching_arm: str | None = None) -> bool:
         from .feedback import confirm_standstill
 
-        return confirm_standstill(self._client._session)
+        index = {"A": 0, "B": 1}[teaching_arm] if teaching_arm is not None else None
+        return confirm_standstill(self._client._session, teaching_index=index)
 
     def rack_executor(self, arm: str) -> RackExecutor:
         from .rack_execution import RackExecutor
@@ -506,7 +517,9 @@ class _OfficialTianjiSdkRuntime:
         planner = RackPlanner(
             self._client._session.kinematics, self._bases[arm], model_limits(self._joint_limits_rad),
         )
-        return RackExecutor(self._client, self._arm_type[arm], planner)
+        return RackExecutor(
+            self._client, self._arm_type[arm], planner, pvt_directory=self._rack_pvt_directory,
+        )
 
     def move_linear(
         self,
@@ -521,12 +534,15 @@ class _OfficialTianjiSdkRuntime:
         index = {"A": 0, "B": 1}[arm]
         label = ("左臂", "右臂")[index]
         try:
-            result = self._client.movel(
-                self._arm_type[arm],
-                self._pose_factory(pose),
-                vel=velocity_percent,
-                is_block=blocking,
-                tolerance=self._movel_tolerance if tolerance is None else min(self._movel_tolerance, tolerance),
+            result = _call_motion(
+                arm, "MoveL",
+                lambda: self._client.movel(
+                    self._arm_type[arm],
+                    self._pose_factory(pose),
+                    vel=velocity_percent,
+                    is_block=blocking,
+                    tolerance=self._movel_tolerance if tolerance is None else min(self._movel_tolerance, tolerance),
+                ),
             )
         except Exception:
             if blocking:
@@ -564,22 +580,28 @@ class _OfficialTianjiSdkRuntime:
     def move_joint_pose(
         self, arm: str, pose: Sequence[float], *, velocity_percent: int, blocking: bool
     ) -> None:
-        result = self._client.movej_p(
-            self._arm_type[arm], self._pose_factory(pose),
-            vel=velocity_percent, is_block=blocking,
-            tolerance=self._movej_p_tolerance,
+        result = _call_motion(
+            arm, "MoveJ_P",
+            lambda: self._client.movej_p(
+                self._arm_type[arm], self._pose_factory(pose),
+                vel=velocity_percent, is_block=blocking,
+                tolerance=self._movej_p_tolerance,
+            ),
         )
         _check_joint_result(arm, result)
 
     def move_joints(
         self, arm: str, joints: Sequence[float], *, velocity_percent: int, blocking: bool
     ) -> None:
-        result = self._client.movej(
-            self._arm_type[arm],
-            joints_deg=joints,
-            vel=velocity_percent,
-            is_block=blocking,
-            tolerance=self._movej_tolerance,
+        result = _call_motion(
+            arm, "MoveJ",
+            lambda: self._client.movej(
+                self._arm_type[arm],
+                joints_deg=joints,
+                vel=velocity_percent,
+                is_block=blocking,
+                tolerance=self._movej_tolerance,
+            ),
         )
         _check_joint_result(arm, result)
 
@@ -622,6 +644,37 @@ class _OfficialTianjiSdkRuntime:
 
     def close(self) -> None:
         self._client.close()
+
+
+def _log_motion_request(
+    arm: str, motion: str, target: Sequence[float], velocity_percent: int, blocking: bool,
+) -> None:
+    """Keep synchronous log I/O before the driver's final stop-epoch check."""
+    label = {"A": "左臂", "B": "右臂"}[arm]
+    unit = "关节角（°）" if motion == "MoveJ" else "位姿（m/rad）"
+    logger.info(
+        "天机%s %s 准备调用 SDK，速度 %d%%，blocking=%s，目标%s %s",
+        label, motion, velocity_percent, blocking, unit, tuple(target),
+    )
+
+
+def _call_motion(arm: str, motion: str, invoke: Callable[[], object]) -> object:
+    """Time only the SDK call. Feedback confirmation, when required, follows separately."""
+    label = {"A": "左臂", "B": "右臂"}[arm]
+    started = monotonic()
+    try:
+        result = invoke()
+    except Exception as exc:
+        logger.warning(
+            "天机%s %s SDK 异常，耗时 %.3f s，%s",
+            label, motion, monotonic() - started, type(exc).__name__,
+        )
+        raise
+    logger.info(
+        "天机%s %s SDK 返回，结果 %r，耗时 %.3f s",
+        label, motion, result, monotonic() - started,
+    )
+    return result
 
 
 def _check_joint_result(arm: str, result: object) -> None:

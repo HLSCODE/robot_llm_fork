@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from dataclasses import replace
 from importlib.resources import files
+from math import ceil, sqrt
 from typing import Any
 
 import numpy as np
@@ -16,6 +18,7 @@ from ....domain.tube_rack import (
     RackPlan,
     RackSegment,
 )
+from .rack_fmv import FMV_HZ, resample_fmv
 
 # TJ_DebugStation uses 100 Hz for the model limits, even on a 50 Hz controller.
 PLAN_HZ = 100
@@ -25,6 +28,15 @@ ANGLE_TOL = 0.05  # degrees
 MAX_SIDE_MM = 1.0
 MAX_ANGLE_DEG = 1.0
 MIN_SPLIT_MM = 35.0
+APPROACH_REFINEMENTS = 3  # At most eight subsegments for a failed short traverse.
+MAX_PLAN_ACCEL_MM_S2 = 500
+RAMP_FRACTION = 0.12  # Fraction of the segment spent easing in, and again easing out.
+MIN_SMOOTH_INTERVALS = 30
+MAX_SMOOTH_TRIALS = 20
+
+
+class _RateLimitError(ValueError):
+    """A valid point set still exceeds the model rates at minimum acceleration."""
 
 
 def model_limits(joint_limits_rad: Sequence[Sequence[float]]) -> np.ndarray:
@@ -56,6 +68,30 @@ def same_pose(a: np.ndarray, b: np.ndarray) -> bool:
         np.linalg.norm(a[:3, 3] - b[:3, 3]) <= POSITION_TOL
         and _angles(a[:3, :3], b[:3, :3]) <= ANGLE_TOL
     )
+
+
+def _dynamics(
+    points: np.ndarray, start: Sequence[float] | np.ndarray, *, hz: int = PLAN_HZ,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Finite differences including acceleration from rest and deceleration to rest."""
+    velocity = np.diff(points, axis=0, prepend=[start]) * hz
+    rest = np.zeros((1, points.shape[1]))
+    acceleration = np.diff(velocity, axis=0, prepend=rest, append=rest) * hz
+    return velocity, acceleration
+
+
+def _resample_traverse(points: np.ndarray, intervals: int) -> np.ndarray:
+    """Ease the sample clock at both stops, interpolating all joints in lockstep."""
+    t = np.linspace(0.0, 1.0, intervals + 1)
+    u = np.minimum(t, 1 - t)
+    # Integral of the smoothstep speed profile 3x² - 2x³, then constant speed.
+    ramp = RAMP_FRACTION
+    x = np.minimum(u / ramp, 1.0)
+    progress = (ramp * x**3 * (1 - 0.5 * x) + np.maximum(u - ramp, 0)) / (1 - ramp)
+    indices = np.where(t <= 0.5, progress, 1 - progress) * (len(points) - 1)
+    left = np.minimum(indices.astype(int), len(points) - 2)
+    fraction = (indices - left)[:, None]
+    return (1 - fraction) * points[left] + fraction * points[left + 1]
 
 
 class Line:
@@ -127,8 +163,14 @@ class RackPlanner:
             raise ValueError("试管架关节正解失败")
         return self.base @ frame
 
-    def solve(self, target: np.ndarray, seed: Sequence[float]) -> tuple[float, ...]:
-        q = self.kine.ik((self.inverse @ target).tolist(), list(seed))
+    def solve(
+        self, target: np.ndarray, seed: Sequence[float], *,
+        fallback_seed: Sequence[float] | None = None,
+    ) -> tuple[float, ...]:
+        local = (self.inverse @ target).tolist()
+        q = self.kine.ik(local, list(seed))
+        if q is None and fallback_seed is not None:
+            q = self.kine.ik(local, list(fallback_seed))
         if q is None or not same_pose(self.fk(q), target):
             raise ValueError("试管架目标逆解失败或正解与目标不符")
         return tuple(q)
@@ -139,7 +181,7 @@ class RackPlanner:
         end: tuple[float, ...],
         speed: int,
     ) -> tuple[np.ndarray, int]:
-        acc = 500
+        acc = MAX_PLAN_ACCEL_MM_S2
         while True:
             rows, ptr = self.kine.plan_linear_keep_j(
                 list(start),
@@ -160,18 +202,64 @@ class RackPlanner:
             self._check(q)
             if np.max(np.abs(q[[0, -1]] - [start, end])) > JOINT_TOL:
                 raise ValueError("KeepJA 首末点与指定的七轴构型不符")
-            # Include acceleration from rest and deceleration to rest.
-            rate = np.diff(q, axis=0, prepend=[start]) * PLAN_HZ
-            change = (
-                np.diff(rate, axis=0, prepend=np.zeros((1, 7)), append=np.zeros((1, 7))) * PLAN_HZ
-            )
+            rate, change = _dynamics(q, start)
             if (np.abs(rate) <= self.limits[:, 2] + 1e-6).all() and (
                 np.abs(change) <= self.limits[:, 3] + 1e-6
             ).all():
                 return q, acc
             if acc == 5:
-                raise ValueError("KeepJA 速度或加速度超过模型限位")
+                raise _RateLimitError("KeepJA 速度或加速度超过模型限位")
             acc = max(5, acc // 2)
+
+    def _smooth_traverse(
+        self, segment: RackSegment, line: Line, native: np.ndarray, positions: np.ndarray,
+    ) -> RackSegment:
+        """Shorten a verified level traverse only if the new samples also pass preflight."""
+        max_speed = 0.9 * segment.velocity_percent * 5
+        # The fastest part of the new clock advances at 1 / (1 - ramp).
+        peak_step = float(np.linalg.norm(np.diff(positions, axis=0), axis=1).max())
+        intervals = max(
+            MIN_SMOOTH_INTERVALS,
+            ceil(peak_step * (len(native) - 1) * PLAN_HZ / ((1 - RAMP_FRACTION) * max_speed)),
+        )
+        # Near a repeated stop sample joint acceleration need not decrease
+        # monotonically with duration. Try a bounded grid of nearby timings.
+        step = ceil(intervals * 0.05)
+        for _ in range(MAX_SMOOTH_TRIALS):
+            if intervals >= len(native) - 1:
+                break
+            q = _resample_traverse(native, intervals)
+            try:
+                self._check(q)
+                if not np.array_equal(q[[0, -1]], native[[0, -1]]):
+                    break
+                rate, change = _dynamics(q, segment.start_deg)
+                if (np.abs(rate) > self.limits[:, 2]).any() or (
+                    np.abs(change) > 0.8 * self.limits[:, 3]
+                ).any():
+                    intervals += step
+                    continue
+                frames = np.array([self.fk(row) for row in q])
+                if not same_pose(frames[0], line.start) or not same_pose(frames[-1], line.end):
+                    break
+                side, angle = line.deviations(frames)
+                if not (side <= MAX_SIDE_MM and angle <= MAX_ANGLE_DEG):
+                    break
+                v, a = _dynamics(frames[:, :3, 3], line.start[:3, 3])
+                scale = max(
+                    float(np.linalg.norm(v, axis=1).max()) / max_speed,
+                    sqrt(float(np.linalg.norm(a, axis=1).max()) / MAX_PLAN_ACCEL_MM_S2),
+                )
+                if scale <= 1:
+                    return replace(
+                        segment, points_deg=tuple(map(tuple, q.tolist())),
+                        peak_mm=side, peak_deg=angle, native_point_count=len(native),
+                    )
+                intervals = max(intervals + step, ceil(intervals * scale))
+            except (ValueError, FloatingPointError):
+                # Only candidate validation may fall back. Native failures still abort.
+                break
+        return segment
 
     def _line(
         self,
@@ -181,6 +269,8 @@ class RackPlanner:
         speed: int,
         *,
         traverse: bool = False,
+        smooth: bool = False,
+        refinements: int = 0,
     ) -> list[RackSegment]:
         line = Line(self.fk(start), self.fk(end))
         if same_pose(line.start, line.end):
@@ -189,29 +279,73 @@ class RackPlanner:
             return []
         if line.length2 <= POSITION_TOL**2:
             raise ValueError(f"{name} 仅改变姿态，拒绝零长度直线")
-        q, acc = self._samples(start, end, speed)
+        horizontal = traverse and abs(line.delta[2]) <= POSITION_TOL
+        distance = np.linalg.norm(line.delta[:2])
+        can_refine = horizontal and refinements > 0 and distance > 2 * POSITION_TOL
+
+        def split(remaining: int) -> list[RackSegment]:
+            mid = self.solve(line.midpoint(), np.mean([start, end], axis=0))
+            return self._line(
+                "等高横移中点", start, mid, speed, traverse=True, smooth=smooth, refinements=remaining,
+            ) + self._line(
+                name, mid, end, speed, traverse=True, smooth=smooth, refinements=remaining,
+            )
+
+        try:
+            q, acc = self._samples(start, end, speed)
+        except _RateLimitError:
+            if can_refine:
+                return split(refinements - 1)
+            raise
         frames = np.array([self.fk(row) for row in q])
         if not same_pose(frames[-1], line.end):
             raise ValueError(f"{name} 轨迹终点与目标位姿不符")
         side, angle = line.deviations(frames)
         if side > MAX_SIDE_MM or angle > MAX_ANGLE_DEG:
-            if (
-                traverse
-                and abs(line.delta[2]) <= POSITION_TOL
-                and np.linalg.norm(line.delta[:2]) > MIN_SPLIT_MM
-            ):
-                mid = self.solve(line.midpoint(), np.mean([start, end], axis=0))
-                return self._line("等高横移中点", start, mid, speed, traverse=True) + self._line(
-                    name,
-                    mid,
-                    end,
-                    speed,
-                    traverse=True,
-                )
+            if horizontal and distance > MIN_SPLIT_MM:
+                return split(refinements)
+            if can_refine:
+                return split(refinements - 1)
             raise ValueError(f"{name} 轨迹超限，侧偏 {side:.4f} mm，姿态偏差 {angle:.4f}°")
-        return [
-            RackSegment(name, start, end, tuple(map(tuple, q.tolist())), speed, acc, side, angle)
-        ]
+        segment = RackSegment(name, start, end, tuple(map(tuple, q.tolist())), speed, acc, side, angle)
+        if smooth and horizontal and distance > 2 * POSITION_TOL:
+            segment = self._smooth_traverse(segment, line, q, frames[:, :3, 3])
+        return [segment]
+
+    def as_fmv(
+        self, step: RackSegment, *, stop_requested: Callable[[], bool] | None = None,
+    ) -> RackSegment:
+        """Check all interpolated, file-precision points before any segment moves."""
+        if step.fmv_hz is not None:
+            raise ValueError("禁止重复转换 FMV 轨迹")
+        q = resample_fmv(step.points_deg)
+        self._check(q)
+        if np.max(np.abs(q[[0, -1]] - [step.start_deg, step.end_deg])) > JOINT_TOL:
+            raise ValueError(f"{step.name} FMV 首末点与预检构型不符")
+        rate, change = _dynamics(q, q[0], hz=FMV_HZ)
+        if (np.abs(rate) > self.limits[:, 2]).any() or (np.abs(change) > self.limits[:, 3]).any():
+            raise ValueError(f"{step.name} FMV 关节速度或加速度超过模型限位")
+        line = Line(self.fk(step.start_deg), self.fk(step.end_deg))
+        frames = np.empty((len(q), 4, 4))
+        for i, row in enumerate(q):
+            if i % 128 == 0 and stop_requested is not None and stop_requested():
+                raise RuntimeError("试管架 FMV 预检已取消")
+            frames[i] = self.fk(row)
+        if not same_pose(frames[0], line.start) or not same_pose(frames[-1], line.end):
+            raise ValueError(f"{step.name} FMV 首末位姿不符")
+        side, angle = line.deviations(frames)
+        if not (side <= MAX_SIDE_MM and angle <= MAX_ANGLE_DEG):
+            raise ValueError(f"{step.name} FMV 侧偏 {side:.4f} mm，姿态偏差 {angle:.4f}°")
+        # PVT ignores the controller's ordinary joint speed override.
+        v, a = _dynamics(frames[:, :3, 3], frames[0, :3, 3], hz=FMV_HZ)
+        if (np.linalg.norm(v, axis=1) > step.velocity_percent * 5).any() or (
+            np.linalg.norm(a, axis=1) > MAX_PLAN_ACCEL_MM_S2
+        ).any():
+            raise ValueError(f"{step.name} FMV 末端速度或加速度超过规划限值")
+        return replace(
+            step, points_deg=tuple(map(tuple, q.tolist())), peak_mm=side, peak_deg=angle,
+            fmv_hz=FMV_HZ,
+        )
 
     def check_calibration(
         self, rack: FourCornerRackGeometry, calibration: RackJointCalibration,
@@ -247,6 +381,8 @@ class RackPlanner:
         index: int,
         current: Sequence[float],
         speed: int,
+        *,
+        picking: bool = False,
     ) -> RackPlan:
         if type(speed) is not int or not 1 <= speed <= 100:
             raise ValueError("速度比例必须为 1～100")
@@ -277,10 +413,17 @@ class RackPlanner:
 
         approach: list[RackSegment] = []
         q = tuple(current)
+        extended_pick = picking and rack.pick_extra_lift_mm > 0
+        # The right rack shares its entry traverse between picks and placements,
+        # including when the pick ends at the normal approach height.
+        refine_approach = rack.arm == "right" or extended_pick
 
         def add(name: str, target: tuple[float, ...], *, traverse: bool = False) -> None:
             nonlocal q
-            segments = self._line(name, q, target, speed, traverse=traverse)
+            segments = self._line(
+                name, q, target, speed, traverse=traverse, smooth=calibration.smooth_approach,
+                refinements=APPROACH_REFINEMENTS if traverse and refine_approach else 0,
+            )
             approach.extend(segments)
             if segments:
                 q = segments[-1].end_deg
@@ -307,5 +450,14 @@ class RackPlanner:
                 add("前置位高度对准", self.solve(above, upper), traverse=True)
         add("到孔上方", upper, traverse=True)
         (down,) = self._line("下探", q, lower, speed)
-        (lift,) = self._line("抬升", lower, upper, speed)
+        exit_joints = upper
+        if extended_pick:
+            # A higher wrist pose may have no IK solution with the original seed.
+            # Bias the second seed toward the rack centre, keeping the goal fixed.
+            centre = np.mean(corners, axis=0)
+            exit_joints = self.solve(
+                _world(rack.pick_lift_pose(index)), lower,
+                fallback_seed=np.mean([lower, centre], axis=0),
+            )
+        (lift,) = self._line("抬升", lower, exit_joints, speed)
         return RackPlan(tuple(approach), down, lift)

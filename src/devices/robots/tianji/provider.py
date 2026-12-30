@@ -101,6 +101,7 @@ def _create_tianji_robot(settings: RobotConfiguration) -> RobotSystem:
             right_tool_transform=provider_settings.right_tool_transform,
             joint_limits_rad=provider_settings.joint_limits_rad,
             trajectory_directory=settings.trajectory_directory or None,
+            rack_pvt_directory=settings.rack_pvt_directory or None,
             movej_tolerance=provider_settings.movej_tolerance,
             movej_p_tolerance=provider_settings.movej_p_tolerance,
             movel_tolerance=provider_settings.movel_tolerance,

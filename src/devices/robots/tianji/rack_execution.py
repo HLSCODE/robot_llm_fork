@@ -4,20 +4,88 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
 import logging
+from pathlib import Path
 import time
 from typing import Any
 
+import numpy as np
+
+from ....domain.holes import coordinate_at
 from ....domain.pose import matrix_to_pose
 from ....domain.tube_rack import FourCornerRackGeometry, RackJointCalibration, RackPlan, RackSegment
 from ...runtime.arm_models import ArmFeedbackTimeout, ArmStandstillTimeout
 from .feedback import (
-    FEEDBACK_TIMEOUT, POLL_INTERVAL, ArmSample, read_samples_locked, wait_for_standstill,
+    FEEDBACK_TIMEOUT, POLL_INTERVAL, SETTLE_TIMEOUT, ArmSample, read_samples_locked, wait_for_standstill,
 )
-from .rack_motion import JOINT_TOL, MAX_ANGLE_DEG, MAX_SIDE_MM, Line, RackPlanner, same_pose
+from .rack_fmv import FMV_HZ, PLAYBACK_HZ, write_fmv
+from .rack_motion import JOINT_TOL, MAX_ANGLE_DEG, MAX_SIDE_MM, Line, RackPlanner, _angles, same_pose
+from .rack_pvt import PvtPlayback, PvtProgress
 
 logger = logging.getLogger(__name__)
-PLAYBACK_HZ = 50
+PROGRESS_INTERVAL = 0.5
+
+
+@dataclass(slots=True)
+class _SegmentTrace:
+    """One dispatch. Only retain feedback already checked by the motion loop."""
+
+    label: str
+    step: RackSegment
+    line: Line
+    start: ArmSample
+    sent_at: float
+    accepted_at: float | None = None
+    sample: ArmSample | None = None
+    measured: np.ndarray | None = None
+    sampled_at: float = 0.0
+    max_gap: float = 0.0
+    settled: int = 0
+
+    def feedback(self) -> str:
+        if self.sample is None or self.measured is None:
+            return f"下发后未收到新帧，起始{self.start.status}"
+        target = self.line.end
+        distance = np.linalg.norm(self.measured[:3, 3] - target[:3, 3])
+        angle = _angles(self.measured[:3, :3], target[:3, :3])
+        errors = np.abs(np.subtract(self.sample.joints, self.step.end_deg))
+        joint = int(errors.argmax())
+        cmd = f"，fb_joint_cmd={self.sample.joint_cmd}" if self.sample.joint_cmd else ""
+        vel = f"，fb_joint_vel={self.sample.joint_vel}" if self.sample.joint_vel else ""
+        return (
+            f"{self.sample.status}，连续到位 {self.settled}/2，距终点 {distance:.4f} mm，"
+            f"终点姿态误差 {angle:.4f}°，最大关节误差 J{joint + 1}={errors[joint]:.4f}°，"
+            f"实测关节角 {self.sample.joints}{cmd}{vel}"
+        )
+
+    def failure(self, error: Exception, failed_at: float) -> None:
+        # The nearest point is an estimate, not a controller playback index.
+        # Do the full point-set scan only after issuing the stop commands.
+        stop_time = time.monotonic() - failed_at
+        if self.accepted_at is None:
+            logger.warning(
+                "%s 下发异常，%s，下发耗时 %.3f 秒，停止处理 %.3f 秒，%s",
+                self.label, self.start.status, failed_at - self.sent_at, stop_time, error,
+            )
+            return
+        nearest = ""
+        last_update = self.accepted_at
+        if self.sample is not None:
+            last_update = self.sampled_at
+            errors = np.abs(np.subtract(self.step.points_deg, self.sample.joints)).max(axis=1)
+            index = int(errors.argmin())
+            nearest = (
+                f"，估计最近轨迹点 {index + 1}/{len(errors)}（最大关节差 {errors[index]:.4f}°）"
+                f"，距异常 {failed_at - self.sampled_at:.3f} 秒"
+            )
+        logger.warning(
+            "%s 执行异常，%s，等待耗时 %.3f 秒，停止处理 %.3f 秒，最大新帧间隔 %.3f 秒，"
+            "最后有效反馈 %s%s，目标关节角 %s",
+            self.label, error, failed_at - self.accepted_at, stop_time,
+            max(self.max_gap, failed_at - last_update),
+            self.feedback(), nearest, self.step.end_deg,
+        )
 
 
 class RackExecutor:
@@ -27,12 +95,15 @@ class RackExecutor:
     access here so a missing interface fails before any point set is sent.
     """
 
-    def __init__(self, client: Any, arm: Any, planner: RackPlanner) -> None:
+    def __init__(
+        self, client: Any, arm: Any, planner: RackPlanner, *, pvt_directory: Path | None = None,
+    ) -> None:
         self.client = client
         self.session = client._session
         self.arm = arm
         self.index = {"A": 0, "B": 1}[arm.value]
         self.planner = planner
+        self.pvt_directory = pvt_directory
 
     def _read_locked(self) -> ArmSample:
         return read_samples_locked(self.session, self.index)[0]
@@ -107,26 +178,51 @@ class RackExecutor:
         index: int,
         speed: int,
         *,
+        picking: bool = False,
         stop_requested: Callable[[], bool] | None = None,
     ) -> RackPlan:
+        if calibration.pvt_playback and self.pvt_directory is None:
+            raise ValueError("试管架 PVT 回放缺少独立缓存目录，请核对手录轨迹目录设置")
         start = self._wait_for_start(index, stop_requested)
-        plan = self.planner.plan(geometry, calibration, index, start.joints, speed)
+        plan = self.planner.plan(geometry, calibration, index, start.joints, speed, picking=picking)
+        override = f"控制器加速度 {calibration.controller_acceleration_percent}%"
+        if calibration.pvt_playback:
+            override = "PVT 按文件时序回放"
         for step in (*plan.approach, plan.lower, plan.lift):
+            acceleration_label = "规划加速度"
+            if step.native_point_count is not None:
+                acceleration_label = f"平滑前 {step.native_point_count} 点，原生规划加速度"
             logger.info(
-                "KeepJA 预检 %s 第 %d 孔 %s %d 点，速度 %d%%，控制器加速度 %d%%，规划加速度 %d mm/s²，"
-                "最大侧偏 %.4f mm，姿态偏差 %.4f°，目标关节角 %s",
+                "KeepJA 预检 %s 第 %d 孔 %s %d 点，速度 %d%%，%s，%s %d mm/s²，"
+                "最大侧偏 %.4f mm，姿态偏差 %.4f°，孔位 %s，目标关节角 %s",
                 geometry.arm,
                 index + 1,
                 step.name,
                 len(step.points_deg),
                 step.velocity_percent,
-                calibration.controller_acceleration_percent,
+                override,
+                acceleration_label,
                 step.acceleration,
                 step.peak_mm,
                 step.peak_deg,
+                coordinate_at(index, geometry.columns),
                 step.end_deg,
             )
-        return plan
+        if not calibration.pvt_playback:
+            return plan
+
+        def convert(segment: RackSegment) -> RackSegment:
+            result = self.planner.as_fmv(segment, stop_requested=stop_requested)
+            logger.info(
+                "PVT 预检 %s 第 %d 孔 %s %d 点，%d Hz，最大侧偏 %.4f mm，姿态偏差 %.4f°",
+                geometry.arm, index + 1, result.name, len(result.points_deg), FMV_HZ,
+                result.peak_mm, result.peak_deg,
+            )
+            return result
+
+        return RackPlan(
+            tuple(convert(s) for s in plan.approach), convert(plan.lower), convert(plan.lift),
+        )
 
     @staticmethod
     def _check_start(sample: ArmSample, step: RackSegment) -> None:
@@ -141,7 +237,8 @@ class RackExecutor:
     ) -> None:
         if cancelled():
             raise RuntimeError("试管架轨迹已取消")
-        self._check_start(self._stationary(), step)
+        start = self._stationary()
+        self._check_start(start, step)
         line = Line(self.planner.fk(step.start_deg), self.planner.fk(step.end_deg))
         with self.client._button_monitor_thread.motion_guard(self.arm) as button_cancel:
 
@@ -150,13 +247,18 @@ class RackExecutor:
                     raise RuntimeError(f"{step.name} 已取消或被末端按钮中断")
 
             check_stop()
+            if step.fmv_hz is not None:
+                if self.pvt_directory is None or step.fmv_hz != FMV_HZ:
+                    raise ValueError("试管架 PVT 回放缺少缓存目录或采样频率不符")
+                self._execute_pvt(step, line, start, self.pvt_directory, check_stop)
+                return
             kine = self.session.kinematics
             backend = self.session.robot_backend
             arm = self.arm.value
             ptr = kine.create_point_set_from_data([list(q) for q in step.points_deg])
             if not ptr:
                 raise RuntimeError("无法创建已预检的 KeepJA 点集")
-            submitting = False
+            trace = None
             try:
                 with self.session._lock:
                     check_stop()
@@ -175,55 +277,137 @@ class RackExecutor:
                     self._check_start(start, step)
                     check_stop()
                     # OnSetPlnCart consumes this exact point set synchronously.
-                    submitting = True
+                    label = f"天机{('左臂', '右臂')[self.index]} KeepJA {step.name}"
+                    trace = _SegmentTrace(label, step, line, start, time.monotonic())
                     if not backend.set_pln_cart(arm, ptr):
                         raise RuntimeError(f"{step.name} 控制器拒绝 KeepJA 轨迹")
-                self._wait(step, line, start.frame, check_stop)
-            except Exception:
-                if submitting:
+                self._wait(trace, check_stop)
+            except Exception as exc:
+                if trace is not None:
+                    failed_at = time.monotonic()
                     try:
-                        self.session.stop_planned_motion(arm)
+                        try:
+                            self.session.stop_planned_motion(arm)
+                        finally:
+                            self.client.quick_stop(self.arm)
                     finally:
-                        self.client.quick_stop(self.arm)
+                        trace.failure(exc, failed_at)
                 raise
             finally:
                 kine.destroy_point_set(ptr)
 
+    @staticmethod
+    def _at_end(
+        sample: ArmSample, measured: np.ndarray, step: RackSegment, line: Line,
+    ) -> bool:
+        return (
+            sample.stopped
+            and same_pose(measured, line.end)
+            and max(abs(a - b) for a, b in zip(sample.joints, step.end_deg, strict=True))
+            <= JOINT_TOL
+        )
+
+    def _execute_pvt(
+        self, step: RackSegment, line: Line, start: ArmSample, directory: Path, check_stop: Callable[[], None],
+    ) -> None:
+        pvt = PvtPlayback(self.session, self.arm.value, check_stop)
+        pvt.check_idle()
+        check_stop()
+        path = write_fmv(directory, self.arm.value, np.asarray(step.points_deg))
+        check_stop()
+        label = f"天机{('左臂', '右臂')[self.index]} KeepJA PVT 槽位 {pvt.slot} {step.name}"
+        trace = _SegmentTrace(label, step, line, start, time.monotonic())
+
+        def check_end(sample: ArmSample) -> None:
+            if sample.pvt_slot not in (0, pvt.slot):
+                raise RuntimeError(f"{label} 恢复位置模式时槽位发生变化，{sample.status}")
+            if not self._at_end(sample, self.planner.fk(sample.joints), step, line):
+                raise RuntimeError(f"{label} 恢复位置模式时未停稳或偏离终点，{sample.status}")
+
+        try:
+            trace.start = pvt.start(path, start.frame, lambda s: self._check_start(s, step))
+            last = self._wait(trace, check_stop, pvt=pvt)
+            pvt.restore(last.frame, check_end)
+            check_stop()
+            logger.info("%s 已恢复位置模式，缓存文件 %s", label, path)
+        except Exception as exc:
+            if pvt.switch_requested:
+                failed_at = time.monotonic()
+                try:
+                    self.client.quick_stop(self.arm)
+                finally:
+                    trace.failure(exc, failed_at)
+            raise
+
     def _wait(
         self,
-        step: RackSegment,
-        line: Line,
-        previous: int,
+        trace: _SegmentTrace,
         check_stop: Callable[[], None],
-    ) -> None:
+        *,
+        pvt: PvtPlayback | None = None,
+    ) -> ArmSample:
+        step, line, previous = trace.step, trace.line, trace.start.frame
         last_update = time.monotonic()
-        deadline = last_update + (len(step.points_deg) - 1) / PLAYBACK_HZ + 5
+        trace.accepted_at = last_update
+        progress = PvtProgress(pvt.slot, trace.start, step) if pvt else None
+        expected = (len(step.points_deg) - 1) / (step.fmv_hz or PLAYBACK_HZ)
+        deadline = last_update + expected + 5
+        next_log = last_update + PROGRESS_INTERVAL
+        logged_early_stop = False
+        logger.info(
+            "%s 已下发，%d 点，起始%s，下发耗时 %.3f 秒，预计 %.3f 秒，等待上限 %.3f 秒，"
+            "起点关节角 %s",
+            trace.label, len(step.points_deg), trace.start.status, last_update - trace.sent_at,
+            expected, expected + 5, trace.start.joints,
+        )
         settled = 0
         while time.monotonic() < deadline:
             check_stop()
-            sample = self._read()
+            sample = pvt.read() if pvt else self._read()
             now = time.monotonic()
             if now - last_update > FEEDBACK_TIMEOUT:
                 raise self._feedback_timeout(step.name, previous)
-            if sample.frame != previous:
+            if sample is not None and sample.frame != previous:
+                trace.max_gap = max(trace.max_gap, now - last_update)
                 last_update = now
                 previous = sample.frame
                 measured = self.planner.fk(sample.joints)
+                was_moving = trace.sample is not None and not trace.sample.stopped
+                trace.sample, trace.measured, trace.sampled_at = sample, measured, now
                 side, angle = line.deviations(measured[None, ...])
                 if side > MAX_SIDE_MM or angle > MAX_ANGLE_DEG:
                     raise RuntimeError(
                         f"{step.name} 实测轨迹超限，侧偏 {side:.4f} mm，姿态偏差 {angle:.4f}°"
                     )
-                reached = (
-                    sample.stopped
-                    and same_pose(measured, line.end)
-                    and max(abs(a - b) for a, b in zip(sample.joints, step.end_deg, strict=True))
-                    <= JOINT_TOL
-                )
-                settled = settled + 1 if reached else 0
+                elapsed = now - trace.accepted_at
+                if progress:
+                    progress.observe(sample, elapsed)
+                    if not progress.started and elapsed >= SETTLE_TIMEOUT:
+                        raise RuntimeError(
+                            f"{trace.label} 未确认启动，{progress.diagnostics()}，{sample.status}"
+                        )
+                reached = self._at_end(sample, measured, step, line)
+                finished = progress is None or progress.finished(elapsed)
+                settled = settled + 1 if reached and finished else 0
+                trace.settled = settled
                 if settled >= 2:
                     check_stop()
-                    logger.info("KeepJA %s 已停稳，实测关节角 %s", step.name, sample.joints)
-                    return
+                    logger.info(
+                        "%s 已停稳，等待耗时 %.3f 秒，%s，实测关节角 %s",
+                        trace.label, now - trace.accepted_at, sample.status, sample.joints,
+                    )
+                    return sample
+                early_stop = (
+                    was_moving and sample.stopped and not reached and not logged_early_stop
+                    and (progress is None or progress.started)
+                )
+                if (early_stop or now >= next_log) and logger.isEnabledFor(logging.INFO):
+                    logged_early_stop |= early_stop
+                    next_log = now + PROGRESS_INTERVAL
+                    logger.info(
+                        "%s %s，已等待 %.3f 秒，%s",
+                        trace.label, "转为停稳但未到位" if early_stop else "执行进度",
+                        now - trace.accepted_at, trace.feedback(),
+                    )
             time.sleep(POLL_INTERVAL)
         raise RuntimeError(f"{step.name} 超时，未确认七轴到位并停稳")

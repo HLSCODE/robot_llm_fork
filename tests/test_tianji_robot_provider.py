@@ -162,6 +162,15 @@ def _driver(
 
 
 class TianjiProviderTests(unittest.TestCase):
+    def test_standstill_without_teaching_uses_original_runtime_check(self) -> None:
+        class StationaryRuntime(_FakeSdkRuntime):
+            def confirm_standstill(self) -> bool:
+                return True
+
+        driver, _ = _driver(StationaryRuntime())
+        self.addCleanup(driver.close)
+        self.assertTrue(driver.confirm_standstill())
+
     def test_invalid_motion_tolerances_are_rejected(self) -> None:
         for name in (
             "movej_tolerance", "movej_p_tolerance", "movel_tolerance",
@@ -307,6 +316,84 @@ class TianjiProviderTests(unittest.TestCase):
         self.assertEqual("tj-dual-7", settings.model)
         self.assertEqual(0.02, settings.subscription_interval_seconds)
         self.assertEqual(7, len(settings.joint_limits_rad))
+
+
+class TianjiMotionLoggingTests(unittest.TestCase):
+    def setUp(self) -> None:
+        from src.devices.robots.tianji.driver import _OfficialTianjiSdkRuntime
+
+        # Exercise the SDK call boundary without importing the wheel or connecting.
+        self.runtime = _OfficialTianjiSdkRuntime.__new__(_OfficialTianjiSdkRuntime)
+        self.client = self.runtime._client = MagicMock()
+        self.runtime._arm_type = {"A": "left", "B": "right"}
+        self.runtime._pose_factory = tuple
+        self.runtime._movej_tolerance = self.runtime._movej_p_tolerance = 0.001
+        self.runtime._movel_tolerance = 0.002
+        self.driver, _ = _driver()
+        self.driver._runtime = self.runtime
+        self.addCleanup(self.driver.close)
+
+    def test_stop_while_logging_prevents_dispatch(self) -> None:
+        self.client.movej.return_value = self.client.movel.return_value = 0
+        self.client.movej_p.return_value = 0
+        with patch(
+            "src.devices.robots.tianji.driver.logger.info",
+            side_effect=lambda *_: self.driver.quick_stop("A"),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "停止后"):
+                self.driver.move_to_joints("A", [1.5] * 7, velocity_percent=20, blocking=True)
+            for linear in (True, False):
+                with self.assertRaisesRegex(RuntimeError, "停止后"):
+                    self.driver.move_to_pose(
+                        "A", [0.1] * 6, linear=linear, velocity_percent=15, blocking=False,
+                    )
+        self.client.movej.assert_not_called()
+        self.client.movel.assert_not_called()
+        self.client.movej_p.assert_not_called()
+
+    def test_joint_calls_log_arm_type_and_target_without_claiming_standstill(self) -> None:
+        self.client.movej.return_value = self.client.movej_p.return_value = 0
+        with self.assertLogs("src.devices.robots.tianji.driver") as logs:
+            self.driver.move_to_joints("B", [1.5] * 7, velocity_percent=20, blocking=True)
+            self.driver.move_to_pose("A", [0.2] * 6, linear=False, velocity_percent=15, blocking=False)
+        start, end, pose_start, pose_end = logs.output
+        self.assertIn("天机右臂 MoveJ 准备调用 SDK，速度 20%，blocking=True", start)
+        self.assertIn("目标关节角（°）", start)
+        self.assertIn(str((1.5,) * 7), start)
+        self.assertIn("天机右臂 MoveJ SDK 返回，结果 0，耗时", end)
+        self.assertIn("天机左臂 MoveJ_P 准备调用 SDK，速度 15%，blocking=False", pose_start)
+        self.assertIn(str((0.2,) * 6), pose_start)
+        self.assertIn("天机左臂 MoveJ_P SDK 返回", pose_end)
+        self.assertNotIn("停稳", "".join(logs.output))
+        self.assertEqual(2, len(self.client.method_calls))
+
+    def test_movel_sdk_return_is_logged_before_standstill(self) -> None:
+        self.client.movel.return_value = 0
+        with (
+            patch("src.devices.robots.tianji.driver.monotonic", side_effect=(7.0, 8.125)),
+            patch("src.devices.robots.tianji.driver.wait_for_standstill") as wait,
+            self.assertLogs("src.devices.robots.tianji.driver") as logs,
+        ):
+            self.driver.move_to_pose("B", [0.1] * 6, linear=True, velocity_percent=3, blocking=True)
+        start, end, settled = logs.output
+        self.assertIn("天机右臂 MoveL 准备调用 SDK，速度 3%，blocking=True", start)
+        self.assertIn("目标位姿（m/rad）", start)
+        self.assertIn("天机右臂 MoveL SDK 返回，结果 0，耗时 1.125 s", end)
+        self.assertIn("天机右臂 MoveL 已停稳", settled)
+        wait.assert_called_once()
+
+    def test_sdk_exception_logs_elapsed_time_and_preserves_error(self) -> None:
+        error = _NativeSdkFailure()
+        self.client.movej.side_effect = error
+        with (
+            self.assertLogs("src.devices.robots.tianji.driver") as logs,
+            self.assertRaises(_NativeSdkFailure) as caught,
+        ):
+            self.driver.move_to_joints("A", [0] * 7, velocity_percent=10, blocking=True)
+        self.assertIs(caught.exception, error)
+        self.assertIn("天机左臂 MoveJ SDK 异常，耗时", logs.output[-1])
+        self.assertIn("_NativeSdkFailure", logs.output[-1])
+        self.client.movej.assert_called_once()
 
 
 class TianjiDriverTests(unittest.TestCase):

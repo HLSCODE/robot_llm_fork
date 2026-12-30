@@ -329,6 +329,7 @@ class TubeRacks(StationInventory[FourCornerRackGeometry]):
             columns,
             tuple(corners),
             clearance,
+            pick_extra_lift_mm=station.get("pick_extra_lift_mm", 0.0),
         )
         if "keep_ja" not in station:
             return geometry, None
@@ -340,6 +341,8 @@ class TubeRacks(StationInventory[FourCornerRackGeometry]):
                 max_velocity_percent=data["max_velocity_percent"],
                 controller_acceleration_percent=data["controller_acceleration_percent"],
                 entry_joints_deg=tuple(data.get("entry_joints_deg", ())),
+                smooth_approach=data.get("smooth_approach", False),
+                pvt_playback=data.get("pvt_playback", False),
             )
         except (KeyError, TypeError) as exc:
             raise ValueError(f"试管架 {rack} 的 keep_ja 示教配置不完整") from exc

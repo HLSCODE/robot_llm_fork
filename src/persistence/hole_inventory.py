@@ -14,6 +14,15 @@ import time
 from uuid import uuid4
 
 from ..domain.hole_inventory import InventoryLayout, ShakerLayout, select_hole_index, updated_slots
+from ..domain.tube_rack import FourCornerRackGeometry
+
+
+def _layout_json(geometry: InventoryLayout) -> str:
+    data = asdict(geometry)
+    if isinstance(geometry, FourCornerRackGeometry):
+        # Keep the existing inventory format. Pick travel does not relocate any hole.
+        del data["pick_extra_lift_mm"]
+    return json.dumps(data)
 
 
 class InventoryRequestError(ValueError):
@@ -34,7 +43,7 @@ class InventorySnapshot:
             stored = json.loads(self.geometry_json)
         except (TypeError, ValueError):
             return False
-        return stored == json.loads(json.dumps(asdict(geometry)))
+        return stored == json.loads(_layout_json(geometry))
 
     def valid_for_size(self, size: int) -> bool:
         if (
@@ -201,7 +210,7 @@ class StationInventory[Layout: InventoryLayout](ABC):
         slots = "".join("1" if index in occupied else "0" for index in range(size))
         db.execute(
             "INSERT OR REPLACE INTO racks (name,geometry,slots,pending,token) VALUES(?,?,?,NULL,NULL)",
-            (name, json.dumps(asdict(geometry)), slots),
+            (name, _layout_json(geometry), slots),
         )
 
     @staticmethod

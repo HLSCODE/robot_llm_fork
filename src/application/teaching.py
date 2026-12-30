@@ -15,6 +15,7 @@ from ..devices.runtime.arm_models import (
 )
 from ..devices.runtime.contracts import (
     ArmJointMotion, ArmMotion, ArmStateReader, StandstillCheck, StoppableDevice,
+    TeachingStandstillCheck,
 )
 from ..devices.runtime.ids import ROBOT_SYSTEM
 from ..devices.runtime.models import StopMode
@@ -224,10 +225,12 @@ class TeachingService:
         self._cancelled.set()
 
     def _confirmed_idle(self, device: StoppableDevice) -> bool:
-        if not self._idle.is_set() or not isinstance(device, StandstillCheck):
+        if not self._idle.is_set():
             return False
         try:
-            return device.confirm_standstill() is True
+            if isinstance(device, TeachingStandstillCheck):
+                return device.confirm_teaching_standstill(self._arm) is True
+            return isinstance(device, StandstillCheck) and device.confirm_standstill() is True
         except Exception:
             logger.warning("退出示教时无法确认机械臂停稳，将请求快速停止", exc_info=True)
             return False

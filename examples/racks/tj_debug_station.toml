@@ -1,6 +1,9 @@
 # TJ_DebugStation 96/24 孔试管架配置。
 # 本例仅包含四角几何。按现场实测设置 clearance_mm，请勿覆盖已有标定。
+# pick_extra_lift_mm 仅在取管夹紧后生效，省略时为 0。加高 50 mm 时填写 50.0。
 # 天机真机还需要 [stations.tj_left96.keep_ja] 和 [stations.tj_right24.keep_ja]。
+# 可在对应的 keep_ja 表中设置 smooth_approach = true，启用进架等高横移的平滑加减速。
+# 可在同一表中设置 pvt_playback = true，按段自动生成 FMV。PVT 按文件时序回放。
 # 七轴角、世界 Y 修正和速度设置见 docs/tube-racks.md 的「天机七轴试管架」。
 # corner_actions 顺序固定为：A1、首行末孔、末行首孔、末行末孔；对应动作必须是 move_l。
 # 这些动作名与 TJ_DebugStation_96_Centrifuge_24_src_20261222/src/rack_grid.cpp 一致。
@@ -14,6 +17,7 @@ label = "96孔试管架（左臂）"
 spec = "tj_left96"
 arm = "left"
 clearance_mm = 35.0
+pick_extra_lift_mm = 0.0
 corner_actions = [
   "96孔试管架第一孔（第一排第一孔）夹取合拢位置_L_L",
   "96孔试管架第8孔（第一排最后一孔）夹取合拢位置_L_L",
@@ -30,6 +34,7 @@ label = "24孔试管架（右臂）"
 spec = "tj_right24"
 arm = "right"
 clearance_mm = 35.0
+pick_extra_lift_mm = 0.0
 corner_actions = [
   "24孔试管架第一孔下放试管位置新_R_L",
   "24孔试管架第4孔下放/抓取位置_R_L",

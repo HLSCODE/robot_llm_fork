@@ -5,16 +5,22 @@ from __future__ import annotations
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+import logging
 import math
 import time
 from typing import Any
 
 from ...runtime.arm_models import ArmFeedbackTimeout, ArmStandstillTimeout
 
+logger = logging.getLogger(__name__)
+
 FEEDBACK_TIMEOUT = 1.0
 POLL_INTERVAL = 0.01
 SETTLE_TIMEOUT = 2.0
 SETTLED_FRAMES = 3
+ARM_STATE_IDLE = 0
+ARM_STATE_POSITION = 1
+ARM_STATE_PVT = 2
 
 
 @dataclass(frozen=True)
@@ -23,16 +29,28 @@ class ArmSample:
     joints: tuple[float, ...]
     trajectory_state: int
     low_speed_flag: int
+    mode: int
+    # The PVT startup check can compare the command with a preflighted FMV.
+    # Arrival always uses measured joints.
+    joint_cmd: tuple[float, ...] = ()
+    joint_vel: tuple[float, ...] = ()
+    pvt_state: int | None = None
+    pvt_slot: int | None = None
+    pvt_inputs: tuple[tuple[str, int], ...] = ()
 
     @property
     def stopped(self) -> bool:
-        return self.trajectory_state == 0 and self.low_speed_flag == 1
+        return self.trajectory_state == 0 and self.low_speed_flag == 1 and self.pvt_state in (None, 0)
 
     @property
     def status(self) -> str:
+        pvt = "" if self.pvt_state is None else (
+            f"，cur_state={self.mode}，pvt_run_state={self.pvt_state}，pvt_run_id={self.pvt_slot}"
+            + "".join(f"，{key}={value}" for key, value in self.pvt_inputs)
+        )
         return (
             f"帧号 {self.frame}，m_TrajState={self.trajectory_state}，"
-            f"low_speed_flag={self.low_speed_flag}"
+            f"low_speed_flag={self.low_speed_flag}{pvt}"
         )
 
 
@@ -66,7 +84,10 @@ def describe_feedback(client: Any, index: int) -> str:
         return f"反馈读取失败（{exc}）"
 
 
-def read_samples_locked(session: Any, *indices: int) -> tuple[ArmSample, ...]:
+def read_samples_locked(
+    session: Any, *indices: int, allow_idle_index: int | None = None,
+    pvt_modes: tuple[int, ...] | None = None,
+) -> tuple[ArmSample, ...]:
     """Read the requested arms from one native buffer under the caller's SDK lock."""
     if not session.connected or not session.initialised:
         raise RuntimeError("天机控制器未连接或尚未初始化")
@@ -77,7 +98,9 @@ def read_samples_locked(session: Any, *indices: int) -> tuple[ArmSample, ...]:
         mode, error, button = state["cur_state"], state["err_code"], out["tip_di"][0]
         frame = out["frame_serial"]
         arm = ("左臂", "右臂")[index]
-        if mode != 1 or error or button:
+        idle_peer = index == allow_idle_index and mode == ARM_STATE_IDLE
+        valid_mode = mode in pvt_modes if pvt_modes else mode == ARM_STATE_POSITION
+        if (not valid_mode and not idle_peer) or error or button:
             # FxRtCSDef.h defines ARM_STATE_ERROR=100 and ARM_ERR_Emcy=13.
             if error == 13:
                 reason = "控制器报告急停，请先在示教器上核对急停状态"
@@ -85,6 +108,10 @@ def read_samples_locked(session: Any, *indices: int) -> tuple[ArmSample, ...]:
                 reason = "控制器报警，请先在示教器上核对故障"
             elif button:
                 reason = "末端按钮已按下，请松开按钮，待恢复位置模式并停稳后重试"
+            elif mode == ARM_STATE_IDLE:
+                reason = "处于下使能状态（IDLE），请在示教器上核对使能状态和位置模式"
+            elif pvt_modes:
+                reason = f"PVT 控制模式异常，预期 {pvt_modes}"
             else:
                 reason = "未处于正常位置模式，请在示教器上核对使能状态和控制模式"
             raise RuntimeError(
@@ -96,7 +123,32 @@ def read_samples_locked(session: Any, *indices: int) -> tuple[ArmSample, ...]:
             raise RuntimeError(f"天机{arm}七轴反馈无效")
         # read_state_buffer refreshes _dcss but omits trajectory state from raw.
         trajectory_state = session._dcss.m_Out[index].m_TrajState
-        samples.append(ArmSample(frame, joints, trajectory_state, out["low_speed_flag"][0]))
+        cmd, vel = out.get("fb_joint_cmd"), out.get("fb_joint_vel")
+        pvt_state = pvt_slot = None
+        pvt_inputs: tuple[tuple[str, int], ...] = ()
+        if pvt_modes:
+            try:
+                data = raw["inputs"][index]
+                pvt_state, pvt_slot = data["pvt_run_state"], data["pvt_run_id"]
+            except (KeyError, IndexError, TypeError) as exc:
+                raise RuntimeError(f"天机{arm}缺少 PVT 状态反馈") from exc
+            if (
+                type(pvt_state) is not int or pvt_state not in (0, 1, 2)
+                or type(pvt_slot) is not int or not 0 <= pvt_slot <= 255
+            ):
+                raise RuntimeError(f"天机{arm} PVT 状态异常，状态 {pvt_state}，槽位 {pvt_slot}，帧号 {frame}")
+            # These RT_IN fields help distinguish an unrefreshed input channel
+            # from a controller that only omits PVT run-state reporting.
+            pvt_inputs = tuple(
+                (key, data[key]) for key in ("rt_in_switch", "in_frame_serial", "pvt_id", "pvt_id_update")
+                if type(data.get(key)) is int
+            )
+        samples.append(ArmSample(
+            frame, joints, trajectory_state, out["low_speed_flag"][0], mode,
+            joint_cmd=tuple(cmd) if isinstance(cmd, (list, tuple)) and len(cmd) == 7 else (),
+            joint_vel=tuple(vel) if isinstance(vel, (list, tuple)) and len(vel) == 7 else (),
+            pvt_state=pvt_state, pvt_slot=pvt_slot, pvt_inputs=pvt_inputs,
+        ))
     return tuple(samples)
 
 
@@ -144,20 +196,31 @@ def wait_for_standstill(
         time.sleep(min(POLL_INTERVAL, deadline - now))
 
 
-def confirm_standstill(session: Any) -> bool:
-    """Require two stopped frames on each arm before a normal teaching exit."""
+def confirm_standstill(session: Any, *, teaching_index: int | None = None) -> bool:
+    """Require fresh, stationary feedback in a stable mode on both arms."""
+    # A jog restores position mode only on the taught arm. The other arm may
+    # already be servo-off after a quick stop and must still prove standstill.
+    peer = 1 - teaching_index if teaching_index is not None else None
     with session._lock:
-        first = read_samples_locked(session, 0, 1)
-    if not all(arm.stopped for arm in first):
-        return False
+        first = read_samples_locked(session, 0, 1, allow_idle_index=peer)
     # Never wait for a moving arm to settle. Only allow a short frame refresh.
+    current = first
     deadline = time.monotonic() + 0.05
     while time.monotonic() < deadline:
-        time.sleep(0.01)
-        with session._lock:
-            now = read_samples_locked(session, 0, 1)
-        if not all(arm.stopped for arm in now) or time.monotonic() >= deadline:
-            return False
-        if all(a.frame != b.frame for a, b in zip(first, now, strict=True)):
+        for arm, initial, sample in zip(("左臂", "右臂"), first, current, strict=True):
+            if not sample.stopped or sample.mode != initial.mode:
+                logger.warning(
+                    "天机%s退出示教时停稳确认失败，首帧模式=%d，cur_state=%d，%s",
+                    arm, initial.mode, sample.mode, sample.status,
+                )
+                return False
+        if all(a.frame != b.frame for a, b in zip(first, current, strict=True)):
             return True
+        time.sleep(POLL_INTERVAL)
+        with session._lock:
+            current = read_samples_locked(session, 0, 1, allow_idle_index=peer)
+    logger.warning(
+        "天机退出示教时反馈未刷新或超时，左臂首帧 %d，最后%s，右臂首帧 %d，最后%s",
+        first[0].frame, current[0].status, first[1].frame, current[1].status,
+    )
     return False

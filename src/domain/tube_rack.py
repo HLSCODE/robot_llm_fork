@@ -21,6 +21,8 @@ class RackJointCalibration:
     max_velocity_percent: int
     controller_acceleration_percent: int
     entry_joints_deg: tuple[float, ...] = ()
+    smooth_approach: bool = False
+    pvt_playback: bool = False
 
     def __post_init__(self) -> None:
         if len(self.corner_joints_deg) != 4:
@@ -34,6 +36,10 @@ class RackJointCalibration:
         for ratio in (self.max_velocity_percent, self.controller_acceleration_percent):
             if type(ratio) is not int or not 1 <= ratio <= 100:
                 raise ValueError("试管架速度上限和控制器加速度比例须为 1～100 的整数")
+        if not isinstance(self.smooth_approach, bool):
+            raise ValueError("试管架平滑进架开关 smooth_approach 必须是布尔值")
+        if not isinstance(self.pvt_playback, bool):
+            raise ValueError("试管架 PVT 回放开关 pvt_playback 必须是布尔值")
 
 
 @dataclass(frozen=True, slots=True)
@@ -48,6 +54,8 @@ class RackSegment:
     acceleration: float
     peak_mm: float
     peak_deg: float
+    native_point_count: int | None = None  # Present only for retimed trajectories.
+    fmv_hz: int | None = None  # Set only after checking the actual FMV samples.
 
 
 @dataclass(frozen=True, slots=True)
@@ -170,6 +178,7 @@ class FourCornerRackGeometry:
     columns: int
     corners: tuple[tuple[float, ...], ...]
     clearance_mm: float
+    pick_extra_lift_mm: float = 0.0
 
     def __post_init__(self) -> None:
         if self.arm not in {"left", "right"}:
@@ -179,6 +188,12 @@ class FourCornerRackGeometry:
             raise ValueError("四角试管架必须提供四个六维位姿")
         if not isfinite(self.clearance_mm) or self.clearance_mm <= 0:
             raise ValueError("接近高度必须是正的有限数值")
+        if (
+            type(self.pick_extra_lift_mm) not in (int, float)
+            or not isfinite(self.pick_extra_lift_mm)
+            or self.pick_extra_lift_mm < 0
+        ):
+            raise ValueError("取管额外抬升高度 pick_extra_lift_mm 必须是非负的有限数值")
         if any(
             type(value) not in (int, float) or not isfinite(value)
             for pose in self.corners
@@ -230,6 +245,12 @@ class FourCornerRackGeometry:
         pose = _interpolate_pose(front, back, v)
         if above:
             pose[2] += self.clearance_mm / 1000
+        return pose
+
+    def pick_lift_pose(self, index: int) -> list[float]:
+        """Raise a gripped tube beyond the normal approach point along world Z."""
+        pose = self.pose(index, above=True)
+        pose[2] += self.pick_extra_lift_mm / 1000
         return pose
 
     def index_at_visit(self, visit: int) -> int:

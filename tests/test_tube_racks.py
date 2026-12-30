@@ -1,4 +1,5 @@
 from dataclasses import replace
+import json
 
 import pytest
 
@@ -140,7 +141,8 @@ def test_single_and_loop_share_profile_inventory(tmp_path):
         app.devices.shutdown_all()
 
 
-def test_four_corner_geometry_interpolates_measured_corners_without_pitch(tmp_path):
+@pytest.fixture
+def measured_rack(tmp_path):
     actions = [
         ActionDefinition(
             name,
@@ -158,13 +160,85 @@ def test_four_corner_geometry_interpolates_measured_corners_without_pitch(tmp_pa
     racks = TubeRacks(tmp_path, lambda: actions, simulation=True)
     (racks.directory / "stations.toml").write_text(
         "[specs.s]\nrows=12\ncolumns=8\n"
-            "[stations.r]\narm='left'\nspec='s'\nclearance_mm=35\n"
+        "[stations.r]\narm='left'\nspec='s'\nclearance_mm=35\n"
         "corner_actions=['A1','A8','L1','L8']\n",
         encoding="utf8",
     )
-    geometry = racks.geometry("r")
+    return racks
+
+
+@pytest.fixture
+def keep_ja_rack(measured_rack):
+    joints = [0, 0, 0, 0, 0, 0, 0]
+    with (measured_rack.directory / "stations.toml").open("a", encoding="utf8") as catalog:
+        catalog.write(
+            "[stations.r.keep_ja]\n"
+            f"corner_joints_deg = {[joints] * 4}\n"
+            f"entry_joints_deg = {joints}\n"
+            "world_y_offset_mm = 0\n"
+            "max_velocity_percent = 25\n"
+            "controller_acceleration_percent = 3\n"
+        )
+    return measured_rack
+
+
+def test_keep_ja_smooth_approach_is_opt_in_and_reversible(keep_ja_rack):
+    path = keep_ja_rack.directory / "stations.toml"
+    original = path.read_text(encoding="utf8")
+    geometry, legacy = keep_ja_rack.station("r")
+    assert legacy.smooth_approach is False
+    path.write_text(original + "smooth_approach = true\n", encoding="utf8")
+    assert keep_ja_rack.station("r") == (geometry, replace(legacy, smooth_approach=True))
+    path.write_text(original + "smooth_approach = false\n", encoding="utf8")
+    assert keep_ja_rack.station("r") == (geometry, legacy)
+
+
+@pytest.mark.parametrize("invalid", ["1", "0", "'false'", "'true'"])
+def test_keep_ja_rejects_non_boolean_smooth_approach(keep_ja_rack, invalid):
+    with (keep_ja_rack.directory / "stations.toml").open("a", encoding="utf8") as catalog:
+        catalog.write(f"smooth_approach = {invalid}\n")
+    with pytest.raises(ValueError, match="smooth_approach"):
+        keep_ja_rack.station("r")
+
+
+def test_pvt_playback_is_independent_of_smoothing_and_inventory(keep_ja_rack):
+    path = keep_ja_rack.directory / "stations.toml"
+    original = path.read_text(encoding="utf8")
+    geometry, legacy = keep_ja_rack.station("r")
+    assert legacy.pvt_playback is False
+    keep_ja_rack.initialize("r", geometry, {15})
+    path.write_text(original + "pvt_playback = true\n", encoding="utf8")
+    assert keep_ja_rack.station("r") == (geometry, replace(legacy, pvt_playback=True))
+    path.write_text(original + "smooth_approach = true\npvt_playback = false\n", encoding="utf8")
+    assert keep_ja_rack.station("r") == (geometry, replace(legacy, smooth_approach=True))
+    assert keep_ja_rack.checked_snapshot("r", keep_ja_rack.geometry("r")).slots[15] == "1"
+
+
+def test_reteaching_preserves_enabled_pvt_and_smoothing(keep_ja_rack):
+    with (keep_ja_rack.directory / "stations.toml").open("a", encoding="utf8") as catalog:
+        catalog.write("smooth_approach = true\npvt_playback = true\n")
+    racks = TubeRacks(keep_ja_rack.directory, keep_ja_rack.actions, simulation=False)
+    for i, action in enumerate(racks.actions(), 1):
+        update = racks.stage_corner("r", action, (i,) * 7)
+    assert update is not None
+    racks.confirm_teaching(update)
+    _, calibration = racks.station("r")
+    assert calibration.corner_joints_deg[0] == (1,) * 7
+    assert calibration.smooth_approach is True and calibration.pvt_playback is True
+
+
+@pytest.mark.parametrize("invalid", ["1", "0", "'false'", "'true'"])
+def test_keep_ja_rejects_non_boolean_pvt_playback(keep_ja_rack, invalid):
+    with (keep_ja_rack.directory / "stations.toml").open("a", encoding="utf8") as catalog:
+        catalog.write(f"pvt_playback = {invalid}\n")
+    with pytest.raises(ValueError, match="pvt_playback"):
+        keep_ja_rack.station("r")
+
+
+def test_four_corner_geometry_interpolates_measured_corners_without_pitch(measured_rack):
+    geometry = measured_rack.geometry("r")
     assert isinstance(geometry, FourCornerRackGeometry)
-    assert geometry.pose(0, above=False) == pytest.approx(actions[0].parameters["点位"])
+    assert geometry.pose(0, above=False) == pytest.approx([0, 0, 0.100, 0, 0, 0])
     assert geometry.pose(95, above=True) == pytest.approx(
         [0.110, 0.072, 0.138, 0, 0, 0], abs=1e-9
     )
@@ -173,6 +247,45 @@ def test_four_corner_geometry_interpolates_measured_corners_without_pitch(tmp_pa
     assert geometry.pose(43, above=False)[:3] == pytest.approx(
         [0.050, 0.0309090909, 0.1013376623], abs=1e-9
     )
+
+
+def test_pick_extra_lift_only_raises_the_pick_exit_in_world_z(measured_rack):
+    default = measured_rack.geometry("r")
+    assert default.pick_lift_pose(95) == pytest.approx([0.110, 0.072, 0.138, 0, 0, 0])
+    with (measured_rack.directory / "stations.toml").open("a", encoding="utf8") as catalog:
+        catalog.write("pick_extra_lift_mm = 50.0\n")
+    raised = measured_rack.geometry("r")
+    assert raised.pose(43, above=False) == default.pose(43, above=False)
+    assert raised.pose(43, above=True) == default.pose(43, above=True)
+    assert raised.pick_lift_pose(43) == pytest.approx(
+        [0.050, 0.0309090909, 0.1863376623, 0, 0, 0], abs=1e-9
+    )
+
+
+@pytest.mark.parametrize("invalid", ["-1", "nan", "inf", "true", "'50'"])
+def test_rejects_invalid_pick_extra_lift_at_station_load(measured_rack, invalid):
+    with (measured_rack.directory / "stations.toml").open("a", encoding="utf8") as catalog:
+        catalog.write(f"pick_extra_lift_mm = {invalid}\n")
+    with pytest.raises(ValueError, match="pick_extra_lift_mm"):
+        measured_rack.station("r")
+
+
+def test_pick_extra_lift_keeps_existing_inventory_compatible(measured_rack):
+    original = measured_rack.geometry("r")
+    measured_rack.initialize("r", original, {43})
+    stock = measured_rack.snapshot("r")
+    with (measured_rack.directory / "stations.toml").open("a", encoding="utf8") as catalog:
+        catalog.write("pick_extra_lift_mm = 50\n")
+    raised = measured_rack.geometry("r")
+    assert raised != original  # A running preflight must still notice a changed motion.
+    assert measured_rack.checked_snapshot("r", raised) == stock
+    index, token = measured_rack.reserve("r", raised, placing=False)
+    assert index == 43
+    measured_rack.finish("r", index, token, placing=False)
+    measured_rack.initialize("r", raised, {43}, replace=True)
+    # Preserve the schema used by installations without the extra lift setting.
+    assert "pick_extra_lift_mm" not in json.loads(measured_rack.snapshot("r").geometry_json)
+    assert measured_rack.checked_snapshot("r", original) == stock
 
 
 def test_four_corner_actions_convert_user_frame_to_device_frame(tmp_path):

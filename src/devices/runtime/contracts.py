@@ -42,6 +42,13 @@ class StandstillCheck(Protocol):
 
 
 @runtime_checkable
+class TeachingStandstillCheck(Protocol):
+    """Confirm all arms are stationary, accounting for which arm was taught."""
+
+    def confirm_teaching_standstill(self, arm: ArmId) -> bool: ...
+
+
+@runtime_checkable
 class ArmMotion(Protocol):
     def move_to_pose(
         self,
@@ -91,7 +98,7 @@ class RackMotion(Protocol):
     def prepare_rack_motion(
         self, geometry: FourCornerRackGeometry, calibration: RackJointCalibration,
         index: int, velocity_percent: int,
-        *, stop_requested: Callable[[], bool] | None = None,
+        *, picking: bool = False, stop_requested: Callable[[], bool] | None = None,
     ) -> PreparedRackMotion: ...
 
 
