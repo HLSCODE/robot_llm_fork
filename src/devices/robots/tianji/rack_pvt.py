@@ -24,6 +24,7 @@ from .feedback import (
     _try_feedback_lock,
     read_samples_locked,
 )
+from .motion_diagnostics import MotionDiagnostics
 from .rack_fmv import FMV_HZ
 from .rack_motion import JOINT_TOL
 
@@ -69,15 +70,45 @@ class PvtProgress:
         self._advance = max(10 * _CMD_RESOLUTION_DEG, min(JOINT_TOL, span / 4))
         self._origin = np.asarray(start.joints)
         self._first_index = 0
-        self._by_motion = False
+        self._motion_matched = False
+        self._first_movement_at: float | None = None
+
+    @property
+    def _by_motion(self) -> bool:
+        return self._can_infer and self._motion_matched
 
     @property
     def started(self) -> bool:
         return self._running or self._by_motion
 
+    @property
+    def movement_seen(self) -> bool:
+        return self._first_movement_at is not None
+
+    @property
+    def earliest_end(self) -> float | None:
+        if self._motion_matched:
+            return self._min_elapsed
+        # A controller may confirm the slot without providing usable joint
+        # commands. Count a full file from observed motion in that case.
+        if self._first_movement_at is not None:
+            return max(self._min_elapsed, self._first_movement_at + self._count / FMV_HZ)
+        return None
+
     def finished(self, elapsed: float) -> bool:
         # The caller also checks fresh, stationary frames and FK at the target.
-        return elapsed >= self._min_elapsed and (self._idle_after_run or self._by_motion)
+        end = self.earliest_end
+        return end is not None and elapsed >= end and (self._idle_after_run or self._by_motion)
+
+    def timing(self) -> str:
+        end = self.earliest_end
+        if end is None:
+            return "尚未确认实测位移"
+        source = "FMV 匹配" if self._motion_matched else "首次实测位移保守计时"
+        return (
+            f"{source}，计入起播延迟 {end - self._count / FMV_HZ:.3f} 秒，"
+            f"最早到位确认时间 {end:.3f} 秒"
+        )
 
     @staticmethod
     def _status(sample: ArmSample) -> tuple[int | None, int | None, int, int]:
@@ -107,7 +138,7 @@ class PvtProgress:
                 and dict(sample.pvt_inputs).get("rt_in_switch") == 0
             )
             if not initial_echo:
-                self._can_infer = self._by_motion = False
+                self._can_infer = False
         status = self._status(sample)
         if status != self._last_status:
             logger.info(
@@ -118,25 +149,29 @@ class PvtProgress:
         if sample.pvt_state == _IDLE:
             if self._running:
                 self._idle_after_run = True
-            elif silent and self._can_infer and not self._by_motion:
-                self._check_progress(sample, elapsed)
-            return
-        if self._idle_after_run or (sample.pvt_state == _RUNNING and sample.pvt_slot != self.slot):
+        elif self._idle_after_run or (sample.pvt_state == _RUNNING and sample.pvt_slot != self.slot):
             raise RuntimeError(f"PVT 槽位或运行状态异常，预期槽位 {self.slot}，{sample.status}")
-        if sample.pvt_state == _RUNNING:
+        elif sample.pvt_state == _RUNNING:
             self._running = True
         elif self._running and sample.pvt_state == _LOADING:
             raise RuntimeError(f"PVT 运行中重新加载，{sample.status}")
+
+        # A brief running -> idle pulse can precede physical motion. The slot
+        # handshake and the playback clock therefore need independent evidence.
+        if not self._motion_matched and (self._running or (silent and self._can_infer)):
+            self._check_progress(sample, elapsed)
 
     def _check_progress(self, sample: ArmSample, elapsed: float) -> None:
         """Require two distinct, advancing commands and corresponding measured movement."""
         if sample.low_speed_flag != 0:
             return
         self._moving_frames += 1
-        if len(sample.joint_cmd) != 7:
+        joints = np.asarray(sample.joints)
+        if not self.movement_seen and np.max(np.abs(joints - self._origin)) > self._advance:
+            self._first_movement_at = elapsed
+        if len(sample.joint_cmd) != 7 or elapsed > SETTLE_TIMEOUT:
             return
         cmd = np.asarray(sample.joint_cmd, dtype=float)
-        joints = np.asarray(sample.joints)
         if not np.isfinite(cmd).all() or np.max(np.abs(cmd - joints)) > JOINT_TOL:
             return
         self._tracking_frames += 1
@@ -160,10 +195,11 @@ class PvtProgress:
             self._first_index = index
             self._origin = joints
         else:
-            self._by_motion = True
+            self._motion_matched = True
             logger.info(
-                "PVT 运行状态和槽号为 0，依据七轴指令和实测位移确认启动，"
+                "PVT %s，依据七轴指令和实测位移确认起播时间，"
                 "请求槽位 %d，匹配轨迹点 %g、%g/%d，%s",
+                "已收到槽位运行反馈" if self._running else "运行状态和槽号为 0",
                 self.slot, self._first_index / 2 + 1, index / 2 + 1, self._count, sample.status,
             )
         remaining = self._count / FMV_HZ - index / _FEEDBACK_HZ
@@ -173,8 +209,12 @@ class PvtProgress:
 class PvtPlayback:
     """Validate mode changes and the selected arm's PVT slot on fresh feedback."""
 
-    def __init__(self, session: Any, arm: str, check_stop: Callable[[], None]) -> None:
+    def __init__(
+        self, session: Any, arm: str, check_stop: Callable[[], None], diag: MotionDiagnostics,
+    ) -> None:
         self.session = session
+        self.diag = diag
+        self._sdk_wait = 0.0
         self.backend = session.robot_backend
         self.arm = arm
         self.index = {"A": 0, "B": 1}[arm]
@@ -192,20 +232,28 @@ class PvtPlayback:
 
     def check_idle(self) -> None:
         """Do not replace a previous file while its slot is still in use."""
+        started = time.monotonic()
         with self.session._lock:
+            self._sdk_wait = time.monotonic() - started
             sample = self._sample(ARM_STATE_POSITION)
         if not sample.stopped:
             raise RuntimeError(f"PVT 槽位未停稳，{sample.status}")
 
     def _switch_locked(self, mode: int) -> None:
+        self.diag.stage(f"切换模式 {mode} 等待应答")
         self.check_stop()
         self.switch_requested = True
+        sent = time.monotonic()
         if not (
             self.backend.clear_set()
             and self.backend.set_state(self.arm, mode)
             and self.backend.send_cmd_wait_response(_ACK_TIMEOUT_MS)
         ):
             raise RuntimeError(f"PVT 控制器未确认切换至模式 {mode}")
+        logger.info(
+            "PVT 切模命令已应答，臂 %s，目标模式 %d，耗时 %.3f 秒，等待实际反馈",
+            self.arm, mode, time.monotonic() - sent,
+        )
 
     @contextmanager
     def _ready_locked(
@@ -214,22 +262,50 @@ class PvtPlayback:
     ) -> Iterator[ArmSample]:
         """Keep the final fresh frame and its command under the same SDK lock."""
         started = updated = time.monotonic()
-        settled = 0
+        phase = f"等待模式 {modes[-1]} 停稳"
+        self.diag.stage(phase)
+        busy_since = None
+        settled = fresh = 0
+        last: ArmSample | None = None
+        max_gap = 0.0
         while time.monotonic() - started < SETTLE_TIMEOUT:
             self.check_stop()
             time.sleep(POLL_INTERVAL)
             with _try_feedback_lock(self.session) as acquired:
                 now = time.monotonic()
                 if now - updated >= FEEDBACK_TIMEOUT:
-                    raise ArmFeedbackTimeout(f"PVT 切换时反馈未刷新，最后帧号 {previous}")
+                    status = last.status if last else f"帧号 {previous}"
+                    wait = now - busy_since if busy_since is not None else 0.0
+                    raise ArmFeedbackTimeout(
+                        f"PVT 切换时反馈未刷新，臂 {self.arm}，目标模式 {modes[-1]}，最后{status}，"
+                        f"累计 SDK 锁等待 {self._sdk_wait + wait:.3f} 秒"
+                    )
                 if not acquired:
+                    if busy_since is None:
+                        busy_since = now
+                        self.diag.stage(f"{phase}，等待 SDK 锁")
                     continue
+                if busy_since is not None:
+                    self._sdk_wait += now - busy_since
+                    self.diag.stage(phase)
+                    busy_since = None
                 sample = self._sample(*modes)
                 if sample.frame == previous:
                     continue
+                fresh += 1
+                max_gap = max(max_gap, now - updated)
+                changed = (
+                    last is None or sample.mode != last.mode or sample.stopped != last.stopped
+                )
+                last = sample
                 updated, previous = now, sample.frame
                 if sample.pvt_state != _IDLE:
                     raise RuntimeError(f"PVT 切换时槽位非空闲，{sample.status}")
+                if len(modes) > 1 and changed:
+                    logger.info(
+                        "PVT 切模反馈，臂 %s，目标模式 %d，已等待 %.3f 秒，%s",
+                        self.arm, modes[-1], now - started, sample.status,
+                    )
                 if sample.mode != modes[-1] or (len(modes) > 1 and not sample.stopped):
                     settled = 0
                     continue
@@ -241,7 +317,11 @@ class PvtPlayback:
                     self.check_stop()
                     yield sample
                     return
-        raise RuntimeError(f"PVT 等待模式 {modes[-1]} 停稳超时，最后帧号 {previous}")
+        status = last.status if last else f"帧号 {previous}"
+        raise RuntimeError(
+            f"PVT 等待模式 {modes[-1]} 停稳超时，臂 {self.arm}，最后{status}，"
+            f"新帧 {fresh}，连续停稳 {settled}/2，切模阶段最大新帧间隔 {max_gap:.3f} 秒"
+        )
 
     @contextmanager
     def _upload_window(self) -> Iterator[None]:
@@ -261,7 +341,10 @@ class PvtPlayback:
     ) -> ArmSample:
         # RobotClient.run_trajectory would first move to the file's first row
         # and then block without a deadline. Here the arm must already be there.
+        self.diag.stage("等待上传互斥锁")
+        queued = time.monotonic()
         with self._upload_window():
+            queue_wait = time.monotonic() - queued
             with self._ready_locked(previous, (ARM_STATE_POSITION,), 0, check_pose) as before:
                 self._switch_locked(ARM_STATE_PVT)
             modes = (ARM_STATE_POSITION, _TO_PVT, ARM_STATE_PVT)
@@ -269,22 +352,43 @@ class PvtPlayback:
                 # An upload (even a failed one) invalidates the SDK's cached
                 # hand-taught file in this slot. Keep the peer's cache intact.
                 self.session._uploaded_trajectory_fingerprints.pop(self.arm, None)
-                logger.info("PVT 开始上传，臂 %s，槽位 %d，文件 %s", self.arm, self.slot, path)
+                logger.info(
+                    "PVT 开始上传，臂 %s，槽位 %d，文件 %s，上传互斥等待 %.3f 秒，"
+                    "累计 SDK 锁等待 %.3f 秒，%s",
+                    self.arm, self.slot, path, queue_wait, self._sdk_wait, self.diag.peer(),
+                )
+                self.diag.stage(f"PVT 上传槽位 {self.slot} 等待 SDK 返回")
                 self.check_stop()
                 sent = time.monotonic()
-                # SDK 0.2 has no upload timeout. Never launch after an overrun.
-                if not self.backend.send_pvt_file(self.arm, str(path), self.slot):
-                    raise RuntimeError(f"PVT 上传失败，臂 {self.arm}，槽位 {self.slot}")
-                if time.monotonic() - sent >= FEEDBACK_TIMEOUT:
-                    raise ArmFeedbackTimeout(f"PVT 上传超过反馈时限，未启动槽位 {self.slot}")
+                uploaded = self.backend.send_pvt_file(self.arm, str(path), self.slot)
+                upload_time = time.monotonic() - sent
+            # Keep diagnostic facts for the existing dispatch/failure log. Do not
+            # let a slow log handler delay the launch, feedback deadline or stop.
+            self.diag.dispatch = (
+                f"，PVT 上传返回 {uploaded}，SDK 耗时 {upload_time:.3f} 秒"
+            )
+            # SDK 0.2 has no upload timeout. Never launch after an overrun.
+            if not uploaded:
+                raise RuntimeError(f"PVT 上传失败，臂 {self.arm}，槽位 {self.slot}")
+            if upload_time >= FEEDBACK_TIMEOUT:
+                raise ArmFeedbackTimeout(f"PVT 上传超过反馈时限，未启动槽位 {self.slot}")
             with self._ready_locked(ready.frame, (ARM_STATE_PVT,), 0.3, check_pose) as start:
-                if not (
+                # Avoid synchronous log I/O between the final fresh frame and dispatch.
+                self.diag.stage(f"PVT 启动命令槽位 {self.slot} 等待应答")
+                launched = time.monotonic()
+                acknowledged = (
                     self.backend.clear_set()
                     and self.backend.set_pvt_id(self.arm, self.slot)
                     and self.backend.send_cmd_wait_response(_ACK_TIMEOUT_MS)
-                ):
-                    raise RuntimeError(f"PVT 控制器未确认启动槽位 {self.slot}")
-                return start
+                )
+                elapsed = time.monotonic() - launched
+            self.diag.dispatch += (
+                f"，PVT 启动命令下发前帧号 {start.frame}，上传返回至发送 {launched - sent - upload_time:.3f} 秒，"
+                f"应答结果 {acknowledged}，应答耗时 {elapsed:.3f} 秒，累计 SDK 锁等待 {self._sdk_wait:.3f} 秒"
+            )
+            if not acknowledged:
+                raise RuntimeError(f"PVT 控制器未确认启动槽位 {self.slot}")
+            return start
 
     def read(self) -> ArmSample | None:
         with _try_feedback_lock(self.session) as acquired:

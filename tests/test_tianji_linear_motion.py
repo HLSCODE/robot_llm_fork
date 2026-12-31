@@ -215,3 +215,156 @@ def test_nonblocking_linear_and_joint_moves_do_not_wait(device):
     client.movel.assert_called_once()
     client.movej_p.assert_called_once()
     session.read_state_buffer.assert_not_called()
+
+
+def test_movel_reports_while_blocked_without_competing_for_sdk_or_stopping(device, caplog):
+    import logging
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from src.observability.logging_config import LoggingContextFilter, log_context
+
+    robot, client, session, _ = device
+    raw = snapshot(0, 510, low_speed=0)
+    raw["outputs"][0].update(fb_joint_vel=[1.] * 7, fb_joint_cmd=[2.] * 7)
+    session.get_sub_data_raw.return_value = raw
+    session._dcss.m_Out[0].m_OutFrameSerial = 510
+    session._dcss.m_Out[0].m_TrajState = 2
+    session.read_state_buffer.side_effect = [snapshot(0, f) for f in (511, 512, 513)]
+    peer_ready, release, warned = Event(), Event(), Event()
+
+    class Probe(logging.Handler):
+        def emit(self, record):
+            if "订阅帧未刷新" in record.getMessage():
+                warned.set()
+
+    handler = Probe()
+    handler.addFilter(LoggingContextFilter())
+    root = logging.getLogger()
+    root.addHandler(handler)
+
+    def peer(**kwargs):
+        peer_ready.set()
+        assert release.wait(6)
+        return 0
+
+    def stalled(*args, **kwargs):
+        with session._lock:
+            assert warned.wait(3), "MoveL 没有在 SDK 阻塞期间告警"
+            session.read_state_buffer.assert_not_called()
+            client.quick_stop.assert_not_called()
+        session._dcss.m_Out[0].m_TrajState = 0
+        return 0
+
+    client.movej.side_effect = lambda *args, **kwargs: peer()
+    client.movel.side_effect = stalled
+    try:
+        with caplog.at_level("INFO"), ThreadPoolExecutor(max_workers=1) as pool:
+            from src.devices.runtime.arm_models import JointVector
+
+            future = pool.submit(robot.move_to_joints, ArmId.RIGHT, JointVector((0.,) * 7))
+            try:
+                assert peer_ready.wait(1)
+                with log_context(run_id="left-stalled", operation="execution.run"):
+                    robot.move_to_pose(ArmId.LEFT, POSE, MotionMode.LINEAR)
+            finally:
+                release.set()
+            future.result(timeout=2)
+    finally:
+        root.removeHandler(handler)
+    diagnostics = [r for r in caplog.records if "MoveL 诊断" in r.message]
+    assert diagnostics and all(r.run_id == "left-stalled" for r in diagnostics)
+    report = "\n".join(r.message for r in diagnostics)
+    for field in ("帧号 510", "cur_state=1", "low_speed_flag=0", "SDK 锁忙", "fb_joint_vel",
+                  "fb_joint_cmd", "实测关节角", "距终点", "姿态误差", "对侧右臂 MoveJ", "stalled"):
+        assert field in report
+    assert report.count("调用栈") == 1
+    assert session.read_state_buffer.call_count == 3
+    client.movel.assert_called_once()
+    client.quick_stop.assert_not_called()
+
+
+@pytest.mark.parametrize("motion", ["MoveJ", "MoveJ_P", "MoveL", "MoveL_nonblocking"])
+def test_stop_during_diagnostic_registration_cancels_dispatch(device, monkeypatch, motion):
+    from src.devices.robots.tianji.motion_diagnostics import MotionDiagnostics
+    from src.devices.runtime.arm_models import JointVector
+
+    robot, client, _, _ = device
+    enter = MotionDiagnostics.__enter__
+
+    def stop_on_enter(observer):
+        result = enter(observer)
+        robot.stop(StopMode.QUICK)
+        return result
+
+    monkeypatch.setattr(MotionDiagnostics, "__enter__", stop_on_enter)
+    with pytest.raises(RobotOperationError, match="停止后"):
+        if motion == "MoveJ":
+            robot.move_to_joints(ArmId.LEFT, JointVector((0.,) * 7))
+        else:
+            mode = MotionMode.JOINT if motion == "MoveJ_P" else MotionMode.LINEAR
+            opts = MotionOptions(blocking=motion != "MoveL_nonblocking")
+            robot.move_to_pose(ArmId.LEFT, POSE, mode, opts)
+    client.movej.assert_not_called()
+    client.movej_p.assert_not_called()
+    client.movel.assert_not_called()
+
+
+@pytest.mark.parametrize("mode", ["no_motion", "early_stop", "at_goal", "bad_cache"])
+def test_observer_reports_without_refreshing_or_replacing_sdk_feedback(
+    mode, device, monkeypatch, caplog,
+):
+    from src.devices.robots.tianji import motion_diagnostics as diagnostics
+    from tj_robot_proj import SE3
+
+    _, _, session, _ = device
+    now = 0.
+    base = SE3.identity().matrix
+    target = SE3.exp([0, 0, 0, 0, 0, .8705 if mode == "at_goal" else .9005])
+    observer = diagnostics.MotionDiagnostics(session, "A", "MoveL")
+
+    def advance(dt):
+        nonlocal now
+        now += dt
+        return now > 4
+
+    def read_cache():
+        if mode == "bad_cache":
+            raise ValueError("subscription unavailable")
+        frame = round(now * 1000)
+        session._dcss.m_Out[0].m_OutFrameSerial = frame
+        raw = snapshot(0, frame)
+        if mode == "early_stop" and now > .3:
+            raw["outputs"][0]["fb_joint_pos"][0] = 1.
+        return raw
+
+    session.get_sub_data_raw.side_effect = read_cache
+    monkeypatch.setattr(diagnostics, "monotonic", lambda: now)
+    monkeypatch.setattr(observer._done, "wait", advance)
+    with caplog.at_level("INFO"), observer:
+        observer.stage("等待 SDK 返回")
+        observer._observe_movel(base, target, .002)
+    assert caplog.text.count("调用栈") == 1
+    assert {
+        "no_motion": "尚未观察到明显关节位移",
+        "early_stop": "运动后关节无明显变化",
+        "at_goal": "估算已到位但 SDK 未返回",
+        "bad_cache": "未获得订阅反馈",
+    }[mode] in caplog.text
+    if mode != "bad_cache":
+        assert "m_TrajState=0" in caplog.text
+        assert "订阅帧未刷新" not in caplog.text
+    session.read_state_buffer.assert_not_called()
+    assert observer._done.is_set()
+
+
+def test_watcher_start_failure_does_not_replace_sdk_result(device, monkeypatch, caplog):
+    from src.devices.robots.tianji import motion_diagnostics as diagnostics
+
+    robot, client, session, _ = device
+    session.read_state_buffer.side_effect = [snapshot(0, i) for i in range(3)]
+    monkeypatch.setattr(diagnostics.Thread, "start", Mock(side_effect=RuntimeError("no thread")))
+    robot.move_to_pose(ArmId.LEFT, POSE, MotionMode.LINEAR)
+    assert "诊断线程不可用" in caplog.text
+    client.movel.assert_called_once()
+    client.quick_stop.assert_not_called()

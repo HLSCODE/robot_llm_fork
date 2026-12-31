@@ -3,6 +3,7 @@ from __future__ import annotations
 import math
 import logging
 from collections.abc import Callable, Sequence
+from contextlib import nullcontext
 from pathlib import Path
 from threading import RLock
 from time import monotonic
@@ -11,6 +12,7 @@ from typing import TYPE_CHECKING, Protocol
 from ....domain.tube_rack import FourCornerRackGeometry, RackJointCalibration
 from ...runtime.contracts import PreparedRackMotion
 from .feedback import describe_feedback, wait_for_standstill
+from .motion_diagnostics import MotionDiagnostics
 
 if TYPE_CHECKING:
     from .rack_execution import RackExecutor
@@ -239,7 +241,10 @@ class TianjiRobotDriver:
         ):
             raise ValueError("Cartesian tolerance requires linear motion and a positive finite value")
         epoch = self._stop_epoch[sdk_arm]
-        with self._arm_locks[sdk_arm]:
+        # Register joint commands before the final stop-epoch check. MoveL
+        # registers in the SDK runtime, where its pose and tolerance are known.
+        observer = nullcontext() if linear else self._joint_trace(sdk_arm, "MoveJ_P", velocity_percent)
+        with self._arm_locks[sdk_arm], observer:
             self._require_open()
             _log_motion_request(sdk_arm, "MoveL" if linear else "MoveJ_P", target, velocity_percent, blocking)
             if epoch != self._stop_epoch[sdk_arm]:
@@ -275,7 +280,7 @@ class TianjiRobotDriver:
                 raise ValueError(f"Tianji joint {index + 1} target exceeds configured limits")
         arm = _validate_arm(arm)
         epoch = self._stop_epoch[arm]
-        with self._arm_locks[arm]:
+        with self._arm_locks[arm], self._joint_trace(arm, "MoveJ", velocity_percent):
             self._require_open()
             _log_motion_request(arm, "MoveJ", target, velocity_percent, blocking)
             if epoch != self._stop_epoch[arm]:
@@ -286,6 +291,10 @@ class TianjiRobotDriver:
                 velocity_percent=velocity_percent,
                 blocking=blocking,
             )
+
+    def _joint_trace(self, arm: str, command: str, speed: int) -> MotionDiagnostics:
+        session = getattr(self._runtime, "diagnostic_session", self._runtime)
+        return MotionDiagnostics(session, arm, f"{command} {speed}%")
 
     def quick_stop(self, arm: str) -> None:
         # Stops must remain callable while a blocking motion owns the command lock.
@@ -501,6 +510,10 @@ class _OfficialTianjiSdkRuntime:
             )
         )
 
+    @property
+    def diagnostic_session(self) -> object:
+        return self._client._session
+
     def initialize(self) -> None:
         self._client.initialize()
 
@@ -533,35 +546,44 @@ class _OfficialTianjiSdkRuntime:
     ) -> None:
         index = {"A": 0, "B": 1}[arm]
         label = ("左臂", "右臂")[index]
-        try:
-            result = _call_motion(
-                arm, "MoveL",
-                lambda: self._client.movel(
-                    self._arm_type[arm],
-                    self._pose_factory(pose),
-                    vel=velocity_percent,
-                    is_block=blocking,
-                    tolerance=self._movel_tolerance if tolerance is None else min(self._movel_tolerance, tolerance),
-                ),
-            )
-        except Exception:
+        limit = self._movel_tolerance if tolerance is None else min(self._movel_tolerance, tolerance)
+        target = self._pose_factory(pose)
+        with MotionDiagnostics(self._client._session, arm, "MoveL") as trace:
             if blocking:
-                logger.warning(
-                    "天机%s MoveL 异常后反馈，速度 %d%%，%s",
-                    label, velocity_percent, describe_feedback(self._client, index),
+                trace.watch_movel(getattr(self, "_bases", {}).get(arm, ()), target, limit)
+            # Recheck after registration, including for nonblocking requests.
+            if stop_requested is not None and stop_requested():
+                raise RuntimeError("停止后已取消排队的运动指令")
+            try:
+                result = _call_motion(
+                    arm, "MoveL",
+                    lambda: self._client.movel(
+                        self._arm_type[arm],
+                        target,
+                        vel=velocity_percent,
+                        is_block=blocking,
+                        tolerance=limit,
+                    ),
                 )
-            raise
-        if type(result) is not int or result not in (0, 1):
-            raise RuntimeError(f"天机{label} MoveL 返回值无效（{result!r}）")
-        if result == 1:
-            raise RuntimeError(f"天机{label} MoveL 被末端按钮中断")
-        if blocking:
-            # SDK 0.2 returns on pose tolerance, possibly during deceleration.
-            # Keep the driver's command lock until this arm has actually settled.
-            sample = wait_for_standstill(
-                self._client._session, index, " MoveL", stop_requested=stop_requested,
-            )
-            logger.info("天机%s MoveL 已停稳，速度 %d%%，%s", label, velocity_percent, sample.status)
+            except Exception:
+                if blocking:
+                    logger.warning(
+                        "天机%s MoveL 异常后反馈，速度 %d%%，%s",
+                        label, velocity_percent, describe_feedback(self._client, index),
+                    )
+                raise
+            if type(result) is not int or result not in (0, 1):
+                raise RuntimeError(f"天机{label} MoveL 返回值无效（{result!r}）")
+            if result == 1:
+                raise RuntimeError(f"天机{label} MoveL 被末端按钮中断")
+            if blocking:
+                # SDK 0.2 returns on pose tolerance, possibly during deceleration.
+                # Keep the driver's command lock until this arm has actually settled.
+                trace.stage("SDK 已返回，等待停稳")
+                sample = wait_for_standstill(
+                    self._client._session, index, " MoveL", stop_requested=stop_requested,
+                )
+                logger.info("天机%s MoveL 已停稳，速度 %d%%，%s", label, velocity_percent, sample.status)
 
     def read_state(self, arm: str) -> dict[str, object]:
         if not self._client.connected or self._client.closed:

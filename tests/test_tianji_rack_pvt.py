@@ -163,6 +163,8 @@ def simulation(directory, arm="A"):
     def switch(arm, state_value):
         assert session._lock.locked()
         state.commands.append(("mode", arm, state_value))
+        if state_value == 1:
+            state.restore_at = state.time - state.running_since
         if state.fault != "stuck":
             state.mode = state_value
         return True
@@ -352,8 +354,77 @@ def test_silent_pvt_waits_for_delayed_playback_and_any_late_running_state(
     silent_pvt(session, state, step, delay=0.250, fault=fault)
     control.execute(step, lambda: False, 3)
     assert state.time - state.running_since >= 0.250 + minimum
+    assert state.restore_at < 0.250 + minimum + 0.12
     assert state.commands[-1] == ("mode", "A", 1)
     control.client.quick_stop.assert_not_called()
+
+
+@pytest.mark.parametrize(("report", "command"), [
+    ("silent", None), ("pulse", None), ("sustained", None),
+    ("pulse", "no_command"), ("pulse", "nonfinite"), ("pulse", "off_path"),
+])
+def test_lift_waits_for_delayed_playback_including_repeated_endpoints(
+    monkeypatch, tmp_path, caplog, report, command,
+):
+    """A1 reported running for one poll before the delayed 3901-row lift started."""
+    control, session, state = setup(monkeypatch, tmp_path)
+    original = segment(0., 8.)
+    rows = tuple(map(tuple, np.linspace(original.start_deg, original.end_deg, 388).tolist()))
+    step = control.planner.as_fmv(replace(original, points_deg=rows + (original.end_deg,) * 3))
+    assert len(step.points_deg) == 3901
+    delay = 0.213
+    finish = delay + len(step.points_deg) / 500
+    silent_pvt(session, state, step, delay=delay, fault=command)
+    read = session.read_state_buffer.side_effect
+
+    def lift():
+        raw = read()
+        if state.running_since is not None:
+            t = state.time - state.running_since
+            data, out = raw["inputs"][0], raw["outputs"][0]
+            if t < 0.047:
+                data.update(pvt_run_state=1, pvt_run_id=1)
+            elif (report == "pulse" and t < 0.058) or (report == "sustained" and t < finish - 0.064):
+                data.update(pvt_run_state=2, pvt_run_id=1)
+            if t >= finish - 0.064:
+                out["low_speed_flag"] = [1]
+        return raw
+
+    session.read_state_buffer.side_effect = lift
+    with caplog.at_level("INFO"):
+        control.execute(step, lambda: False, 3)
+    # Check the command itself. Waiting for mode feedback can hide an early request.
+    assert finish <= state.restore_at < finish + 0.20
+    assert "转为停稳但未到位" not in caplog.text
+    assert "起播延迟" in caplog.text
+    assert state.commands == [("mode", "A", 2), ("play", "A", 1), ("mode", "A", 1)]
+    control.client.quick_stop.assert_not_called()
+
+
+@pytest.mark.parametrize(("mode", "moving"), [(2, False), (101, False), (1, True)])
+def test_restore_timeout_reports_fresh_transition_feedback_separately(
+    monkeypatch, tmp_path, caplog, mode, moving,
+):
+    control, session, state = setup(monkeypatch, tmp_path)
+    read = session.read_state_buffer.side_effect
+
+    def stuck():
+        raw = read()
+        if state.mode == 1 and state.running_since is not None:
+            raw["states"][0]["cur_state"] = mode
+            raw["outputs"][0]["low_speed_flag"] = [int(not moving)]
+        return raw
+
+    session.read_state_buffer.side_effect = stuck
+    with caplog.at_level("INFO"), pytest.raises(RuntimeError, match="等待模式 1 停稳超时") as exc:
+        control.execute(control.planner.as_fmv(state.target), lambda: False, 3)
+    assert f"cur_state={mode}" in str(exc.value)
+    assert f"low_speed_flag={int(not moving)}" in str(exc.value)
+    assert f"帧号 {state.frame}" in str(exc.value)
+    assert "切模反馈" in caplog.text and "恢复位置模式异常" in caplog.text
+    assert "最大新帧间隔 2." not in caplog.text
+    assert state.commands == [("mode", "A", 2), ("play", "A", 1), ("mode", "A", 1)]
+    control.client.quick_stop.assert_called_once_with(control.arm)
 
 
 def test_silent_pvt_rejects_wrong_slot_even_during_restore(monkeypatch, tmp_path):
@@ -489,3 +560,65 @@ def test_dual_pvt_uses_shared_session_and_overlaps_playback_only(tmp_path):
     assert a.uploaded == [tmp_path / "left.fmv"] and b.uploaded == [tmp_path / "right.fmv"]
     assert a.mode == b.mode == 1
     assert not session._uploaded_trajectory_fingerprints
+
+
+def test_pvt_diagnoses_blocked_upload_and_records_ack_separately(monkeypatch, tmp_path, caplog):
+    import logging
+
+    control, session, state = setup(monkeypatch, tmp_path)
+    uploaded = session.robot_backend.send_pvt_file.side_effect
+    warned = Event()
+
+    class Probe(logging.Handler):
+        def emit(self, record):
+            if "PVT 上传" in record.getMessage() and "调用栈" in record.getMessage():
+                warned.set()
+
+    def blocked_upload(*args):
+        assert session._lock.locked()
+        assert warned.wait(3), "PVT 上传未返回时没有独立告警"
+        session.robot_backend.set_pvt_id.assert_not_called()
+        control.client.quick_stop.assert_not_called()
+        return uploaded(*args)
+
+    session.robot_backend.send_pvt_file.side_effect = blocked_upload
+    handler = Probe()
+    root = logging.getLogger()
+    root.addHandler(handler)
+    try:
+        with caplog.at_level("INFO"):
+            control.execute(control.planner.as_fmv(state.target), lambda: False, 3)
+    finally:
+        root.removeHandler(handler)
+    for text in ("blocked_upload", "SDK 锁等待", "上传互斥等待", "PVT 上传返回",
+                 "PVT 启动命令", "应答耗时", "对侧右臂"):
+        assert text in caplog.text
+    assert caplog.text.index("PVT 上传返回") < caplog.text.index("PVT 启动命令")
+    assert state.commands == [("mode", "A", 2), ("play", "A", 1), ("mode", "A", 1)]
+    control.client.quick_stop.assert_not_called()
+
+
+def test_pvt_ack_logging_does_not_postpone_feedback_timeout(monkeypatch, tmp_path, caplog):
+    import logging
+    from src.devices.robots.tianji import rack_pvt
+
+    control, session, state = setup(monkeypatch, tmp_path)
+    delays = []
+
+    class SlowLog(logging.Handler):
+        def emit(self, record):
+            if "PVT 启动命令" in record.getMessage() and not delays:
+                delays.append((session._lock.locked(), rack_pvt._UPLOAD_LOCK.locked()))
+                state.time += 1.25
+
+    handler = SlowLog()
+    root = logging.getLogger()
+    root.addHandler(handler)
+    try:
+        with caplog.at_level("INFO"), pytest.raises(TimeoutError, match="反馈未刷新"):
+            control.execute(control.planner.as_fmv(state.target), lambda: False, 3)
+    finally:
+        root.removeHandler(handler)
+    assert delays == [(False, False)]
+    assert state.time - state.running_since < 1.5
+    control.client.quick_stop.assert_called_once_with(control.arm)

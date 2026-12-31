@@ -19,6 +19,7 @@ from ...runtime.arm_models import ArmFeedbackTimeout, ArmStandstillTimeout
 from .feedback import (
     FEEDBACK_TIMEOUT, POLL_INTERVAL, SETTLE_TIMEOUT, ArmSample, read_samples_locked, wait_for_standstill,
 )
+from .motion_diagnostics import MotionDiagnostics
 from .rack_fmv import FMV_HZ, PLAYBACK_HZ, write_fmv
 from .rack_motion import JOINT_TOL, MAX_ANGLE_DEG, MAX_SIDE_MM, Line, RackPlanner, _angles, same_pose
 from .rack_pvt import PvtPlayback, PvtProgress
@@ -42,6 +43,7 @@ class _SegmentTrace:
     sampled_at: float = 0.0
     max_gap: float = 0.0
     settled: int = 0
+    restoring_at: float | None = None
 
     def feedback(self) -> str:
         if self.sample is None or self.measured is None:
@@ -59,14 +61,24 @@ class _SegmentTrace:
             f"实测关节角 {self.sample.joints}{cmd}{vel}"
         )
 
-    def failure(self, error: Exception, failed_at: float) -> None:
+    def failure(self, error: Exception, failed_at: float, dispatch: str = "") -> None:
         # The nearest point is an estimate, not a controller playback index.
         # Do the full point-set scan only after issuing the stop commands.
         stop_time = time.monotonic() - failed_at
         if self.accepted_at is None:
             logger.warning(
-                "%s 下发异常，%s，下发耗时 %.3f 秒，停止处理 %.3f 秒，%s",
-                self.label, self.start.status, failed_at - self.sent_at, stop_time, error,
+                "%s 下发异常，%s，下发耗时 %.3f 秒，停止处理 %.3f 秒，%s%s",
+                self.label, self.start.status, failed_at - self.sent_at, stop_time, error, dispatch,
+            )
+            return
+        if self.restoring_at is not None:
+            # Mode restoration polls its own fresh frames. The final motion
+            # sample is not the most recent frame from the mode transition.
+            logger.warning(
+                "%s 恢复位置模式异常，%s，回放等待 %.3f 秒，恢复耗时 %.3f 秒，"
+                "停止处理 %.3f 秒，回放阶段最大新帧间隔 %.3f 秒，切模前反馈 %s",
+                self.label, error, self.restoring_at - self.accepted_at,
+                failed_at - self.restoring_at, stop_time, self.max_gap, self.feedback(),
             )
             return
         nearest = ""
@@ -250,7 +262,10 @@ class RackExecutor:
             if step.fmv_hz is not None:
                 if self.pvt_directory is None or step.fmv_hz != FMV_HZ:
                     raise ValueError("试管架 PVT 回放缺少缓存目录或采样频率不符")
-                self._execute_pvt(step, line, start, self.pvt_directory, check_stop)
+                with MotionDiagnostics(self.session, self.arm.value, f"PVT {step.name}") as diag:
+                    diag.stage("等待 SDK 锁检查槽位")
+                    diag.watch_pvt()
+                    self._execute_pvt(step, line, start, self.pvt_directory, check_stop, diag)
                 return
             kine = self.session.kinematics
             backend = self.session.robot_backend
@@ -309,10 +324,12 @@ class RackExecutor:
 
     def _execute_pvt(
         self, step: RackSegment, line: Line, start: ArmSample, directory: Path, check_stop: Callable[[], None],
+        diag: MotionDiagnostics,
     ) -> None:
-        pvt = PvtPlayback(self.session, self.arm.value, check_stop)
+        pvt = PvtPlayback(self.session, self.arm.value, check_stop, diag)
         pvt.check_idle()
         check_stop()
+        diag.stage("写入 FMV 缓存")
         path = write_fmv(directory, self.arm.value, np.asarray(step.points_deg))
         check_stop()
         label = f"天机{('左臂', '右臂')[self.index]} KeepJA PVT 槽位 {pvt.slot} {step.name}"
@@ -326,17 +343,20 @@ class RackExecutor:
 
         try:
             trace.start = pvt.start(path, start.frame, lambda s: self._check_start(s, step))
+            diag.stage("回放")
             last = self._wait(trace, check_stop, pvt=pvt)
+            trace.restoring_at = time.monotonic()
             pvt.restore(last.frame, check_end)
             check_stop()
             logger.info("%s 已恢复位置模式，缓存文件 %s", label, path)
         except Exception as exc:
             if pvt.switch_requested:
                 failed_at = time.monotonic()
+                diag.stage("异常后请求停止")
                 try:
                     self.client.quick_stop(self.arm)
                 finally:
-                    trace.failure(exc, failed_at)
+                    trace.failure(exc, failed_at, diag.dispatch)
             raise
 
     def _wait(
@@ -356,9 +376,9 @@ class RackExecutor:
         logged_early_stop = False
         logger.info(
             "%s 已下发，%d 点，起始%s，下发耗时 %.3f 秒，预计 %.3f 秒，等待上限 %.3f 秒，"
-            "起点关节角 %s",
+            "起点关节角 %s%s",
             trace.label, len(step.points_deg), trace.start.status, last_update - trace.sent_at,
-            expected, expected + 5, trace.start.joints,
+            expected, expected + 5, trace.start.joints, pvt.diag.dispatch if pvt else "",
         )
         settled = 0
         while time.monotonic() < deadline:
@@ -381,6 +401,8 @@ class RackExecutor:
                     )
                 elapsed = now - trace.accepted_at
                 if progress:
+                    if pvt:
+                        pvt.diag.stage("回放")
                     progress.observe(sample, elapsed)
                     if not progress.started and elapsed >= SETTLE_TIMEOUT:
                         raise RuntimeError(
@@ -393,13 +415,14 @@ class RackExecutor:
                 if settled >= 2:
                     check_stop()
                     logger.info(
-                        "%s 已停稳，等待耗时 %.3f 秒，%s，实测关节角 %s",
+                        "%s 已停稳，等待耗时 %.3f 秒，%s，实测关节角 %s%s",
                         trace.label, now - trace.accepted_at, sample.status, sample.joints,
+                        f"，{progress.timing()}" if progress else "",
                     )
                     return sample
                 early_stop = (
                     was_moving and sample.stopped and not reached and not logged_early_stop
-                    and (progress is None or progress.started)
+                    and (progress is None or (progress.started and progress.movement_seen))
                 )
                 if (early_stop or now >= next_log) and logger.isEnabledFor(logging.INFO):
                     logged_early_stop |= early_stop
@@ -410,4 +433,5 @@ class RackExecutor:
                         now - trace.accepted_at, trace.feedback(),
                     )
             time.sleep(POLL_INTERVAL)
-        raise RuntimeError(f"{step.name} 超时，未确认七轴到位并停稳")
+        timing = f"，{progress.timing()}" if progress else ""
+        raise RuntimeError(f"{step.name} 超时，未确认七轴到位并停稳{timing}")
