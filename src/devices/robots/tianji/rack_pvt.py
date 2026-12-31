@@ -38,6 +38,10 @@ _IDLE, _LOADING, _RUNNING = 0, 1, 2
 _ACK_TIMEOUT_MS = 50
 _CMD_RESOLUTION_DEG = 0.0001  # SDK structure2dict rounds joint angles to four decimals.
 _FEEDBACK_HZ = 2 * FMV_HZ  # The 1 ms feedback may contain the midpoint of two 2 ms rows.
+# Application bounds for accepting evidence while the low-speed bit stays set.
+# These are not the controller's switching thresholds.
+_MICRO_SPAN_DEG = 4 * JOINT_TOL
+_MICRO_RATE_DEG_S = 1.0
 # The native SDK uses a detached file transfer thread. Separate the two
 # automatic uploads through its settling period, without blocking peer motion.
 _UPLOAD_LOCK = Lock()
@@ -58,6 +62,16 @@ class PvtProgress:
         # Only the first two seconds can contribute to startup confirmation.
         prefix = int((SETTLE_TIMEOUT + _ACK_TIMEOUT_MS / 1000) * FMV_HZ) + 1
         rows = np.asarray(step.points_deg[:prefix])
+        # Bound the entire preflighted file, including intermediate excursions.
+        self._micro = (
+            1 < self._count <= prefix
+            and np.ptp(rows, axis=0).max() <= _MICRO_SPAN_DEG
+            and np.max(np.abs(np.diff(rows, axis=0))) * FMV_HZ <= _MICRO_RATE_DEG_S
+        )
+        self._low_speed_frames = 0
+        self._low_speed_match = False
+        self._end_command_seen = False
+        self._tracking_end = False
         # Same row or half-row for all seven joints. Do not independently
         # match each joint or widen the command tolerance to a full step.
         self._points = np.empty((2 * len(rows) - 1, 7))
@@ -83,7 +97,7 @@ class PvtProgress:
 
     @property
     def movement_seen(self) -> bool:
-        return self._first_movement_at is not None
+        return self._motion_matched or self._first_movement_at is not None
 
     @property
     def earliest_end(self) -> float | None:
@@ -97,6 +111,8 @@ class PvtProgress:
 
     def finished(self, elapsed: float) -> bool:
         # The caller also checks fresh, stationary frames and FK at the target.
+        if self._low_speed_match and not (self._end_command_seen and self._tracking_end):
+            return False
         end = self.earliest_end
         return end is not None and elapsed >= end and (self._idle_after_run or self._by_motion)
 
@@ -105,6 +121,11 @@ class PvtProgress:
         if end is None:
             return "尚未确认实测位移"
         source = "FMV 匹配" if self._motion_matched else "首次实测位移保守计时"
+        if self._low_speed_match:
+            source = (
+                f"低速微动 FMV 匹配，已见末点指令={self._end_command_seen}，"
+                f"实测跟随末点={self._tracking_end}"
+            )
         return (
             f"{source}，计入起播延迟 {end - self._count / FMV_HZ:.3f} 秒，"
             f"最早到位确认时间 {end:.3f} 秒"
@@ -118,6 +139,7 @@ class PvtProgress:
         first = f"首次进展点 {self._first_index / 2 + 1:g}" if self._first_index else "无有效进展"
         return (
             f"允许按运动判断={self._can_infer}，运动帧 {self._moving_frames}，"
+            f"低速微动候选帧 {self._low_speed_frames}，"
             f"指令与实测相符 {self._tracking_frames}，匹配 FMV {self._matched_frames}，{first}"
         )
 
@@ -158,21 +180,37 @@ class PvtProgress:
 
         # A brief running -> idle pulse can precede physical motion. The slot
         # handshake and the playback clock therefore need independent evidence.
-        if not self._motion_matched and (self._running or (silent and self._can_infer)):
-            self._check_progress(sample, elapsed)
+        if not self._motion_matched:
+            if self._running or (silent and self._can_infer):
+                self._check_progress(sample, elapsed)
+        elif self._low_speed_match:
+            # A partial micro move may already be within both arrival tolerances.
+            # Remember the terminal command but recheck tracking on every fresh frame.
+            if not self._end_command_seen and len(sample.joint_cmd) == 7:
+                self._end_command_seen = bool(
+                    np.max(np.abs(self._end - sample.joint_cmd)) <= _CMD_RESOLUTION_DEG
+                )
+            self._tracking_end = bool(np.max(np.abs(self._end - sample.joints)) <= self._advance)
 
     def _check_progress(self, sample: ArmSample, elapsed: float) -> None:
         """Require two distinct, advancing commands and corresponding measured movement."""
-        if sample.low_speed_flag != 0:
-            return
-        self._moving_frames += 1
         joints = np.asarray(sample.joints)
-        if not self.movement_seen and np.max(np.abs(joints - self._origin)) > self._advance:
-            self._first_movement_at = elapsed
+        low_speed = sample.low_speed_flag == 1
+        if sample.low_speed_flag == 0:
+            self._moving_frames += 1
+            if not self.movement_seen and np.max(np.abs(joints - self._origin)) > self._advance:
+                self._first_movement_at = elapsed
+        elif low_speed and self._micro:
+            # A slot pulse plus a small measured shift cannot start the fallback
+            # clock. Low-speed frames must pass the full command/feedback check.
+            self._low_speed_frames += 1
+        else:
+            return
         if len(sample.joint_cmd) != 7 or elapsed > SETTLE_TIMEOUT:
             return
         cmd = np.asarray(sample.joint_cmd, dtype=float)
-        if not np.isfinite(cmd).all() or np.max(np.abs(cmd - joints)) > JOINT_TOL:
+        tracking_tol = self._advance if low_speed else JOINT_TOL
+        if not np.isfinite(cmd).all() or np.max(np.abs(cmd - joints)) > tracking_tol:
             return
         self._tracking_frames += 1
 
@@ -189,17 +227,22 @@ class PvtProgress:
         measured = (joints[axis] - self._origin[axis]) * np.sign(delta[axis])
         if abs(delta[axis]) <= self._advance or measured <= self._advance:
             return
+        distance = float(np.max(np.abs(cmd - self._end)))
+        if self._first_index == 0 and distance <= self._advance:
+            return  # A single jump to the endpoint is not evidence of playback.
+        if (low_speed or self._low_speed_match) and distance <= _CMD_RESOLUTION_DEG:
+            return  # Require two intermediate matches before the terminal command.
+        self._low_speed_match |= low_speed
         if self._first_index == 0:
-            if np.max(np.abs(cmd - self._end)) <= self._advance:
-                return  # A single jump to the endpoint is not evidence of playback.
             self._first_index = index
             self._origin = joints
         else:
             self._motion_matched = True
             logger.info(
-                "PVT %s，依据七轴指令和实测位移确认起播时间，"
+                "PVT %s，依据%s七轴指令和实测位移确认起播时间，"
                 "请求槽位 %d，匹配轨迹点 %g、%g/%d，%s",
                 "已收到槽位运行反馈" if self._running else "运行状态和槽号为 0",
+                "低速微动" if self._low_speed_match else "",
                 self.slot, self._first_index / 2 + 1, index / 2 + 1, self._count, sample.status,
             )
         remaining = self._count / FMV_HZ - index / _FEEDBACK_HZ

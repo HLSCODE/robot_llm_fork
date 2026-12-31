@@ -17,12 +17,14 @@ from ....domain.pose import matrix_to_pose
 from ....domain.tube_rack import FourCornerRackGeometry, RackJointCalibration, RackPlan, RackSegment
 from ...runtime.arm_models import ArmFeedbackTimeout, ArmStandstillTimeout
 from .feedback import (
-    FEEDBACK_TIMEOUT, POLL_INTERVAL, SETTLE_TIMEOUT, ArmSample, read_samples_locked, wait_for_standstill,
+    FEEDBACK_TIMEOUT, POLL_INTERVAL, SETTLE_TIMEOUT, ArmSample, _try_feedback_lock,
+    read_samples_locked, wait_for_standstill,
 )
 from .motion_diagnostics import MotionDiagnostics
 from .rack_fmv import FMV_HZ, PLAYBACK_HZ, write_fmv
 from .rack_motion import JOINT_TOL, MAX_ANGLE_DEG, MAX_SIDE_MM, Line, RackPlanner, _angles, same_pose
 from .rack_pvt import PvtPlayback, PvtProgress
+from .rack_speed import SpeedSetting, subscription_snapshot
 
 logger = logging.getLogger(__name__)
 PROGRESS_INTERVAL = 0.5
@@ -117,8 +119,8 @@ class RackExecutor:
         self.planner = planner
         self.pvt_directory = pvt_directory
 
-    def _read_locked(self) -> ArmSample:
-        return read_samples_locked(self.session, self.index)[0]
+    def _read_locked(self, *, include_speed: bool = False) -> ArmSample:
+        return read_samples_locked(self.session, self.index, include_speed=include_speed)[0]
 
     def _read(self) -> ArmSample:
         with self.session._lock:
@@ -150,6 +152,35 @@ class RackExecutor:
         """Read-only check before reserving a hole on an already-open session."""
         with self._next_locked(self._read().frame, "预留前"):
             return
+
+    @contextmanager
+    def _dispatch_start_locked(
+        self, speed: SpeedSetting, baseline: ArmSample, step: RackSegment, check_stop: Callable[[], None],
+    ) -> Iterator[ArmSample]:
+        if speed.rc != 0:
+            speed.after = baseline
+            with self._next_locked(baseline.frame, f"{step.name}下发前") as start:
+                self._check_start(start, step)
+                check_stop()
+                yield start
+            return
+
+        # No second send. Poll outside the session lock and hold it from
+        # the final matching feedback through the point-set dispatch.
+        speed.observe_echo(baseline)
+        while True:
+            check_stop()
+            time.sleep(min(POLL_INTERVAL, speed.remaining()))
+            with _try_feedback_lock(self.session) as acquired:
+                speed.remaining()
+                if not acquired:
+                    continue
+                sample = self._read_locked(include_speed=True)
+                self._check_start(sample, step)
+                check_stop()
+                if speed.observe_echo(sample):
+                    yield sample
+                    return
 
     def _stationary(self, phase: str = "起点") -> ArmSample:
         first = self._read()
@@ -270,33 +301,27 @@ class RackExecutor:
             kine = self.session.kinematics
             backend = self.session.robot_backend
             arm = self.arm.value
+            label = f"天机{('左臂', '右臂')[self.index]} KeepJA {step.name}"
             ptr = kine.create_point_set_from_data([list(q) for q in step.points_deg])
             if not ptr:
                 raise RuntimeError("无法创建已预检的 KeepJA 点集")
             trace = None
+            speed = None
             try:
                 with self.session._lock:
                     check_stop()
-                    self._check_start(self._read_locked(), step)
-                    if not (
-                        backend.clear_set()
-                        and backend.set_vel_acc(
-                            arm, step.velocity_percent, controller_acceleration_percent
-                        )
-                        and backend.send_cmd_wait_response(50)
-                    ):
-                        raise RuntimeError("天机控制器未确认速度设置，未下发轨迹")
-                    baseline = self._read_locked()
+                    before = self._read_locked(include_speed=True)
+                    self._check_start(before, step)
+                    speed = SpeedSetting(step.velocity_percent, controller_acceleration_percent, before)
+                    speed.apply_locked(backend, arm)
+                    baseline = self._read_locked(include_speed=True)
                     self._check_start(baseline, step)
-                with self._next_locked(baseline.frame, f"{step.name}下发前") as start:
-                    self._check_start(start, step)
-                    check_stop()
+                with self._dispatch_start_locked(speed, baseline, step, check_stop) as start:
                     # OnSetPlnCart consumes this exact point set synchronously.
-                    label = f"天机{('左臂', '右臂')[self.index]} KeepJA {step.name}"
                     trace = _SegmentTrace(label, step, line, start, time.monotonic())
                     if not backend.set_pln_cart(arm, ptr):
                         raise RuntimeError(f"{step.name} 控制器拒绝 KeepJA 轨迹")
-                self._wait(trace, check_stop)
+                self._wait(trace, check_stop, speed=speed)
             except Exception as exc:
                 if trace is not None:
                     failed_at = time.monotonic()
@@ -306,7 +331,13 @@ class RackExecutor:
                         finally:
                             self.client.quick_stop(self.arm)
                     finally:
-                        trace.failure(exc, failed_at)
+                        dispatch = f"，{speed.summary()}" if speed and trace.accepted_at is None else ""
+                        trace.failure(exc, failed_at, dispatch)
+                elif speed is not None:
+                    logger.warning(
+                        "%s %s，%s，%s: %s", label, speed.summary(),
+                        subscription_snapshot(self.session, self.index), type(exc).__name__, exc,
+                    )
                 raise
             finally:
                 kine.destroy_point_set(ptr)
@@ -365,6 +396,7 @@ class RackExecutor:
         check_stop: Callable[[], None],
         *,
         pvt: PvtPlayback | None = None,
+        speed: SpeedSetting | None = None,
     ) -> ArmSample:
         step, line, previous = trace.step, trace.line, trace.start.frame
         last_update = time.monotonic()
@@ -374,11 +406,14 @@ class RackExecutor:
         deadline = last_update + expected + 5
         next_log = last_update + PROGRESS_INTERVAL
         logged_early_stop = False
+        dispatch = pvt.diag.dispatch if pvt else ""
+        if speed is not None:
+            dispatch = f"，{speed.summary()}"
         logger.info(
             "%s 已下发，%d 点，起始%s，下发耗时 %.3f 秒，预计 %.3f 秒，等待上限 %.3f 秒，"
             "起点关节角 %s%s",
             trace.label, len(step.points_deg), trace.start.status, last_update - trace.sent_at,
-            expected, expected + 5, trace.start.joints, pvt.diag.dispatch if pvt else "",
+            expected, expected + 5, trace.start.joints, dispatch,
         )
         settled = 0
         while time.monotonic() < deadline:

@@ -114,6 +114,7 @@ def simulation(directory, arm="A"):
     backend = session.robot_backend
     index = 0 if arm == "A" else 1
     slot = index + 1
+    state.slot = slot
 
     def sleep(dt):
         assert not session._lock.locked()
@@ -223,7 +224,7 @@ def test_pvt_runs_checked_slot_and_restores_position(monkeypatch, tmp_path, arm,
     session.robot_backend.clear_error.assert_not_called()
 
 
-def silent_pvt(session, state, step, *, delay=0.074, fault=None):
+def silent_pvt(session, state, step, *, delay=0.074, fault=None, low_speed=False, pulse=False):
     """Replay a 500 Hz file with the field behaviour seen on the B8 run."""
     original = session.read_state_buffer.side_effect
     points = step.points_deg
@@ -235,7 +236,8 @@ def silent_pvt(session, state, step, *, delay=0.074, fault=None):
                     pvt_id=0, pvt_id_update=0)
         if state.running_since is None:
             return raw
-        t = state.time - state.running_since - delay
+        elapsed = state.time - state.running_since
+        t = elapsed - delay
         i = max(0, int(t * 500))
         playing = 0 < i < len(points)
         out["low_speed_flag"] = [int(not playing)]
@@ -252,8 +254,16 @@ def silent_pvt(session, state, step, *, delay=0.074, fault=None):
             out["fb_joint_pos"] = points[0]
         if fault == "jump":
             out["fb_joint_cmd"] = out["fb_joint_pos"] = points[-1]
-        if fault == "no_motion_flag":
+        if low_speed or fault == "no_motion_flag":
             out["low_speed_flag"] = [1]
+        if pulse and 0.01 <= elapsed < 0.04:
+            data.update(pvt_run_state=2, pvt_run_id=state.slot)
+        if fault == "feedback_stall" and i >= 110:
+            out["fb_joint_pos"] = points[110]
+        if fault == "short_stall" and i >= 135:
+            out["fb_joint_cmd"] = out["fb_joint_pos"] = points[135]
+        if fault == "feedback_after_end" and i >= 180:
+            out["fb_joint_cmd"] = out["fb_joint_pos"] = (0.0544, *points[-1][1:])
         if fault == "bad_command":
             out["fb_joint_cmd"] = (*cmd[:6], 5.)
         if fault == "no_command":
@@ -263,7 +273,7 @@ def silent_pvt(session, state, step, *, delay=0.074, fault=None):
         if fault == "stalled" and t > 0.4:
             out["fb_joint_pos"] = out["fb_joint_cmd"] = points[200]
             out["low_speed_flag"] = [1]
-        if fault == "wrong_slot" and t > 0.5:
+        if fault == "wrong_slot" and i > len(points) // 2:
             data["pvt_run_id"] = 3
         if fault in ("loaded", "load_then_midpoints", "live_load") and t < 0:
             data["pvt_run_state"] = 1
@@ -287,6 +297,61 @@ def silent_pvt(session, state, step, *, delay=0.074, fault=None):
         return raw
 
     session.read_state_buffer.side_effect = read
+
+
+def micro_step(control):
+    # Like A2, 191 FMV rows including a stationary tail. A partial move can
+    # already be within the ordinary joint and Cartesian arrival tolerances.
+    original = segment(0., 0.05343)
+    rows = tuple(map(tuple, np.linspace(original.start_deg, original.end_deg, 16).tolist()))
+    return control.planner.as_fmv(replace(original, points_deg=rows + (original.end_deg,) * 4))
+
+
+@pytest.mark.parametrize(("arm", "pulse", "fault"), [
+    ("B", False, None), ("B", True, "feedback_after_end"), ("A", False, "load_then_midpoints"),
+])
+def test_low_speed_micro_pvt_waits_for_full_playback(monkeypatch, tmp_path, arm, pulse, fault):
+    control, session, state = setup(monkeypatch, tmp_path, arm)
+    step = micro_step(control)
+    silent_pvt(session, state, step, delay=0.126, low_speed=True, pulse=pulse, fault=fault)
+    control.execute(step, lambda: False, 3)
+    assert 0.126 + 191 / 500 <= state.restore_at < 0.65
+    assert state.commands == [
+        ("mode", arm, 2), ("play", arm, 1 if arm == "A" else 2), ("mode", arm, 1),
+    ]
+
+
+@pytest.mark.parametrize(("fault", "pulse"), [
+    ("static", False), ("jump", False), ("off_path", False), ("wrong_slot", False),
+    ("short_stall", False), ("feedback_stall", False),
+    ("jump", True), ("no_command", True), ("nonfinite", True),
+])
+def test_low_speed_micro_pvt_requires_advances_and_end_command(
+    monkeypatch, tmp_path, fault, pulse,
+):
+    control, session, state = setup(monkeypatch, tmp_path, "B")
+    step = micro_step(control)
+    silent_pvt(session, state, step, low_speed=True, fault=fault, pulse=pulse)
+    with pytest.raises(RuntimeError):
+        control.execute(step, lambda: False, 3)
+    assert state.commands == [("mode", "B", 2), ("play", "B", 2)]
+    control.client.quick_stop.assert_called_once_with(control.arm)
+
+
+@pytest.mark.parametrize(("distance", "count"), [
+    (0.25, 51),  # Slow but outside the micro-motion range.
+    (0.17, 10),  # Small but peak joint speed above 1 degree/s.
+])
+def test_low_speed_flag_cannot_confirm_larger_or_faster_pvt(
+    monkeypatch, tmp_path, distance, count,
+):
+    control, session, state = setup(monkeypatch, tmp_path)
+    original = segment(0., distance)
+    rows = tuple(map(tuple, np.linspace(original.start_deg, original.end_deg, count).tolist()))
+    step = control.planner.as_fmv(replace(original, points_deg=rows))
+    silent_pvt(session, state, step, low_speed=True)
+    with pytest.raises(RuntimeError, match="未确认启动"):
+        control.execute(step, lambda: False, 3)
 
 
 @pytest.mark.parametrize(("arm", "distance"), [("A", 2.), ("B", -0.19), ("B", 0.08)])

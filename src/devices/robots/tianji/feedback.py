@@ -37,6 +37,7 @@ class ArmSample:
     pvt_state: int | None = None
     pvt_slot: int | None = None
     pvt_inputs: tuple[tuple[str, int], ...] = ()
+    speed_inputs: tuple[tuple[str, int], ...] = ()
 
     @property
     def stopped(self) -> bool:
@@ -84,9 +85,24 @@ def describe_feedback(client: Any, index: int) -> str:
         return f"反馈读取失败（{exc}）"
 
 
+def speed_inputs(raw: dict[str, Any], index: int) -> tuple[tuple[str, int], ...]:
+    """Optional RT_IN echoes. They may be stale even when RT_OUT is current."""
+    inputs = raw.get("inputs")
+    if not isinstance(inputs, (tuple, list)) or len(inputs) <= index:
+        return ()
+    data = inputs[index]
+    if not isinstance(data, dict):
+        return ()
+    return tuple(
+        (key, data[key]) for key in (
+            "joint_vel_ratio", "joint_acc_ratio", "rt_in_switch", "in_frame_serial", "frame_miss_cnt",
+        ) if type(data.get(key)) is int
+    )
+
+
 def read_samples_locked(
     session: Any, *indices: int, allow_idle_index: int | None = None,
-    pvt_modes: tuple[int, ...] | None = None,
+    pvt_modes: tuple[int, ...] | None = None, include_speed: bool = False,
 ) -> tuple[ArmSample, ...]:
     """Read the requested arms from one native buffer under the caller's SDK lock."""
     if not session.connected or not session.initialised:
@@ -148,6 +164,7 @@ def read_samples_locked(
             joint_cmd=tuple(cmd) if isinstance(cmd, (list, tuple)) and len(cmd) == 7 else (),
             joint_vel=tuple(vel) if isinstance(vel, (list, tuple)) and len(vel) == 7 else (),
             pvt_state=pvt_state, pvt_slot=pvt_slot, pvt_inputs=pvt_inputs,
+            speed_inputs=speed_inputs(raw, index) if include_speed else (),
         ))
     return tuple(samples)
 

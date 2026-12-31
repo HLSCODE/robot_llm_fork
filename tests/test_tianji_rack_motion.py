@@ -1,7 +1,8 @@
 """Offline tests. No controller is connected, and no installation data is required."""
 
+import ctypes
 from dataclasses import replace
-from unittest.mock import ANY, Mock
+from unittest.mock import ANY, MagicMock, Mock
 
 import pytest
 
@@ -689,7 +690,7 @@ def test_tianji_exit_requires_two_fresh_stable_stopped_frames_for_both_arms(
 
 @pytest.fixture
 def feedback_clock(monkeypatch):
-    from src.devices.robots.tianji import feedback, rack_execution
+    from src.devices.robots.tianji import feedback, rack_execution, rack_speed
 
     clock = Mock()
     clock.monotonic.return_value = 0.0
@@ -700,6 +701,7 @@ def feedback_clock(monkeypatch):
     clock.sleep.side_effect = advance
     monkeypatch.setattr(rack_execution, "time", clock)
     monkeypatch.setattr(feedback, "time", clock)
+    monkeypatch.setattr(rack_speed, "monotonic", clock.monotonic)
     return clock
 
 
@@ -1037,7 +1039,7 @@ def test_feedback_loss_after_reservation_leaves_the_hole_pending(tmp_path, feedb
     assert racks.status("test") == ("000000001", 8)
 
 
-def test_frames_freezing_at_speed_ack_do_not_authorize_dispatch(feedback_clock):
+def test_frames_freezing_at_speed_ack_do_not_authorize_dispatch(feedback_clock, caplog):
     control, session, _ = fake_session()
     segment = planner(Kinematics()).plan(GEOMETRY, CAL, 4, ENTRY, 5).lower
     session.read_state_buffer.side_effect = lambda: sample(
@@ -1046,6 +1048,381 @@ def test_frames_freezing_at_speed_ack_do_not_authorize_dispatch(feedback_clock):
     with pytest.raises(TimeoutError, match="下发前"):
         control.execute(segment, lambda: False, CAL.controller_acceleration_percent)
     session.robot_backend.set_vel_acc.assert_called_once()
+    session.robot_backend.set_pln_cart.assert_not_called()
+    assert "速度设置已确认" in caplog.text and "速度设置失败" not in caplog.text
+    assert session.kinematics.released == [901]
+
+
+@pytest.mark.parametrize("failed", ["clear_set", "set_vel_acc", "send_cmd_wait_response"])
+def test_native_speed_failure_identifies_stage_and_right_arm_feedback(failed, feedback_clock, caplog):
+    control, session, _ = fake_session("B")
+    segment = replace(planner(Kinematics()).plan(GEOMETRY, CAL, 4, ENTRY, 5).lower, velocity_percent=25)
+
+    def read(frame):
+        raw = dual_sample(frame)
+        raw["outputs"][1]["fb_joint_pos"] = list(segment.start_deg)
+        raw["inputs"] = [{"joint_vel_ratio": 99}, {
+            "joint_vel_ratio": 10, "joint_acc_ratio": 4, "in_frame_serial": 12, "rt_in_switch": 0,
+        }]
+        return raw
+
+    session.read_state_buffer.side_effect = [read(i) for i in range(3)]
+    cached = read(1)
+    cached["states"][1]["err_code"] = 42
+
+    def subscription():
+        assert not session._lock.locked()
+        return cached
+
+    session.get_sub_data_raw.side_effect = subscription
+    backend = session.robot_backend
+    stages = ["clear_set", "set_vel_acc", "send_cmd_wait_response"]
+    for stage in stages:
+        getattr(backend, stage).return_value = stage != failed
+    with pytest.raises(RuntimeError, match="天机控制器未确认速度设置，未下发轨迹"):
+        control.execute(segment, lambda: False, 3)
+    message = next(line for line in caplog.messages if "速度设置失败" in line)
+    for detail in (
+        "右臂 KeepJA 下探", "速度 25%", "控制器加速度 3%", "等待上限 50 ms",
+        f"失败步骤={failed}", f"{failed}=False", "耗时", "设置前帧号 2",
+        "cur_state=1", "err_code=0", "m_TrajState=0", "low_speed_flag=1",
+        "joint_vel_ratio=10", "joint_acc_ratio=4", "in_frame_serial=12", "rt_in_switch=0",
+        "订阅缓存帧号 1", "err_code=42",
+    ):
+        assert detail in message
+    assert "joint_vel_ratio=99" not in message
+    for stage in stages[stages.index(failed) + 1:]:
+        assert f"{stage}=未调用" in message
+    assert [call[0] for call in backend.method_calls] == stages[:stages.index(failed) + 1]
+    assert session.read_state_buffer.call_count == 3
+    session.stop_planned_motion.assert_not_called()
+    control.client.quick_stop.assert_not_called()
+    assert session.kinematics.released == [901]
+
+
+@pytest.mark.parametrize("rc", [-1, 0, 12, OSError("SDK send failed")])
+def test_native_speed_raw_response_is_logged_without_resending(rc, feedback_clock, caplog):
+    sdk = pytest.importorskip("tj_robot_proj.native.backend.robot_backend")
+    control, session, _ = fake_session()
+    segment = planner(Kinematics()).plan(GEOMETRY, CAL, 4, ENTRY, 5).lower
+    frames = [sample(i, segment.start_deg) for i in range(5)]
+    frames[3]["inputs"] = [{"joint_vel_ratio": 5, "joint_acc_ratio": 3}]
+    session.read_state_buffer.side_effect = frames + [sample(i, segment.end_deg) for i in (5, 6)]
+    session.get_sub_data_raw.side_effect = RuntimeError("no cache")
+    # Use the installed 0.2 wrapper class with no native library or device.
+    backend = session.robot_backend = sdk.RobotBackend.__new__(sdk.RobotBackend)
+    backend.clear_set = Mock(return_value=True)
+    backend.set_vel_acc = Mock(return_value=True)
+    backend.set_pln_cart = Mock(return_value=True)
+    backend._lib = MagicMock(spec=ctypes.CDLL)
+
+    def respond(timeout):
+        assert session._lock.locked()
+        assert isinstance(timeout, ctypes.c_long) and timeout.value == 50
+        if isinstance(rc, Exception):
+            raise rc
+        return rc
+
+    send = backend._lib.__getitem__.return_value
+    send.side_effect = respond
+    backend._lib.OnSetSendWaitResponse = Mock(side_effect=respond)
+    with caplog.at_level("INFO", logger="src.devices.robots.tianji.rack_execution"):
+        if isinstance(rc, Exception):
+            with pytest.raises(OSError, match="SDK send failed"):
+                control.execute(segment, lambda: False, 3)
+            assert "send_cmd_wait_response=异常" in caplog.text
+            assert "OSError" in caplog.text
+        elif rc <= 0:
+            with pytest.raises(RuntimeError, match="未确认速度设置"):
+                control.execute(segment, lambda: False, 3)
+            assert "send_cmd_wait_response=False" in caplog.text
+        else:
+            control.execute(segment, lambda: False, 3)
+            assert "send_cmd_wait_response=True" in caplog.text
+            assert "确认后帧号 3" in caplog.text and "joint_vel_ratio=5" in caplog.text
+            session.get_sub_data_raw.assert_not_called()
+    if isinstance(rc, int):
+        assert f"rc={rc}" in caplog.text
+    if isinstance(rc, Exception) or rc <= 0:
+        assert "失败步骤=send_cmd_wait_response" in caplog.text
+        assert "订阅缓存不可用" in caplog.text
+        backend.set_pln_cart.assert_not_called()
+    else:
+        backend.set_pln_cart.assert_called_once_with("A", 901)
+    backend._lib.__getitem__.assert_called_once_with("OnSetSendWaitResponse")
+    assert send.restype is ctypes.c_long
+    send.assert_called_once()
+    backend._lib.OnSetSendWaitResponse.assert_not_called()
+    assert session.kinematics.released == [901]
+
+
+@pytest.mark.parametrize("change", ["no-version", "new-version", "custom-wrapper", "no-symbol"])
+def test_native_speed_uses_sdk_wrapper_when_raw_result_unavailable(change, monkeypatch, caplog):
+    package = pytest.importorskip("tj_robot_proj")
+    sdk = pytest.importorskip("tj_robot_proj.native.backend.robot_backend")
+    control, session, _ = fake_session()
+    segment = planner(Kinematics()).plan(GEOMETRY, CAL, 4, ENTRY, 5).lower
+    session.read_state_buffer.side_effect = [sample(i, segment.start_deg) for i in range(3)]
+    backend = session.robot_backend = sdk.RobotBackend.__new__(sdk.RobotBackend)
+    backend.clear_set = Mock(return_value=True)
+    backend.set_vel_acc = Mock(return_value=True)
+    backend.set_pln_cart = Mock()
+    backend._lib = MagicMock(spec=ctypes.CDLL)
+    wrapper_call = backend._lib.OnSetSendWaitResponse = Mock(return_value=0)
+    if change == "no-version":
+        monkeypatch.delattr(package, "__version__")
+    elif change == "new-version":
+        monkeypatch.setattr(package, "__version__", "0.3.0")
+    elif change == "custom-wrapper":
+        wrapper_call = backend.send_cmd_wait_response = Mock(return_value=False)
+    else:
+        backend._lib.__getitem__.side_effect = AttributeError("symbol missing")
+    with pytest.raises(RuntimeError, match="未确认速度设置"):
+        control.execute(segment, lambda: False, 3)
+    assert "send_cmd_wait_response=False" in caplog.text and "rc=不可用" in caplog.text
+    wrapper_call.assert_called_once()
+    backend._lib.__getitem__.return_value.assert_not_called()
+    backend.set_pln_cart.assert_not_called()
+
+
+def zero_speed_response(monkeypatch, arm="B"):
+    from src.devices.robots.tianji import rack_speed
+
+    control, session, cancel = fake_session(arm)
+    segment = replace(planner(Kinematics()).plan(GEOMETRY, CAL, 4, ENTRY, 5).lower, velocity_percent=25)
+    send = Mock(return_value=0)
+    monkeypatch.setattr(rack_speed, "_native_wait", lambda backend, wrapper: send)
+
+    def frame(serial, velocity=25, acceleration=3, *, end=False):
+        raw = dual_sample(serial)
+        raw["outputs"][control.index]["fb_joint_pos"] = list(
+            segment.end_deg if end else segment.start_deg
+        )
+        # The other arm already has the target. RT_IN can stay at 9 with real-time input off.
+        raw["inputs"] = [
+            dict(joint_vel_ratio=25, joint_acc_ratio=3, rt_in_switch=0, in_frame_serial=9)
+            for _ in range(2)
+        ]
+        raw["inputs"][control.index].update(joint_vel_ratio=velocity, joint_acc_ratio=acceleration)
+        return raw
+
+    return control, session, cancel, segment, send, frame
+
+
+@pytest.mark.parametrize(("arm", "initial"), [("A", 999_995), ("B", 10)])
+def test_zero_response_requires_two_new_matching_frames_then_dispatches_under_lock(
+    arm, initial, monkeypatch, feedback_clock, caplog,
+):
+    control, session, _, segment, send, frame = zero_speed_response(monkeypatch, arm)
+    serial = [(initial + i) % 1_000_000 for i in range(8)]
+    session.read_state_buffer.side_effect = [
+        frame(serial[0], 5, 100), frame(serial[1], 5, 100), frame(serial[2], 5, 100),
+        frame(serial[2], 5, 100), frame(serial[3], 25, 100), frame(serial[4]), frame(serial[5]),
+        frame(serial[6], end=True), frame(serial[7], end=True),
+    ]
+
+    def dispatch(key, ptr):
+        assert session._lock.locked()
+        assert session.read_state_buffer.call_count == 7
+        return True
+
+    session.robot_backend.set_pln_cart.side_effect = dispatch
+    with caplog.at_level("INFO", logger="src.devices.robots.tianji.rack_execution"):
+        control.execute(segment, lambda: False, 3)
+    assert "rc=0" in caplog.text and "速度回显确认 2/2" in caplog.text
+    assert f"起始帧号 {serial[5]}" in caplog.text and "速度设置失败" not in caplog.text
+    send.assert_called_once()
+    session.robot_backend.set_vel_acc.assert_called_once_with(arm, 25, 3)
+    session.robot_backend.set_pln_cart.assert_called_once_with(arm, 901)
+    session.get_sub_data_raw.assert_not_called()
+    assert session.kinematics.released == [901]
+
+
+@pytest.mark.parametrize(("arm", "echoes"), [
+    ("B", [2, 2]), ("A", [3, 2, 2]), ("B", [2, 3, 3]),
+])
+def test_speed_echo_25_3_requires_two_identical_readings_and_keeps_command(
+    arm, echoes, monkeypatch, feedback_clock, caplog,
+):
+    control, session, _, segment, send, frame = zero_speed_response(monkeypatch, arm)
+
+    def read():
+        n = session.read_state_buffer.call_count
+        if n <= 4:
+            return frame(min(73537 + n, 73540), 5, 100)
+        acc = echoes[min(n - 5, len(echoes) - 1)]
+        return frame(73540 + 10 * (n - 4), 25, acc, end=session.robot_backend.set_pln_cart.called)
+
+    session.read_state_buffer.side_effect = read
+    with caplog.at_level("INFO", logger="src.devices.robots.tianji.rack_execution"):
+        control.execute(segment, lambda: False, 3)
+    sent = next(line for line in caplog.messages if "已下发" in line)
+    assert f"起始帧号 {73540 + 10 * len(echoes)}" in sent
+    assert "速度回显确认 2/2" in sent and "rc=0" in sent
+    assert ("兼容回显 25%/2%" in sent) == (echoes[-1] == 2)
+    send.assert_called_once()
+    session.robot_backend.set_vel_acc.assert_called_once_with(arm, 25, 3)
+    session.robot_backend.set_pln_cart.assert_called_once_with(arm, 901)
+    assert session.kinematics.released == [901]
+
+
+@pytest.mark.parametrize(("command", "before", "echoes"), [
+    ((25, 3), (5, 100), [(25, 2), (25, 3)]),
+    ((25, 3), (5, 100), [(24, 2)]),
+    ((25, 3), (5, 100), [(24, 3)]),
+    ((25, 3), (5, 100), [(25, 1)]),
+    ((25, 3), (25, 2), [(25, 2)]),
+    ((25, 4), (5, 100), [(25, 2)]),
+    ((24, 3), (5, 100), [(24, 2)]),
+    ((24, 3), (5, 100), [(25, 2)]),
+])
+def test_compatible_speed_echo_rejects_unstable_stale_or_unrelated_pairs(
+    command, before, echoes, monkeypatch, feedback_clock, caplog,
+):
+    control, session, _, segment, send, frame = zero_speed_response(monkeypatch)
+    segment = replace(segment, velocity_percent=command[0])
+
+    def read():
+        n = session.read_state_buffer.call_count
+        pair = before if n <= 4 else echoes[(n - 5) % len(echoes)]
+        return frame(n, *pair)
+
+    session.read_state_buffer.side_effect = read
+    with pytest.raises(RuntimeError, match="未确认速度设置"):
+        control.execute(segment, lambda: False, command[1])
+    assert "速度设置失败" in caplog.text
+    assert "速度回显确认 2/2" not in caplog.text
+    send.assert_called_once()
+    session.robot_backend.set_vel_acc.assert_called_once_with("B", *command)
+    session.robot_backend.set_pln_cart.assert_not_called()
+    assert session.kinematics.released == [901]
+
+
+@pytest.mark.parametrize("fault", [
+    "already-matched", "missing", "wrong-arm", "only-speed", "only-acceleration",
+    "one-match", "repeated", "backwards", "reset", "switched", "expired", "slow-read",
+])
+def test_zero_response_never_uses_stale_incomplete_or_late_speed_echo(
+    fault, monkeypatch, feedback_clock, caplog,
+):
+    control, session, _, segment, send, frame = zero_speed_response(monkeypatch)
+    if fault == "expired":
+        def delayed(timeout):
+            feedback_clock.sleep(0.051)
+            return 0
+        send.side_effect = delayed
+
+    def read():
+        n = session.read_state_buffer.call_count
+        if fault == "reset":
+            return frame(800_000 + n, 5, 100) if n <= 4 else frame(1_000 + n)
+        if n <= 4:
+            return frame(n) if fault == "already-matched" else frame(n, 5, 100)
+        if fault == "slow-read":
+            feedback_clock.sleep(0.051)
+        if fault == "wrong-arm":
+            return frame(n, 5, 100)
+        if fault == "only-speed":
+            return frame(n, 25, 100)
+        if fault == "only-acceleration":
+            return frame(n, 5, 3)
+        if fault == "one-match" and n > 5:
+            return frame(n, 5, 100)
+        if fault == "repeated":
+            return frame(5)
+        if fault == "backwards":
+            return frame(5 if n == 5 else 4)
+        raw = frame(n)
+        if fault == "missing":
+            del raw["inputs"][1]["joint_acc_ratio"]
+        if fault == "switched":
+            raw["inputs"][1]["rt_in_switch"] = 1
+        return raw
+
+    session.read_state_buffer.side_effect = read
+    session.get_sub_data_raw.return_value = frame(88)
+    with pytest.raises(RuntimeError, match="未确认速度设置"):
+        control.execute(segment, lambda: False, 3)
+    assert "速度设置失败" in caplog.text and "rc=0" in caplog.text
+    send.assert_called_once()
+    session.robot_backend.set_pln_cart.assert_not_called()
+    session.stop_planned_motion.assert_not_called()
+    assert session.kinematics.released == [901]
+    assert feedback_clock.monotonic() < 0.1
+
+
+def test_zero_response_does_not_block_on_peer_sdk_lock(monkeypatch, feedback_clock):
+    control, session, _, segment, send, frame = zero_speed_response(monkeypatch)
+    session.read_state_buffer.side_effect = [frame(n, 5, 100) for n in range(4)]
+    advance = feedback_clock.sleep.side_effect
+    original = session._lock
+    busy = Mock()
+    busy.acquire.return_value = False
+
+    def hold_after_send(seconds):
+        advance(seconds)
+        if send.called:
+            assert not original.locked()
+            session._lock = busy
+
+    feedback_clock.sleep.side_effect = hold_after_send
+    with pytest.raises(RuntimeError, match="速度回显确认超时"):
+        control.execute(segment, lambda: False, 3)
+    busy.acquire.assert_called_with(blocking=False)
+    assert feedback_clock.monotonic() < 0.07
+    send.assert_called_once()
+    session.robot_backend.set_pln_cart.assert_not_called()
+    assert session.kinematics.released == [901]
+
+
+def test_speed_echo_error_distinguishes_wrong_limits_from_no_new_frames(
+    monkeypatch, feedback_clock, caplog,
+):
+    control, session, _, segment, send, frame = zero_speed_response(monkeypatch)
+
+    def read():
+        n = session.read_state_buffer.call_count
+        return frame(n, 5, 100) if n <= 4 else frame(n, 25, 4)
+
+    session.read_state_buffer.side_effect = read
+    with pytest.raises(RuntimeError, match="请求速度 25%、加速度 3%，末次回显速度 25%、加速度 4%"):
+        control.execute(segment, lambda: False, 3)
+    assert "复核新帧 4" in caplog.text
+    assert "速度回显确认 0/2" in caplog.text
+    send.assert_called_once()
+    session.robot_backend.set_pln_cart.assert_not_called()
+    assert session.kinematics.released == [901]
+
+
+@pytest.mark.parametrize(("fault", "error", "reason"), [
+    ("cancel", RuntimeError, "取消"), ("alarm", RuntimeError, "报警"),
+    ("button", RuntimeError, "按钮"), ("drift", ValueError, "偏离"), ("moving", ValueError, "未停稳"),
+])
+def test_zero_response_still_checks_stop_and_start_on_final_frame(
+    fault, error, reason, monkeypatch, feedback_clock,
+):
+    control, session, cancel, segment, send, frame = zero_speed_response(monkeypatch)
+
+    def read():
+        n = session.read_state_buffer.call_count
+        raw = frame(n, 5, 100) if n <= 4 else frame(n)
+        if n == 6:
+            if fault == "cancel":
+                cancel.set()
+            elif fault == "alarm":
+                raw["states"][1]["err_code"] = 42
+            elif fault == "button":
+                raw["outputs"][1]["tip_di"] = [1]
+            elif fault == "drift":
+                raw["outputs"][1]["fb_joint_pos"][2] += 1
+            else:
+                raw["outputs"][1]["low_speed_flag"] = [0]
+        return raw
+
+    session.read_state_buffer.side_effect = read
+    with pytest.raises(error, match=reason):
+        control.execute(segment, lambda: False, 3)
+    send.assert_called_once()
     session.robot_backend.set_pln_cart.assert_not_called()
     assert session.kinematics.released == [901]
 
@@ -1064,6 +1441,9 @@ def test_native_send_uses_frozen_samples_and_checks_measured_endpoint(caplog):
     assert "左臂" in sent and "下探" in sent and "201 点" in sent and "帧号 4" in sent
     assert "预计 4.000 秒" in sent and "等待上限 9.000 秒" in sent
     assert "下发耗时" in sent
+    assert "clear_set=True" in sent and "set_vel_acc=True" in sent
+    assert "send_cmd_wait_response=True" in sent and "rc=不可用" in sent
+    session.robot_backend.send_cmd_wait_response.assert_called_once_with(50)
     done = next(line for line in caplog.messages if "已停稳" in line)
     assert "左臂" in done and "帧号 7" in done and "等待耗时" in done
     assert session.read_state_buffer.call_count == 8
@@ -1120,6 +1500,7 @@ def test_uncertain_submission_stops_even_when_the_native_call_raises(caplog):
     with pytest.raises(RuntimeError, match="submission failed"):
         control.execute(segment, lambda: False, CAL.controller_acceleration_percent)
     assert "左臂 KeepJA 下探 下发异常" in caplog.text and "帧号 4" in caplog.text
+    assert "速度设置已确认" in caplog.text
     session.stop_planned_motion.assert_called_once_with("A")
     control.client.quick_stop.assert_called_once_with(control.arm)
     assert session.kinematics.released == [901]
